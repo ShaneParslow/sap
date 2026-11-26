@@ -140,13 +140,13 @@ fn cnode(cnode: Cap, m: &mut Message) -> Result {
         label::CNODE_REVOKE => {
             let slot = target(0, 1)?;
             // SAFETY: lookup returns live slots.
-            unsafe { cspace::revoke(slot) }.map_err(|_| error::ILLEGAL_OPERATION)?;
+            unsafe { cspace::revoke(slot) };
             Ok(0)
         }
         label::CNODE_DELETE => {
             let slot = target(0, 1)?;
             // SAFETY: as above.
-            unsafe { cspace::delete(slot) }.map_err(|_| error::ILLEGAL_OPERATION)?;
+            unsafe { cspace::delete(slot) };
             Ok(0)
         }
         label::CNODE_IDENTIFY => {
@@ -232,7 +232,7 @@ fn tcb(target: *mut Tcb, m: &mut Message) -> Result {
                 // SAFETY: target is a live TCB; its slots are live slots.
                 let dest = unsafe { &raw mut (*target).slots[*index] };
                 // SAFETY: as above.
-                unsafe { cspace::delete(dest) }.map_err(|_| error::ILLEGAL_OPERATION)?;
+                unsafe { cspace::delete(dest) };
                 if let Some((src, cap)) = *source {
                     let copy = derive(src, cap)?;
                     // SAFETY: both live; dest was just emptied.
@@ -320,7 +320,7 @@ fn tcb(target: *mut Tcb, m: &mut Message) -> Result {
             // SAFETY: target is a live TCB; its slots are live.
             let dest = unsafe { &raw mut (*target).slots[thread::FAULT_SLOT] };
             // SAFETY: as above.
-            unsafe { cspace::delete(dest) }.map_err(|_| error::ILLEGAL_OPERATION)?;
+            unsafe { cspace::delete(dest) };
             if let Some((src, cap)) = handler {
                 let copy = derive(src, cap)?;
                 // SAFETY: both live; dest was just emptied.

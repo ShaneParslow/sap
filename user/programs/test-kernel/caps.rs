@@ -155,3 +155,51 @@ fn untyped_copies(region: usize, copy: usize) {
     ok("the original retypes again", again);
     ok("revoke once more", slot(region).revoke());
 }
+
+/// How many CNodes deep the chain `deep_delete` builds is: past any fixed
+/// limit on recursion.
+const CHAIN: usize = 40;
+
+/// Delete the last capability to the outermost of a chain of CNodes, each
+/// holding the last capability to the next in its slot 0: the call must
+/// succeed and leave the kernel consistent, and revoking the memory they
+/// came from must free all of it.
+pub fn deep_delete(info: &BootInfo) {
+    let parent = untyped_at_least(info, 16);
+    let base = info.empty.start + 900;
+    let region = base;
+    let chain = base + 1;
+    let reuse = base + 1 + CHAIN;
+    const REGION_BITS: usize = 16;
+    const RADIX: usize = 1;
+
+    let carve = try_retype(parent, object::UNTYPED, REGION_BITS, region, 1);
+    ok("carve the region", carve);
+    ok(
+        "make the chain",
+        try_retype(region, object::CNODE, RADIX, chain, CHAIN),
+    );
+
+    // From the innermost on, so each move's destination is still in the
+    // root CNode.
+    for i in (1..CHAIN).rev() {
+        let inside = SlotRef {
+            root: chain + i - 1,
+            index: 0,
+            depth: RADIX,
+        };
+        ok("nest a CNode", inside.move_from(slot(chain + i)));
+    }
+
+    ok("delete the outermost CNode", slot(chain).delete());
+
+    ok("revoke the region", slot(region).revoke());
+    let pages = 1 << (REGION_BITS - 12);
+    let frames = try_retype(region, object::FRAME_4K, 0, reuse, pages);
+    ok("reuse the region", frames);
+    ok("revoke the reused region", slot(region).revoke());
+    ok("delete the region", slot(region).delete());
+    ok("revoke the parent", slot(parent).revoke());
+
+    println!("a chain of {CHAIN} nested CNodes deletes and its memory comes back");
+}

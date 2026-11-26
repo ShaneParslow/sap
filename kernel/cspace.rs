@@ -54,16 +54,6 @@ pub enum LookupError {
     MissingCapability,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeleteError {
-    /// TODO: deleting a CNode deletes its contents recursively. seL4 avoids
-    /// unbounded recursion with "zombie" capabilities; until sap has them,
-    /// nesting deeper than `MAX_DELETE_DEPTH` CNodes is refused.
-    TooDeep,
-}
-
-const MAX_DELETE_DEPTH: usize = 32;
-
 fn mask(bits: u32) -> usize {
     if bits >= usize::BITS { usize::MAX } else { (1 << bits) - 1 }
 }
@@ -298,74 +288,214 @@ pub unsafe fn has_children(slot: *mut Slot) -> bool {
 }
 
 /// Delete the capability in `slot`. If it was the last capability to its
-/// object, the object is finalised: a thread stops, a CNode's contents are
-/// deleted, a mapped frame is unmapped. The object's memory stays where it
-/// is until the untyped memory it came from is revoked.
+/// object, the object is finalised: a thread stops, a mapped frame is
+/// unmapped, and a CNode's or thread's capabilities are deleted in turn,
+/// however deeply they nest. The object's memory stays where it is until
+/// the untyped memory it came from is revoked.
+///
+/// Containers (CNodes and threads, which hold slots) are deleted without
+/// recursion, so the kernel stack doesn't grow with the nesting. Deleting
+/// the last capability to one swaps the capability in its slot 0 into the
+/// slot being deleted, as seL4 does, and leaves a *marker* in slot 0: the
+/// container's own capability, on no derivation list, with `prev` naming
+/// the slot to go back to and `next` the container that slot is in. The
+/// container's other slots are deleted from the last down; reaching the
+/// marker means it is empty, and deletion goes back to the slot it names,
+/// which now holds what slot 0 held. Nothing runs in between (the kernel
+/// isn't preemptible), so nothing sees a marker.
+///
+/// TODO: a deletion takes time in proportion to everything it deletes, with
+/// interrupts off, as revoking does; both need preemption points (seL4
+/// restarts the call) once latency matters (with MCS scheduling).
 ///
 /// # Safety
 /// `slot` must be a live slot.
-pub unsafe fn delete(slot: *mut Slot) -> Result<(), DeleteError> {
-    // SAFETY: per the caller's guarantee.
-    unsafe { delete_at_depth(slot, 0) }
-}
+pub unsafe fn delete(slot: *mut Slot) {
+    // The container whose slots are being deleted and the index looked at.
+    // Deletion starts with `slot` as a container of one and ends when that
+    // slot is empty; `levels` counts the containers entered and not left.
+    let mut at = Container::single(slot);
+    let mut index = 0;
+    let mut levels = 0;
 
-unsafe fn delete_at_depth(slot: *mut Slot, depth: usize) -> Result<(), DeleteError> {
-    // SAFETY: slot is live (caller's guarantee).
+    // SAFETY: slot is live (caller's guarantee); containers entered are
+    // live until their memory is reused, which can't happen during this
+    // call; their slots are live slots.
     unsafe {
-        let cap = (*slot).cap;
-        if cap.is_null() {
-            return Ok(());
+        loop {
+            let current = at.slot(index);
+
+            if levels > 0 && index == 0 {
+                // This container is empty: go back to where it was found.
+                let (back, parent) = take_marker(current);
+                levels -= 1;
+                at = if levels == 0 {
+                    Container::single(slot)
+                } else {
+                    Container::marked(parent)
+                };
+                index = at.index_of(back);
+                continue;
+            }
+
+            let cap = (*current).cap;
+            if cap.is_null() {
+                if levels == 0 {
+                    return;
+                }
+                index -= 1;
+                continue;
+            }
+
+            let last = is_final(current);
+            #[cfg(feature = "audit")]
+            if last {
+                crate::audit::ledger::finalised(&cap);
+            }
+
+            if last && let Some(inner) = Container::of(cap) {
+                if let Cap::Thread { ptr } = cap {
+                    crate::thread::stop(ptr as *mut crate::thread::Tcb);
+                }
+                empty(current);
+                enter(inner, cap, current, at.base);
+                at = inner;
+                index = inner.count - 1;
+                levels += 1;
+                continue;
+            }
+
+            // Empty the slot before finalising, so nothing finalising does
+            // can reach the capability again.
+            empty(current);
+            finalise(cap, last);
         }
-        let last = is_final(slot);
-        #[cfg(feature = "audit")]
-        if last {
-            crate::audit::ledger::finalised(&cap);
-        }
-        // Empty the slot before finalising, so a CNode that (directly or
-        // not) contains this slot can't reach it again while its contents
-        // are deleted.
-        empty(slot);
-        finalise(cap, last, depth)
     }
 }
 
-unsafe fn finalise(cap: Cap, last: bool, depth: usize) -> Result<(), DeleteError> {
-    match cap {
-        Cap::CNode { ptr, radix, .. } if last => {
-            if depth >= MAX_DELETE_DEPTH {
-                return Err(DeleteError::TooDeep);
+/// A run of slots that deletion walks: a CNode's table, a thread's own
+/// slots, or the one slot a deletion starts in.
+#[derive(Clone, Copy)]
+struct Container {
+    base: *mut Slot,
+    /// Bytes from one slot to the next.
+    stride: usize,
+    count: usize,
+}
+
+impl Container {
+    fn single(slot: *mut Slot) -> Container {
+        Container {
+            base: slot,
+            stride: 0,
+            count: 1,
+        }
+    }
+
+    /// The slots `cap` holds, if it names a container.
+    fn of(cap: Cap) -> Option<Container> {
+        match cap {
+            Cap::CNode { ptr, radix, .. } => Some(Container {
+                base: slot_at(ptr, 0),
+                stride: 1 << SLOT_BITS,
+                count: 1 << radix,
+            }),
+
+            Cap::Thread { ptr } => {
+                let tcb = ptr as *mut crate::thread::Tcb;
+                // SAFETY: a thread capability names a live TCB; this only
+                // takes the address of its slots.
+                let slots = unsafe { &raw mut (*tcb).slots };
+                Some(Container {
+                    base: slots.cast(),
+                    stride: core::mem::size_of::<Slot>(),
+                    count: crate::thread::TCB_SLOTS,
+                })
             }
-            for i in 0..1usize << radix {
-                // SAFETY: the CNode is live until its memory is reused, which
-                // can't happen while this kernel call runs.
-                unsafe { delete_at_depth(slot_at(ptr, i), depth + 1)? };
+
+            _ => None,
+        }
+    }
+
+    /// The container whose slot 0 at `base` holds a marker.
+    ///
+    /// # Safety
+    /// `base` must be such a slot.
+    unsafe fn marked(base: *mut Slot) -> Container {
+        // SAFETY: per the caller's guarantee.
+        let own = unsafe { (*base).cap };
+        Container::of(own).expect("a marker names its container")
+    }
+
+    fn slot(&self, index: usize) -> *mut Slot {
+        self.base.wrapping_byte_add(index * self.stride)
+    }
+
+    fn index_of(&self, slot: *mut Slot) -> usize {
+        if self.stride == 0 {
+            0
+        } else {
+            (slot.addr() - self.base.addr()) / self.stride
+        }
+    }
+}
+
+/// Enter `inner`, the container that `cap` (just taken from the empty slot
+/// `from`, in the container at `from_base`) names: move its slot 0 into
+/// `from` and leave the marker there.
+///
+/// # Safety
+/// All live; `from` empty.
+unsafe fn enter(inner: Container, cap: Cap, from: *mut Slot, from_base: *mut Slot) {
+    // SAFETY: per the caller's guarantee.
+    unsafe {
+        let first = inner.base;
+        move_cap(first, from);
+        (*first).cap = cap;
+        (*first).prev = from;
+        (*first).next = from_base;
+    }
+}
+
+/// Clear the marker in `slot`, returning the slot it names and the base of
+/// the container that slot is in.
+///
+/// # Safety
+/// `slot` must hold a marker.
+unsafe fn take_marker(slot: *mut Slot) -> (*mut Slot, *mut Slot) {
+    // SAFETY: per the caller's guarantee.
+    unsafe {
+        let s = &mut *slot;
+        let found = (s.prev, s.next);
+        s.cap = Cap::Null;
+        s.prev = ptr::null_mut();
+        s.next = ptr::null_mut();
+        found
+    }
+}
+
+/// Finalise an object that holds no slots, if `last` was its last
+/// capability.
+unsafe fn finalise(cap: Cap, last: bool) {
+    // SAFETY: the object is live until its memory is reused, which can't
+    // happen while this kernel call runs.
+    unsafe {
+        match cap {
+            Cap::Notification { ptr, .. } if last => {
+                crate::notification::finalise(ptr as *mut crate::notification::Notification);
             }
-            Ok(())
+
+            Cap::Endpoint { ptr, .. } if last => {
+                crate::endpoint::finalise_endpoint(ptr as *mut crate::endpoint::Endpoint);
+            }
+
+            Cap::Reply { ptr } if last => {
+                crate::endpoint::finalise_reply(ptr as *mut crate::endpoint::Reply);
+            }
+
+            Cap::Arch(a) => crate::arch::finalise_cap(a, last),
+            _ => {}
         }
-        Cap::Thread { ptr } if last => {
-            // SAFETY: the TCB is live (see above).
-            unsafe { crate::thread::finalise(ptr as *mut crate::thread::Tcb, depth) }
-        }
-        Cap::Notification { ptr, .. } if last => {
-            // SAFETY: the notification is live (see above).
-            unsafe { crate::notification::finalise(ptr as *mut crate::notification::Notification) };
-            Ok(())
-        }
-        Cap::Endpoint { ptr, .. } if last => {
-            // SAFETY: the endpoint is live (see above).
-            unsafe { crate::endpoint::finalise_endpoint(ptr as *mut crate::endpoint::Endpoint) };
-            Ok(())
-        }
-        Cap::Reply { ptr } if last => {
-            // SAFETY: the reply object is live (see above).
-            unsafe { crate::endpoint::finalise_reply(ptr as *mut crate::endpoint::Reply) };
-            Ok(())
-        }
-        Cap::Arch(a) => {
-            crate::arch::finalise_cap(a, last);
-            Ok(())
-        }
-        _ => Ok(()),
     }
 }
 
@@ -374,14 +504,13 @@ unsafe fn finalise(cap: Cap, last: bool, depth: usize) -> Result<(), DeleteError
 ///
 /// # Safety
 /// `slot` must be a live slot.
-pub unsafe fn revoke(slot: *mut Slot) -> Result<(), DeleteError> {
+pub unsafe fn revoke(slot: *mut Slot) {
     // SAFETY: per the caller's guarantee; children are live slots.
     unsafe {
         while has_children(slot) {
-            delete((*slot).next)?;
+            delete((*slot).next);
         }
     }
-    Ok(())
 }
 
 #[cfg(feature = "audit")]
@@ -574,20 +703,5 @@ pub(crate) mod audit {
             descendants == inside,
             "audit: untyped {slot:p} holds {inside} live object(s), {descendants} of them descendants"
         );
-    }
-}
-
-impl Slot {
-    /// Delete the capabilities in the slots of the TCB-embedded array or
-    /// CNode `slots` (used when finalising a thread).
-    ///
-    /// # Safety
-    /// The slots must be live.
-    pub(crate) unsafe fn delete_all(slots: &mut [Slot], depth: usize) -> Result<(), DeleteError> {
-        for slot in slots {
-            // SAFETY: per the caller's guarantee.
-            unsafe { delete_at_depth(slot, depth + 1)? };
-        }
-        Ok(())
     }
 }

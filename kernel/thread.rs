@@ -13,7 +13,7 @@ use sap_abi::IpcBuffer;
 
 use crate::arch::{self, UserContext};
 use crate::cap::Cap;
-use crate::cspace::{DeleteError, Slot};
+use crate::cspace::Slot;
 
 /// log2 of a TCB's size in memory, as in seL4 on RISC-V.
 pub const TCB_BITS: usize = 10;
@@ -362,12 +362,13 @@ pub(crate) mod audit {
     }
 }
 
-/// Finalise a TCB whose last capability was deleted: stop the thread,
-/// unbind its notification, and delete the capabilities it holds.
+/// Stop a thread whose last capability is being deleted: cancel what it
+/// waits for, take it off the CPU and unbind its notification. Deleting its
+/// capabilities is `cspace::delete`'s part.
 ///
 /// # Safety
 /// `tcb` must point at a live TCB.
-pub unsafe fn finalise(tcb: *mut Tcb, depth: usize) -> Result<(), DeleteError> {
+pub unsafe fn stop(tcb: *mut Tcb) {
     // SAFETY: per the caller's guarantee.
     unsafe {
         cancel_blocking(tcb);
@@ -377,6 +378,5 @@ pub unsafe fn finalise(tcb: *mut Tcb, depth: usize) -> Result<(), DeleteError> {
             (*bound).bound = core::ptr::null_mut();
             (*tcb).bound_notification = core::ptr::null_mut();
         }
-        Slot::delete_all(&mut (*tcb).slots, depth)
     }
 }
