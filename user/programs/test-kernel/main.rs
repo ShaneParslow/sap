@@ -18,6 +18,7 @@ mod cheri;
 mod endpoints;
 mod faults;
 mod hostile;
+mod latency;
 mod memory;
 mod notifications;
 mod random;
@@ -48,6 +49,7 @@ fn sap_main(boot_info: usize, _: usize, _: usize) -> ! {
     hostile::arguments(info);
     teardown::every_state(info);
     random::operations(info);
+    latency::calls(info);
 
     println!("all kernel tests passed");
     sap_rt::print::halt(false)
