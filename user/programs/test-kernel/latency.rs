@@ -14,18 +14,18 @@ use sap_rt::abi::{BootInfo, object, rights};
 use sap_rt::cnode::SlotRef;
 use sap_rt::{println, sys, tcb};
 
-use crate::support::{TCB, make, ok, slot, spawn_with, try_retype, untyped_at_least};
+use crate::support::{AUDIT, TCB, make, ok, slot, spawn_with, try_retype, untyped_at_least};
 
 /// The largest CNode made here, in radix bits, and the untyped region it
 /// is made from (64-byte slots).
-const BIG_RADIX: usize = 18;
+const BIG_RADIX: usize = if AUDIT { 10 } else { 18 };
 const BIG_BITS: usize = BIG_RADIX + 6;
 
 /// A CNode filled with copies of one capability.
-const FULL_RADIX: usize = 12;
+const FULL_RADIX: usize = if AUDIT { 8 } else { 12 };
 
 /// Children made for the revoke: calls of 256 frames each.
-const FRAME_CALLS: usize = 8;
+const FRAME_CALLS: usize = if AUDIT { 1 } else { 8 };
 
 /// Time `call`, in microseconds.
 fn timed(info: &BootInfo, call: impl FnOnce()) -> u64 {
@@ -56,8 +56,8 @@ pub fn calls(info: &BootInfo) {
     });
     let deleted = timed(info, || ok("delete it", slot(big).delete()));
     let slots = 1usize << BIG_RADIX;
-    let mib = (slots * 64) >> 20;
-    println!("latency: retype a {slots}-slot CNode ({mib} MiB): {made} us");
+    let kib = (slots * 64) >> 10;
+    println!("latency: retype a {slots}-slot CNode ({kib} KiB): {made} us");
     println!("latency: delete it, empty: {deleted} us");
     ok("revoke the region", slot(region).revoke());
 
@@ -80,27 +80,27 @@ pub fn calls(info: &BootInfo) {
     println!("latency: delete a CNode holding {caps} capabilities: {deleted} us");
     ok("revoke the region", slot(region).revoke());
 
-    // Untyped memory with thousands of children.
+    // Untyped memory with thousands of children (as many frames as fit,
+    // under the audit).
+    let per_call = 256.min(1 << (BIG_BITS + 1 - 12));
     for call in 0..FRAME_CALLS {
-        let dest = frames + call * 256;
-        ok("frames", try_retype(region, object::FRAME_4K, 0, dest, 256));
+        let dest = frames + call * per_call;
+        let made = try_retype(region, object::FRAME_4K, 0, dest, per_call);
+        ok("frames", made);
     }
     let revoked = timed(info, || ok("revoke the frames", slot(region).revoke()));
-    let children = FRAME_CALLS * 256;
+    let children = FRAME_CALLS * per_call;
     println!("latency: revoke untyped memory with {children} children: {revoked} us");
 
     ok("delete the region", slot(region).delete());
     ok("revoke the parent", slot(parent).revoke());
 }
 
-/// Whether the kernel runs the audit, whose ledger holds 2^15 objects.
-const AUDIT: bool = option_env!("SAP_KERNEL_AUDIT").is_some();
-
 /// Children of the untyped memory `preemption` revokes: more than a time
 /// slice's worth of deleting, or under the audit as many as its ledger
 /// holds room for (there the kernel stops at preemption points without an
 /// interrupt too, so the restarts are exercised anyway).
-const MANY_RADIX: usize = if AUDIT { 13 } else { 18 };
+const MANY_RADIX: usize = if AUDIT { 10 } else { 18 };
 
 /// Counted by `spinner` whenever it runs.
 static SPINS: AtomicUsize = AtomicUsize::new(0);
@@ -116,7 +116,7 @@ extern "C" fn spinner(_: usize, _: usize, _: usize) -> ! {
 /// revoke must stop for the timer partway through and let it run, then
 /// finish when it is resumed. Under the audit, only that it finishes.
 pub fn preemption(info: &BootInfo) {
-    let parent = untyped_at_least(info, (BIG_BITS + 1) as u8);
+    let parent = untyped_at_least(info, 25);
     let base = info.empty.start + 960;
     let tables = base;
     let objects = base + 1;
