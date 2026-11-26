@@ -249,8 +249,12 @@ pub unsafe fn recv(ep: *mut Endpoint, receiver: *mut Tcb, reply: *mut Reply, blo
                 return;
             }
         }
-        if !reply.is_null() && !(*reply).caller.is_null() {
-            // Lending it again would strand the caller still waiting on it.
+        // Lending it again would strand the caller still waiting on it, or,
+        // if another receiver waits with it, the caller of whichever message
+        // reaches that receiver second.
+        let in_use = !reply.is_null()
+            && (!(*reply).caller.is_null() || !(*reply).receiver.is_null());
+        if in_use {
             set_error(receiver, error::ILLEGAL_OPERATION);
             return;
         }

@@ -165,6 +165,15 @@ pub fn calls(info: &BootInfo) {
     let nothing = ok("nb_recv", endpoint::nb_recv(quiet, 0, &mut []));
     assert_eq!(nothing.source, recv_source::NOTHING, "nb_send was kept");
 
+    // The server waits with its reply object lent: lending it again would
+    // let two calls claim it, stranding the first caller.
+    let lent = endpoint::nb_recv(quiet, reply, &mut []).map(drop);
+    fails(
+        "lend a reply object another receiver holds",
+        lent,
+        error::ILLEGAL_OPERATION,
+    );
+
     // A notification bound to the server wakes it from RECV.
     make(parent, object::NOTIFICATION, ntfn);
     ok("bind", tcb::bind_notification(server_tcb, ntfn));
@@ -213,6 +222,12 @@ pub fn calls(info: &BootInfo) {
         endpoint::recv(answered, answered_reply, &mut []),
     );
     assert_eq!(got.info.label(), 3, "wrong call received");
+    let again = endpoint::nb_recv(answered, answered_reply, &mut []).map(drop);
+    fails(
+        "lend a reply object a caller waits on",
+        again,
+        error::ILLEGAL_OPERATION,
+    );
     ok("delete the reply object", slot(answered_reply).delete());
     sys::yield_now();
     let result = CALL_RESULT.load(Ordering::Relaxed);
