@@ -28,7 +28,7 @@ use crate::notification::NOTIFICATION_BITS;
 use crate::thread::{TCB_BITS, TCB_SLOTS, Tcb};
 
 /// How many objects the ledger holds.
-const CAPACITY: usize = 1 << 15;
+pub const CAPACITY: usize = 1 << 15;
 
 /// An object, as the ledger knows it: its memory and type.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,6 +44,8 @@ impl Identity {
     /// every type but untyped memory (a region, not an object) and the ASID
     /// pool (not in memory).
     pub fn of(cap: &Cap) -> Option<Identity> {
+        // A zombie still names the container it stands for.
+        let cap = &cap.named();
         if matches!(cap, Cap::Untyped { .. }) {
             return None;
         }

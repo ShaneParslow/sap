@@ -43,11 +43,44 @@ pub enum Cap {
     /// RECV so it can answer a CALL.
     Reply { ptr: usize },
     Arch(ArchCap),
+    /// What the last capability to a container (a CNode, or a thread's own
+    /// slots) becomes while the container is emptied (`cspace::delete`):
+    /// the CNode of radix `radix` or the thread at kernel address `ptr`,
+    /// with `remaining` slots not yet done. A *top* zombie heads a deletion,
+    /// in the slot being deleted; a *member* is one the deletion found, in
+    /// its own slot 0. `next` and `prev` (slot addresses) link a deletion's
+    /// zombies in a circle. Only delete and revoke accept one.
+    Zombie {
+        top: bool,
+        thread: bool,
+        radix: u8,
+        ptr: usize,
+        remaining: usize,
+        next: usize,
+        prev: usize,
+    },
 }
+
+const _: () = assert!(core::mem::size_of::<Cap>() <= 40);
 
 impl Cap {
     pub fn is_null(&self) -> bool {
         matches!(self, Cap::Null)
+    }
+
+    /// For a zombie, the capability to the container it stands for;
+    /// otherwise the capability itself.
+    pub fn named(&self) -> Cap {
+        match *self {
+            Cap::Zombie { thread: true, ptr, .. } => Cap::Thread { ptr },
+            Cap::Zombie { radix, ptr, .. } => Cap::CNode {
+                radix,
+                guard_bits: 0,
+                ptr,
+                guard: 0,
+            },
+            other => other,
+        }
     }
 
     /// The physical memory the object occupies, if it has a fixed extent:
@@ -61,6 +94,7 @@ impl Cap {
             Cap::Endpoint { ptr, .. } => Some((arch::kernel_to_phys(ptr), ENDPOINT_BITS as u8)),
             Cap::Reply { ptr } => Some((arch::kernel_to_phys(ptr), REPLY_BITS as u8)),
             Cap::Arch(a) => a.extent(),
+            Cap::Zombie { .. } => self.named().extent(),
             Cap::Null => None,
         }
     }
@@ -119,7 +153,8 @@ impl Cap {
     /// The object type (`sap_abi::object`) this capability names.
     pub fn object_type(&self) -> Option<usize> {
         Some(match *self {
-            Cap::Null => return None,
+            // A zombie is not an object anyone may use.
+            Cap::Null | Cap::Zombie { .. } => return None,
             Cap::Untyped { .. } => object::UNTYPED,
             Cap::CNode { .. } => object::CNODE,
             Cap::Thread { .. } => object::TCB,

@@ -20,6 +20,7 @@
 use core::ptr;
 
 use crate::cap::Cap;
+use crate::preempt::{self, Preempted};
 
 /// log2 of the size of a slot in memory.
 pub const SLOT_BITS: usize = 6;
@@ -293,88 +294,481 @@ pub unsafe fn has_children(slot: *mut Slot) -> bool {
 /// however deeply they nest. The object's memory stays where it is until
 /// the untyped memory it came from is revoked.
 ///
-/// Containers (CNodes and threads, which hold slots) are deleted without
-/// recursion, so the kernel stack doesn't grow with the nesting. Deleting
-/// the last capability to one swaps the capability in its slot 0 into the
-/// slot being deleted, as seL4 does, and leaves a *marker* in slot 0: the
-/// container's own capability, on no derivation list, with `prev` naming
-/// the slot to go back to and `next` the container that slot is in. The
-/// container's other slots are deleted from the last down; reaching the
-/// marker means it is empty, and deletion goes back to the slot it names,
-/// which now holds what slot 0 held. Nothing runs in between (the kernel
-/// isn't preemptible), so nothing sees a marker.
-///
-/// TODO: a deletion takes time in proportion to everything it deletes, with
-/// interrupts off, as revoking does; both need preemption points (seL4
-/// restarts the call) once latency matters (with MCS scheduling).
+/// Emptying a container (a CNode, or a thread's slots) can take as long as
+/// what it holds, so it is done in steps, with a preemption point after
+/// each; a preempted call is restarted and goes on from where the objects
+/// say it was (design/kernel.md, "Preemptible delete"). The container's last
+/// capability becomes a *top* zombie, in place: `slot` heads the deletion.
+/// The last capability to another container found inside swaps with that
+/// container's slot 0, which becomes a *member* zombie, linked into the
+/// deletion's circle; from then on the two depend on nothing in each other,
+/// so members are emptied in any order. A paused deletion's top found
+/// inside is *absorbed* the same way, its circle joined to this one.
+/// Nothing is left behind and nothing recurses.
 ///
 /// # Safety
 /// `slot` must be a live slot.
-pub unsafe fn delete(slot: *mut Slot) {
-    // The container whose slots are being deleted and the index looked at.
-    // Deletion starts with `slot` as a container of one and ends when that
-    // slot is empty; `levels` counts the containers entered and not left.
-    let mut at = Container::single(slot);
-    let mut index = 0;
-    let mut levels = 0;
-
-    // SAFETY: slot is live (caller's guarantee); containers entered are
-    // live until their memory is reused, which can't happen during this
-    // call; their slots are live slots.
+pub unsafe fn delete(slot: *mut Slot) -> Result<(), Preempted> {
+    // SAFETY: slot is live (caller's guarantee); the slots and containers
+    // the deletion reaches are live until their memory is reused, which
+    // can't happen during this call.
     unsafe {
-        loop {
-            let current = at.slot(index);
+        let cap = (*slot).cap;
+        match cap {
+            Cap::Null => return Ok(()),
+            Cap::Zombie { top: true, .. } => {}
+            // Only revoke reaches a member, through the derivation tree.
+            Cap::Zombie { top: false, .. } => return reclaim(slot),
 
-            if levels > 0 && index == 0 {
-                // This container is empty: go back to where it was found.
-                let (back, parent) = take_marker(current);
-                levels -= 1;
-                at = if levels == 0 {
-                    Container::single(slot)
-                } else {
-                    Container::marked(parent)
-                };
-                index = at.index_of(back);
-                continue;
-            }
-
-            let cap = (*current).cap;
-            if cap.is_null() {
-                if levels == 0 {
-                    return;
+            _ => {
+                let last = is_final(slot);
+                if !last || Container::of(cap).is_none() {
+                    remove(slot, cap, last);
+                    return Ok(());
                 }
-                index -= 1;
-                continue;
+                stop_thread(cap);
+                become_zombie(slot, cap, true);
             }
+        }
+        empty_from(slot)
+    }
+}
 
-            let last = is_final(current);
-            #[cfg(feature = "audit")]
-            if last {
-                crate::audit::ledger::finalised(&cap);
-            }
-
-            if last && let Some(inner) = Container::of(cap) {
-                if let Cap::Thread { ptr } = cap {
-                    crate::thread::stop(ptr as *mut crate::thread::Tcb);
-                }
-                empty(current);
-                enter(inner, cap, current, at.base);
-                at = inner;
-                index = inner.count - 1;
-                levels += 1;
-                continue;
-            }
-
-            // Empty the slot before finalising, so nothing finalising does
-            // can reach the capability again.
-            empty(current);
-            finalise(cap, last);
+/// Delete the capability in `slot` as a child of memory being revoked. A
+/// zombie there is reclaimed: only the container it stands for is
+/// emptied, not the rest of its deletion (`reclaim`).
+///
+/// # Safety
+/// `slot` must be a live slot.
+unsafe fn delete_child(slot: *mut Slot) -> Result<(), Preempted> {
+    // SAFETY: per the caller's guarantee.
+    unsafe {
+        match (*slot).cap {
+            Cap::Zombie { .. } => reclaim(slot),
+            _ => delete(slot),
         }
     }
 }
 
-/// A run of slots that deletion walks: a CNode's table, a thread's own
-/// slots, or the one slot a deletion starts in.
+/// Go on with the deletion headed by the top zombie in `h` until `h` is
+/// empty: the top's own slots, then each member's, in place. A member whose
+/// table holds `h` itself waits until it is the last.
+///
+/// # Safety
+/// `h` must hold a top zombie.
+unsafe fn empty_from(mut h: *mut Slot) -> Result<(), Preempted> {
+    // SAFETY: as in `delete`.
+    unsafe {
+        loop {
+            if (*h).cap.is_null() {
+                return Ok(());
+            }
+
+            let top = zombie(h);
+            if top.has_work(h) {
+                h = worked(step(h, h, true), h);
+            } else if top.next == h {
+                // Nothing left: the top goes, and the deletion is done.
+                bury(h);
+                return Ok(());
+            } else {
+                let member = top.next;
+                let m = zombie(member);
+                if m.has_work(member) {
+                    h = worked(step(member, h, true), h);
+                } else if !m.container.contains(h) {
+                    bury(member);
+                } else if m.next != h {
+                    // It holds `h`: let the others go first.
+                    unlink(member);
+                    splice(zombie(h).prev, member);
+                } else {
+                    // Only it is left, and it holds `h`: the top goes, then it.
+                    bury(h);
+                    bury(member);
+                    return Ok(());
+                }
+            }
+
+            if preempt::wanted() {
+                return Err(Preempted);
+            }
+        }
+    }
+}
+
+/// Reclaim the container the zombie in `z` stands for, because the memory
+/// it is in is being revoked: empty that container's own slots, and no more
+/// of its deletion. A top then hands the rest of its deletion to a member,
+/// promoted into `z`. A member finishes alone, unless it finds a paused
+/// deletion's top: then it first leaves its circle and becomes a deletion of
+/// its own, in its own slot 0, so a circle is never joined with itself, and
+/// absorbs the paused one. A top inside its own table (one that heads a
+/// cycle) is emptied completely, since it can't be promoted out of.
+///
+/// # Safety
+/// `z` must hold a zombie.
+unsafe fn reclaim(z: *mut Slot) -> Result<(), Preempted> {
+    // SAFETY: as in `delete`.
+    unsafe {
+        let me = zombie(z);
+        if me.top {
+            if me.container.contains(z) {
+                return empty_from(z);
+            }
+            loop {
+                if !zombie(z).has_work(z) {
+                    promote(z);
+                    return Ok(());
+                }
+                let h = worked(step(z, z, true), z);
+                if h != z {
+                    // Its head moved inside its own table.
+                    return empty_from(h);
+                }
+                if preempt::wanted() {
+                    return Err(Preempted);
+                }
+            }
+        }
+
+        loop {
+            if !zombie(z).has_work(z) {
+                bury(z);
+                return Ok(());
+            }
+            if let Step::FoundTop = step(z, z, false) {
+                unlink(z);
+                set_top(z, true);
+                return empty_from(z);
+            }
+            if preempt::wanted() {
+                return Err(Preempted);
+            }
+        }
+    }
+}
+
+/// What a step did.
+enum Step {
+    /// It went on; the deletion's head is now in this slot.
+    Head(*mut Slot),
+    /// It found a paused deletion's top, which it was told not to absorb.
+    FoundTop,
+}
+
+fn worked(step: Step, h: *mut Slot) -> *mut Slot {
+    match step {
+        Step::Head(head) => head,
+        Step::FoundTop => h,
+    }
+}
+
+/// One step on the container the zombie in `z` stands for, in a deletion
+/// headed in `h`: look at its next slot.
+///
+/// # Safety
+/// `z` must hold a zombie with work left; `h` a top zombie.
+unsafe fn step(z: *mut Slot, h: *mut Slot, may_absorb: bool) -> Step {
+    // SAFETY: as in `delete`.
+    unsafe {
+        let me = zombie(z);
+        let index = me.remaining - 1;
+        let current = me.container.slot(index);
+
+        // The zombie itself, or the deletion's head, inside the table.
+        if current == z || current == h {
+            set_remaining(z, index);
+            return Step::Head(h);
+        }
+
+        let cap = (*current).cap;
+        match cap {
+            Cap::Null => {
+                set_remaining(z, index);
+                Step::Head(h)
+            }
+
+            Cap::Zombie { top: true, .. } => {
+                if !may_absorb {
+                    return Step::FoundTop;
+                }
+                Step::Head(absorb(z, current, h))
+            }
+
+            Cap::Zombie { top: false, .. } => {
+                panic!("cspace: a member zombie outside its own slot 0, at {current:p}")
+            }
+
+            _ => {
+                let last = is_final(current);
+                let Some(inner) = Container::of(cap).filter(|_| last) else {
+                    remove(current, cap, last);
+                    return Step::Head(h);
+                };
+
+                // The current slot takes the inner container's slot 0, which
+                // takes the last capability and becomes its member zombie.
+                stop_thread(cap);
+                let first = inner.base;
+                swap(current, first);
+                moved(first, current);
+                become_zombie(first, cap, false);
+                splice(if z == first { current } else { z }, first);
+                Step::Head(if h == first { current } else { h })
+            }
+        }
+    }
+}
+
+/// Absorb the paused deletion whose top is in `current` (in the container
+/// `z` stands for) into the deletion headed in `h`: its top becomes a
+/// member, in its own slot 0, whose capability comes to `current`; the
+/// circles join. Returns where the head is now.
+///
+/// # Safety
+/// `current` must hold a top zombie of another circle than `z`'s.
+unsafe fn absorb(z: *mut Slot, current: *mut Slot, h: *mut Slot) -> *mut Slot {
+    // SAFETY: per the caller's guarantee.
+    unsafe {
+        let paused = zombie(current);
+        let first = paused.container.base;
+        swap(current, first);
+        moved(current, first);
+        moved(first, current);
+
+        set_top(first, false);
+        set_remaining(first, paused.remaining.max(1));
+        splice(if z == first { current } else { z }, first);
+        if h == first { current } else { h }
+    }
+}
+
+/// The top in `z` is done: it goes, and the next member, if any, becomes the
+/// top, moved into `z`.
+///
+/// # Safety
+/// `z` must hold a top zombie with no work left, outside its own table.
+unsafe fn promote(z: *mut Slot) {
+    // SAFETY: per the caller's guarantee.
+    unsafe {
+        let next = zombie(z).next;
+        bury(z);
+        if next != z {
+            move_cap(next, z);
+            moved(next, z);
+            set_top(z, true);
+        }
+    }
+}
+
+/// Remove the zombie in `z`, whose container is empty: unlink it from its
+/// circle and empty the slot. Its container is finalised.
+unsafe fn bury(z: *mut Slot) {
+    // SAFETY: z holds a zombie (caller's guarantee).
+    unsafe {
+        #[cfg(feature = "audit")]
+        crate::audit::ledger::finalised(&(*z).cap.named());
+        unlink(z);
+        empty(z);
+    }
+}
+
+/// Delete `cap`, which is in `slot` and isn't a container being emptied.
+unsafe fn remove(slot: *mut Slot, cap: Cap, last: bool) {
+    #[cfg(feature = "audit")]
+    if last {
+        crate::audit::ledger::finalised(&cap);
+    }
+    // SAFETY: slot is live (caller's guarantee). Emptying it before
+    // finalising keeps what finalising does from reaching it again.
+    unsafe {
+        empty(slot);
+        finalise(cap, last);
+    }
+}
+
+fn stop_thread(cap: Cap) {
+    if let Cap::Thread { ptr } = cap {
+        // SAFETY: a thread capability names a live TCB.
+        unsafe { crate::thread::stop(ptr as *mut crate::thread::Tcb) };
+    }
+}
+
+/// A zombie's fields.
+#[derive(Clone, Copy)]
+struct Zombie {
+    top: bool,
+    container: Container,
+    remaining: usize,
+    next: *mut Slot,
+    prev: *mut Slot,
+}
+
+impl Zombie {
+    /// Whether its container has slots left to look at. A zombie in its own
+    /// table's slot 0 leaves that slot for last: it is the zombie.
+    fn has_work(&self, z: *mut Slot) -> bool {
+        let low = (z == self.container.base) as usize;
+        self.remaining > low
+    }
+}
+
+/// The zombie in `z`.
+///
+/// # Safety
+/// `z` must hold a zombie.
+unsafe fn zombie(z: *mut Slot) -> Zombie {
+    // SAFETY: per the caller's guarantee.
+    let cap = unsafe { (*z).cap };
+    let Cap::Zombie { top, remaining, next, prev, .. } = cap else {
+        panic!("cspace: no zombie at {z:p}");
+    };
+    Zombie {
+        top,
+        container: Container::of(cap.named()).expect("a zombie names a container"),
+        remaining,
+        next: ptr::with_exposed_provenance_mut(next),
+        prev: ptr::with_exposed_provenance_mut(prev),
+    }
+}
+
+/// Make the last capability to a container, `cap` in `slot`, its zombie,
+/// alone in its circle, with all its slots to go.
+unsafe fn become_zombie(slot: *mut Slot, cap: Cap, top: bool) {
+    let (thread, radix, ptr) = match cap {
+        Cap::CNode { radix, ptr, .. } => (false, radix, ptr),
+        Cap::Thread { ptr } => (true, 0, ptr),
+        _ => panic!("cspace: only containers become zombies"),
+    };
+    let remaining = Container::of(cap).expect("a container").count;
+    let here = slot.expose_provenance();
+    // SAFETY: slot is live (caller's guarantee); its place in the
+    // derivation tree stays.
+    unsafe {
+        (*slot).cap = Cap::Zombie { top, thread, radix, ptr, remaining, next: here, prev: here };
+    }
+}
+
+/// Set fields of the zombie in `z` (callers' guarantee: it holds one).
+unsafe fn set_remaining(z: *mut Slot, value: usize) {
+    // SAFETY: per the caller's guarantee.
+    if let Cap::Zombie { remaining, .. } = unsafe { &mut (*z).cap } {
+        *remaining = value;
+    }
+}
+
+unsafe fn set_top(z: *mut Slot, value: bool) {
+    // SAFETY: as above.
+    if let Cap::Zombie { top, .. } = unsafe { &mut (*z).cap } {
+        *top = value;
+    }
+}
+
+unsafe fn set_next(z: *mut Slot, value: *mut Slot) {
+    // SAFETY: as above.
+    if let Cap::Zombie { next, .. } = unsafe { &mut (*z).cap } {
+        *next = value.expose_provenance();
+    }
+}
+
+unsafe fn set_prev(z: *mut Slot, value: *mut Slot) {
+    // SAFETY: as above.
+    if let Cap::Zombie { prev, .. } = unsafe { &mut (*z).cap } {
+        *prev = value.expose_provenance();
+    }
+}
+
+/// Join the circle of the zombie in `a` and that of the zombie in `b`,
+/// which must be different circles: `b`'s goes in after `a`.
+unsafe fn splice(a: *mut Slot, b: *mut Slot) {
+    // SAFETY: both hold zombies (callers' guarantee), as do their
+    // neighbours.
+    unsafe {
+        let after_a = zombie(a).next;
+        let before_b = zombie(b).prev;
+        set_next(a, b);
+        set_prev(b, a);
+        set_next(before_b, after_a);
+        set_prev(after_a, before_b);
+    }
+}
+
+/// Take the zombie in `z` out of its circle, alone.
+unsafe fn unlink(z: *mut Slot) {
+    // SAFETY: z and its neighbours hold zombies (callers' guarantee).
+    unsafe {
+        let me = zombie(z);
+        set_next(me.prev, me.next);
+        set_prev(me.next, me.prev);
+        set_next(z, z);
+        set_prev(z, z);
+    }
+}
+
+/// The capability in `new` came from `old`: if it is a zombie, its circle
+/// neighbours point at `old`; point them at `new`.
+unsafe fn moved(old: *mut Slot, new: *mut Slot) {
+    // SAFETY: new is live (callers' guarantee); a zombie's neighbours hold
+    // zombies.
+    unsafe {
+        if !matches!((*new).cap, Cap::Zombie { .. }) {
+            return;
+        }
+        let me = zombie(new);
+        if me.next == old {
+            // Alone (a circle of one names itself).
+            set_next(new, new);
+            set_prev(new, new);
+        } else {
+            set_prev(me.next, new);
+            set_next(me.prev, new);
+        }
+    }
+}
+
+/// Exchange the capabilities in `a` and `b`, each keeping its place in the
+/// derivation tree (seL4's `cteSwap`). Zombies' circles are the callers'
+/// to fix (`moved`).
+unsafe fn swap(a: *mut Slot, b: *mut Slot) {
+    if a == b {
+        return;
+    }
+    // SAFETY: both live (callers' guarantee); their neighbours are live.
+    unsafe {
+        let (a_prev, a_next, b_prev, b_next) = ((*a).prev, (*a).next, (*b).prev, (*b).next);
+        core::mem::swap(&mut (*a).cap, &mut (*b).cap);
+        core::mem::swap(&mut (*a).revocable, &mut (*b).revocable);
+        core::mem::swap(&mut (*a).first_badged, &mut (*b).first_badged);
+
+        // Each takes the other's place; a neighbour that was the other is
+        // now itself.
+        let other = move |x: *mut Slot| {
+            if x == a {
+                b
+            } else if x == b {
+                a
+            } else {
+                x
+            }
+        };
+        (*a).prev = other(b_prev);
+        (*a).next = other(b_next);
+        (*b).prev = other(a_prev);
+        (*b).next = other(a_next);
+        for slot in [a, b] {
+            if !(*slot).prev.is_null() {
+                (*(*slot).prev).next = slot;
+            }
+            if !(*slot).next.is_null() {
+                (*(*slot).next).prev = slot;
+            }
+        }
+    }
+}
+
+/// A run of slots that deletion walks: a CNode's table or a thread's own
+/// slots.
 #[derive(Clone, Copy)]
 struct Container {
     base: *mut Slot,
@@ -384,14 +778,6 @@ struct Container {
 }
 
 impl Container {
-    fn single(slot: *mut Slot) -> Container {
-        Container {
-            base: slot,
-            stride: 0,
-            count: 1,
-        }
-    }
-
     /// The slots `cap` holds, if it names a container.
     fn of(cap: Cap) -> Option<Container> {
         match cap {
@@ -417,60 +803,14 @@ impl Container {
         }
     }
 
-    /// The container whose slot 0 at `base` holds a marker.
-    ///
-    /// # Safety
-    /// `base` must be such a slot.
-    unsafe fn marked(base: *mut Slot) -> Container {
-        // SAFETY: per the caller's guarantee.
-        let own = unsafe { (*base).cap };
-        Container::of(own).expect("a marker names its container")
-    }
-
     fn slot(&self, index: usize) -> *mut Slot {
         self.base.wrapping_byte_add(index * self.stride)
     }
 
-    fn index_of(&self, slot: *mut Slot) -> usize {
-        if self.stride == 0 {
-            0
-        } else {
-            (slot.addr() - self.base.addr()) / self.stride
-        }
-    }
-}
-
-/// Enter `inner`, the container that `cap` (just taken from the empty slot
-/// `from`, in the container at `from_base`) names: move its slot 0 into
-/// `from` and leave the marker there.
-///
-/// # Safety
-/// All live; `from` empty.
-unsafe fn enter(inner: Container, cap: Cap, from: *mut Slot, from_base: *mut Slot) {
-    // SAFETY: per the caller's guarantee.
-    unsafe {
-        let first = inner.base;
-        move_cap(first, from);
-        (*first).cap = cap;
-        (*first).prev = from;
-        (*first).next = from_base;
-    }
-}
-
-/// Clear the marker in `slot`, returning the slot it names and the base of
-/// the container that slot is in.
-///
-/// # Safety
-/// `slot` must hold a marker.
-unsafe fn take_marker(slot: *mut Slot) -> (*mut Slot, *mut Slot) {
-    // SAFETY: per the caller's guarantee.
-    unsafe {
-        let s = &mut *slot;
-        let found = (s.prev, s.next);
-        s.cap = Cap::Null;
-        s.prev = ptr::null_mut();
-        s.next = ptr::null_mut();
-        found
+    fn contains(&self, slot: *mut Slot) -> bool {
+        let start = self.base.addr();
+        let end = start + self.count * self.stride;
+        (start..end).contains(&slot.addr())
     }
 }
 
@@ -501,17 +841,18 @@ unsafe fn finalise(cap: Cap, last: bool) {
 
 /// Delete every capability derived from the one in `slot`; the capability
 /// itself stays. Between children, stops if an interrupt is waiting; the
-/// derivation list is its progress, so running it again goes on.
+/// derivation list is its progress, so running it again goes on. A child
+/// that is a zombie is reclaimed (`delete_child`).
 ///
 /// # Safety
 /// `slot` must be a live slot.
-pub unsafe fn revoke(slot: *mut Slot) -> Result<(), crate::preempt::Preempted> {
+pub unsafe fn revoke(slot: *mut Slot) -> Result<(), Preempted> {
     // SAFETY: per the caller's guarantee; children are live slots.
     unsafe {
         while has_children(slot) {
-            delete((*slot).next);
-            if has_children(slot) && crate::preempt::wanted() {
-                return Err(crate::preempt::Preempted);
+            delete_child((*slot).next)?;
+            if has_children(slot) && preempt::wanted() {
+                return Err(Preempted);
             }
         }
     }
@@ -522,8 +863,55 @@ pub unsafe fn revoke(slot: *mut Slot) -> Result<(), crate::preempt::Preempted> {
 pub(crate) mod audit {
     //! The audit's checks of slots and derivation lists (`crate::audit`).
 
-    use super::{Cap, Slot, is_parent_of};
+    use super::{Cap, Slot, is_parent_of, zombie};
     use crate::audit::ledger::{Identity, Ledger};
+
+    /// Check the zombie in `slot`: its container is live; a member is in
+    /// its own container's slot 0; its circle links both ways through live
+    /// slots holding zombies, and holds exactly one top.
+    ///
+    /// # Safety
+    /// `slot` must be a live slot holding a zombie.
+    unsafe fn circle(slot: *mut Slot, ledger: &Ledger) {
+        // SAFETY: per the caller's guarantee.
+        let me = unsafe { zombie(slot) };
+        let named = unsafe { (*slot).cap.named() };
+        let identity = Identity::of(&named).expect("a zombie names an object");
+        let live = ledger.live(identity).is_some();
+        assert!(live, "audit: zombie {slot:p} stands for a dead container");
+        if !me.top {
+            assert!(
+                slot == me.container.base,
+                "audit: member zombie {slot:p} isn't in its container's slot 0"
+            );
+        }
+
+        let mut tops = 0;
+        let mut at = slot;
+        for _ in 0..=crate::audit::ledger::CAPACITY {
+            let linked = ledger.is_slot(at);
+            assert!(linked, "audit: zombie circle at {slot:p} reaches {at:p}, not a live slot");
+            // SAFETY: a live slot; it must hold a zombie.
+            let here = unsafe {
+                assert!(
+                    matches!((*at).cap, Cap::Zombie { .. }),
+                    "audit: zombie circle at {slot:p} reaches {at:p}, which holds no zombie"
+                );
+                zombie(at)
+            };
+            // SAFETY: as above.
+            let back = unsafe { zombie(here.next).prev };
+            assert!(back == at, "audit: zombie {at:p}'s next doesn't link back");
+
+            tops += here.top as usize;
+            at = here.next;
+            if at == slot {
+                assert!(tops == 1, "audit: zombie circle at {slot:p} has {tops} tops");
+                return;
+            }
+        }
+        panic!("audit: zombie circle at {slot:p} doesn't close");
+    }
 
     /// Check `slot` and return its capability. An empty slot is on no list
     /// and keeps no flags. A full one is linked both ways with full
@@ -559,6 +947,10 @@ pub(crate) mod audit {
                 s.revocable,
                 "audit: untyped capability in {slot:p} isn't revocable"
             );
+        }
+        if matches!(s.cap, Cap::Zombie { .. }) {
+            // SAFETY: per the caller's guarantee.
+            unsafe { circle(slot, ledger) };
         }
 
         for neighbour in [s.prev, s.next] {

@@ -163,7 +163,7 @@ fn cnode(cnode: Cap, m: &mut Message) -> Result {
         label::CNODE_DELETE => {
             let slot = target(0, 1)?;
             // SAFETY: as above.
-            unsafe { cspace::delete(slot) };
+            unsafe { cspace::delete(slot) }?;
             Ok(0)
         }
         label::CNODE_IDENTIFY => {
@@ -205,6 +205,9 @@ fn cnode(cnode: Cap, m: &mut Message) -> Result {
             }
             if src_cap.is_null() {
                 return Err(error::FAILED_LOOKUP);
+            }
+            if matches!(src_cap, Cap::Zombie { .. }) {
+                return Err(error::ILLEGAL_OPERATION);
             }
             if op == label::CNODE_MOVE {
                 // SAFETY: both live; dest is empty.
@@ -249,7 +252,7 @@ fn tcb(target: *mut Tcb, m: &mut Message) -> Result {
                 // SAFETY: target is a live TCB; its slots are live slots.
                 let dest = unsafe { &raw mut (*target).slots[*index] };
                 // SAFETY: as above.
-                unsafe { cspace::delete(dest) };
+                unsafe { cspace::delete(dest) }?;
                 if let Some((src, cap)) = *source {
                     let copy = derive(src, cap)?;
                     // SAFETY: both live; dest was just emptied.
@@ -337,7 +340,7 @@ fn tcb(target: *mut Tcb, m: &mut Message) -> Result {
             // SAFETY: target is a live TCB; its slots are live.
             let dest = unsafe { &raw mut (*target).slots[thread::FAULT_SLOT] };
             // SAFETY: as above.
-            unsafe { cspace::delete(dest) };
+            unsafe { cspace::delete(dest) }?;
             if let Some((src, cap)) = handler {
                 let copy = derive(src, cap)?;
                 // SAFETY: both live; dest was just emptied.
@@ -389,6 +392,8 @@ pub(crate) fn derive(slot: *mut Slot, cap: Cap) -> Result<Cap> {
     use crate::arch::{ArchCap, PtMapping};
 
     match cap {
+        // A container being emptied: only delete and revoke may touch it.
+        Cap::Zombie { .. } => Err(error::ILLEGAL_OPERATION),
         // SAFETY: slot is live.
         Cap::Untyped { .. } if unsafe { cspace::has_children(slot) } => Err(error::REVOKE_FIRST),
         Cap::Arch(ArchCap::PageTable { mapping, .. }) if mapping == PtMapping::Unmapped => {

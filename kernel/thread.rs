@@ -332,7 +332,12 @@ pub(crate) mod audit {
         let kinds = [
             (
                 CSPACE_SLOT,
-                matches!(t.slots[CSPACE_SLOT].cap, Cap::Null | Cap::CNode { .. }),
+                // A zombie: the thread is being deleted (a member) or its
+                // old space is (a top, when configuring was preempted).
+                matches!(
+                    t.slots[CSPACE_SLOT].cap,
+                    Cap::Null | Cap::CNode { .. } | Cap::Zombie { .. }
+                ),
             ),
             (
                 VSPACE_SLOT,

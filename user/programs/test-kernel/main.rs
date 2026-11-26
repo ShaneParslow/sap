@@ -15,6 +15,7 @@
 
 mod caps;
 mod cheri;
+mod deletion;
 mod endpoints;
 mod faults;
 mod hostile;
@@ -51,6 +52,7 @@ fn sap_main(boot_info: usize, _: usize, _: usize) -> ! {
     random::operations(info);
     latency::calls(info);
     latency::preemption(info);
+    deletion::deletions(info);
 
     println!("all kernel tests passed");
     sap_rt::print::halt(false)

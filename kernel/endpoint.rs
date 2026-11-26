@@ -145,6 +145,9 @@ unsafe fn transfer_caps(from: *mut Tcb, to: *mut Tcb, requested: usize) -> usize
                 break;
             }
             let Ok((slot, cap)) = cspace::lookup_cap(from_root, (*src).caps[sent]) else { break };
+            if matches!(cap, Cap::Zombie { .. }) {
+                break;
+            }
             if moves & (1 << sent) != 0 {
                 cspace::move_cap(slot, dest);
             } else {

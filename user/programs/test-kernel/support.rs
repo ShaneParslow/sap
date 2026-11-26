@@ -17,6 +17,11 @@ pub const TCB: usize = init_slot::TCB;
 /// The root CNode.
 pub const CNODE: usize = init_slot::CNODE;
 
+/// Whether the kernel runs the audit (`cargo run --features audit`), whose
+/// ledger holds 2^15 objects and which checks the whole kernel at every
+/// return to user: tests that make many objects make fewer under it.
+pub const AUDIT: bool = option_env!("SAP_KERNEL_AUDIT").is_some();
+
 /// Rights for an ordinary writable mapping.
 pub const RW: usize = rights::READ | rights::WRITE;
 
