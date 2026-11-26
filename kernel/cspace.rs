@@ -500,17 +500,22 @@ unsafe fn finalise(cap: Cap, last: bool) {
 }
 
 /// Delete every capability derived from the one in `slot`; the capability
-/// itself stays.
+/// itself stays. Between children, stops if an interrupt is waiting; the
+/// derivation list is its progress, so running it again goes on.
 ///
 /// # Safety
 /// `slot` must be a live slot.
-pub unsafe fn revoke(slot: *mut Slot) {
+pub unsafe fn revoke(slot: *mut Slot) -> Result<(), crate::preempt::Preempted> {
     // SAFETY: per the caller's guarantee; children are live slots.
     unsafe {
         while has_children(slot) {
             delete((*slot).next);
+            if has_children(slot) && crate::preempt::wanted() {
+                return Err(crate::preempt::Preempted);
+            }
         }
     }
+    Ok(())
 }
 
 #[cfg(feature = "audit")]

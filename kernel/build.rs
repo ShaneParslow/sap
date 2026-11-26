@@ -23,6 +23,12 @@ fn main() {
     // test-kernel's random operations read it (random.rs).
     println!("cargo:rerun-if-env-changed=SAP_SEED");
     let root = std::env::var("SAP_ROOT").unwrap_or_else(|_| "init".into());
+
+    // test-kernel sizes some tests down for the audit's ledger.
+    if std::env::var_os("CARGO_FEATURE_AUDIT").is_some() {
+        // SAFETY: the build script is single-threaded.
+        unsafe { std::env::set_var("SAP_KERNEL_AUDIT", "1") };
+    }
     let image = build_user_program(&dir.join("../user"), &root);
     println!("cargo:rustc-env=ROOT_TASK_ELF={}", image.display());
 }

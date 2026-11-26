@@ -4,15 +4,17 @@
 //! it), deleting it (every slot is looked at), deleting a CNode full of
 //! capabilities, and revoking untyped memory with thousands of children.
 //!
-//! This only reports, so the cost is known before preemption points bound
-//! it. TODO: once the kernel has preemption points (I3), check that a
-//! thread of equal priority runs during each of these calls.
+//! The times are only reported. `preemption` checks that a long revoke
+//! lets a thread of equal priority run partway through. TODO: the same for
+//! delete and retype, once they have preemption points (I3).
+
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use sap_rt::abi::{BootInfo, object, rights};
 use sap_rt::cnode::SlotRef;
-use sap_rt::{println, sys};
+use sap_rt::{println, sys, tcb};
 
-use crate::support::{make, ok, slot, try_retype, untyped_at_least};
+use crate::support::{TCB, make, ok, slot, spawn_with, try_retype, untyped_at_least};
 
 /// The largest CNode made here, in radix bits, and the untyped region it
 /// is made from (64-byte slots).
@@ -88,5 +90,81 @@ pub fn calls(info: &BootInfo) {
     println!("latency: revoke untyped memory with {children} children: {revoked} us");
 
     ok("delete the region", slot(region).delete());
+    ok("revoke the parent", slot(parent).revoke());
+}
+
+/// Whether the kernel runs the audit, whose ledger holds 2^15 objects.
+const AUDIT: bool = option_env!("SAP_KERNEL_AUDIT").is_some();
+
+/// Children of the untyped memory `preemption` revokes: more than a time
+/// slice's worth of deleting, or under the audit as many as its ledger
+/// holds room for (there the kernel stops at preemption points without an
+/// interrupt too, so the restarts are exercised anyway).
+const MANY_RADIX: usize = if AUDIT { 13 } else { 18 };
+
+/// Counted by `spinner` whenever it runs.
+static SPINS: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn spinner(_: usize, _: usize, _: usize) -> ! {
+    loop {
+        SPINS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Revoke untyped memory with 2^18 children (about 85 ms on QEMU, longer
+/// than a 50 ms time slice) while a thread of the same priority spins: the
+/// revoke must stop for the timer partway through and let it run, then
+/// finish when it is resumed. Under the audit, only that it finishes.
+pub fn preemption(info: &BootInfo) {
+    let parent = untyped_at_least(info, (BIG_BITS + 1) as u8);
+    let base = info.empty.start + 960;
+    let tables = base;
+    let objects = base + 1;
+    let table = base + 2;
+    let spinner_memory = base + 3;
+    let spinner_slots = base + 4;
+
+    // The children's slots come from one region, the children from
+    // another, so revoking the second deletes them one by one.
+    let carve = try_retype(parent, object::UNTYPED, BIG_BITS, tables, 1);
+    ok("carve the table's region", carve);
+    let carve = try_retype(parent, object::UNTYPED, BIG_BITS - 2, objects, 1);
+    ok("carve the objects' region", carve);
+    let carve = try_retype(parent, object::UNTYPED, 16, spinner_memory, 1);
+    ok("carve the spinner's region", carve);
+    ok(
+        "the children's table",
+        try_retype(tables, object::CNODE, MANY_RADIX, table, 1),
+    );
+
+    let table_root = SlotRef {
+        root: table,
+        index: 0,
+        depth: 0,
+    };
+    let children = 1usize << MANY_RADIX;
+    for first in (0..children).step_by(256) {
+        let made = sap_rt::untyped::retype(objects, object::ENDPOINT, 0, table_root, first, 256);
+        ok("children", made);
+    }
+
+    // The spinner has this thread's priority, so it runs only when this
+    // thread's slice ends.
+    let va = 0x18_0000_0000;
+    let thread = spawn_with(spinner_memory, spinner_slots, va, spinner, [0; 3], false);
+    ok("spinner priority", tcb::set_priority(thread, TCB, 255));
+    ok("start the spinner", tcb::resume(thread));
+    sys::yield_now();
+
+    let before = SPINS.load(Ordering::Relaxed);
+    let revoked = timed(info, || ok("revoke the children", slot(objects).revoke()));
+    let during = SPINS.load(Ordering::Relaxed) - before;
+    println!("latency: revoke {children} children: {revoked} us, the spinner ran {during} times");
+    assert!(
+        during > 0 || AUDIT,
+        "a {revoked} us revoke ran without letting a thread of equal priority run"
+    );
+
+    ok("stop the spinner", tcb::suspend(thread));
     ok("revoke the parent", slot(parent).revoke());
 }

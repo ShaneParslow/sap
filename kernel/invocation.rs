@@ -18,6 +18,16 @@ use crate::untyped;
 /// An invocation's result: the number of result words, or an error code.
 pub type Result<T = usize> = core::result::Result<T, usize>;
 
+/// Not an error code the caller sees: the invocation stopped at a
+/// preemption point, and the call is restarted to go on.
+const PREEMPTED: usize = usize::MAX;
+
+impl From<crate::preempt::Preempted> for usize {
+    fn from(_: crate::preempt::Preempted) -> usize {
+        PREEMPTED
+    }
+}
+
 impl From<LookupError> for usize {
     fn from(_: LookupError) -> usize {
         error::FAILED_LOOKUP
@@ -88,6 +98,13 @@ pub unsafe fn call(tcb: *const Tcb, context: &mut UserContext) {
         Ok((slot, cap)) => invoke(slot, cap, &mut message),
         Err(e) => Err(e.into()),
     };
+
+    // Run the call again when the thread next runs, after the interrupt.
+    if reply == Err(PREEMPTED) {
+        message.context.restart_syscall();
+        return;
+    }
+
     let info = match reply {
         Ok(results) => MessageInfo::new(error::OK, 0, results),
         Err(code) => MessageInfo::new(code, 0, 0),
@@ -140,7 +157,7 @@ fn cnode(cnode: Cap, m: &mut Message) -> Result {
         label::CNODE_REVOKE => {
             let slot = target(0, 1)?;
             // SAFETY: lookup returns live slots.
-            unsafe { cspace::revoke(slot) };
+            unsafe { cspace::revoke(slot) }?;
             Ok(0)
         }
         label::CNODE_DELETE => {

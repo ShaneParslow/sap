@@ -140,6 +140,13 @@ pub fn disable_interrupts() {
     unsafe { riscv::register::sstatus::clear_sie() };
 }
 
+/// Whether an interrupt is waiting to be taken: a long kernel call checks
+/// this between steps, and stops to let it in (a preemption point).
+pub fn interrupt_pending() -> bool {
+    let pending = riscv::register::sip::read();
+    pending.stimer() || pending.sext()
+}
+
 /// Sleep until an interrupt arrives (or return spuriously).
 pub fn wait_for_interrupt() {
     riscv::asm::wfi();

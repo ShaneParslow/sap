@@ -50,6 +50,7 @@ fn sap_main(boot_info: usize, _: usize, _: usize) -> ! {
     teardown::every_state(info);
     random::operations(info);
     latency::calls(info);
+    latency::preemption(info);
 
     println!("all kernel tests passed");
     sap_rt::print::halt(false)

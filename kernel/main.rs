@@ -16,6 +16,7 @@ mod invocation;
 mod log;
 mod mm;
 mod notification;
+mod preempt;
 mod root_task;
 mod sched;
 mod syscall;
