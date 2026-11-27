@@ -54,6 +54,7 @@ fn sap_main(boot_info: usize, _: usize, _: usize) -> ! {
     random::operations(info);
     latency::calls(info);
     latency::preemption(info);
+    latency::reset_preemption(info);
     deletion::deletions(info);
     cycles::reclaimed(info);
 

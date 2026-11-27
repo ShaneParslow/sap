@@ -27,6 +27,9 @@
 #   catches a kernel spinning without progress.
 # - limit: SAP_LIMIT seconds in all (default 7200).
 #
+# SAP_QEMU_MEMORY gives the machine that much memory (QEMU's -m, e.g. 1G);
+# plain QEMU's default is 128 MiB, CHERI-QEMU's here 1 GiB.
+#
 # The last line says how it ended: PASS, FAIL, IDLE, SILENT or LIMIT, with
 # the time taken. The exit status is 0 only for PASS.
 set -euo pipefail
@@ -98,6 +101,9 @@ main() {
       -bios "$root/toolchain/out/opensbi/share/opensbi/l64pc128/generic/firmware/fw_jump.bin")
   else
     qemu=(qemu-system-riscv64 -machine virt -nographic -bios default)
+    if [ -n "${SAP_QEMU_MEMORY:-}" ]; then
+      qemu+=(-m "$SAP_QEMU_MEMORY")
+    fi
   fi
 
   start=$(date +%s)

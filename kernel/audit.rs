@@ -38,21 +38,23 @@ use crate::thread::{TCB_SLOTS, Tcb};
 use ledger::{Entry, Identity, Ledger};
 
 /// Audit every this many returns to user mode (`SAP_AUDIT_INTERVAL`).
-const INTERVAL: usize = parse_interval(env!("SAP_AUDIT_INTERVAL"));
+const INTERVAL: usize = parse_count(env!("SAP_AUDIT_INTERVAL"));
 
-const fn parse_interval(text: &str) -> usize {
+/// A count from a build setting (`SAP_AUDIT_INTERVAL`, `SAP_INJECT_EVERY`):
+/// a decimal number, at least 1. Checked at compile time.
+pub(crate) const fn parse_count(text: &str) -> usize {
     let digits = text.as_bytes();
     let mut value = 0;
     let mut i = 0;
     while i < digits.len() {
         assert!(
             digits[i].is_ascii_digit(),
-            "SAP_AUDIT_INTERVAL must be a number"
+            "a SAP_ count setting must be a number"
         );
         value = value * 10 + (digits[i] - b'0') as usize;
         i += 1;
     }
-    assert!(value > 0, "SAP_AUDIT_INTERVAL must be at least 1");
+    assert!(value > 0, "a SAP_ count setting must be at least 1");
     value
 }
 

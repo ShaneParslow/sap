@@ -7,13 +7,16 @@
 //!
 //! The times are only reported. `preemption` checks that a long revoke
 //! lets a thread of equal priority run partway through; deletion.rs does
-//! the same for deletes. A reset can't outlast a time slice in QEMU's
-//! 128 MiB (zeroing is about 4 GB/s there), so its preemption points are
-//! exercised only under the audit, which also stops without an interrupt.
+//! the same for deletes, and `reset_preemption` for a reset's zeroing. A
+//! reset outlasts a time slice only in a region of 256 MiB or more (zeroing
+//! is about 4 GB/s on QEMU), which needs a machine with more than QEMU's
+//! default 128 MiB (`SAP_QEMU_MEMORY=1G tools/test-run.sh ...`); with less,
+//! it reports itself skipped, and the audit's injected stops exercise the
+//! reset's preemption points instead.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use sap_rt::abi::{BootInfo, object, rights};
+use sap_rt::abi::{BootInfo, UntypedDesc, object, rights};
 use sap_rt::cnode::SlotRef;
 use sap_rt::{println, sys, tcb};
 
@@ -176,4 +179,72 @@ pub fn preemption(info: &BootInfo) {
 
     ok("stop the spinner", tcb::suspend(thread));
     ok("revoke the parent", slot(parent).revoke());
+}
+
+/// The region `reset_preemption` resets: 256 MiB, about 70 ms of zeroing on
+/// QEMU, longer than a 50 ms time slice.
+const RESET_BITS: u8 = 28;
+
+/// Reset an untyped region of 256 MiB while a thread of the same priority
+/// spins: the zeroing must stop for the timer partway through and let it
+/// run. Skipped without a free region that big, and under the audit.
+pub fn reset_preemption(info: &BootInfo) {
+    // The region, and another one for the spinner's memory.
+    let regions = &info.untyped_list[..info.untyped.len()];
+    let fits = |region: &UntypedDesc, bits| region.size_bits >= bits && region.is_device == 0;
+    let first = |bits, except| {
+        let cptrs = info.untyped.start..info.untyped.end;
+        let mut both = cptrs.zip(regions);
+        both.find(|&(cptr, region)| cptr != except && fits(region, bits))
+    };
+    let Some((parent, _)) = first(RESET_BITS, usize::MAX) else {
+        println!("latency: reset preemption skipped (no 256 MiB region)");
+        return;
+    };
+    let Some((spinner_parent, _)) = first(16, parent) else {
+        panic!("latency: no region for the spinner besides the big one");
+    };
+    if AUDIT {
+        println!("latency: reset preemption skipped (the audit)");
+        return;
+    }
+
+    let base = info.empty.start + 960;
+    let region = base;
+    let halves = base + 1;
+    let spinner_memory = base + 3;
+    let spinner_slots = base + 4;
+    let endpoint = base + 10;
+
+    // Raise the region's waterline to the top with two halves, then revoke
+    // them: nothing lives in it, and all of it is to be zeroed.
+    let bits = RESET_BITS as usize;
+    let carve = try_retype(parent, object::UNTYPED, bits, region, 1);
+    ok("carve the region", carve);
+    let fill = try_retype(region, object::UNTYPED, bits - 1, halves, 2);
+    ok("fill it", fill);
+    ok("empty it", slot(region).revoke());
+    let carve = try_retype(spinner_parent, object::UNTYPED, 16, spinner_memory, 1);
+    ok("carve the spinner's region", carve);
+
+    // The spinner has this thread's priority, so it runs only when this
+    // thread's slice ends.
+    let va = 0x18_0000_0000;
+    let thread = spawn_with(spinner_memory, spinner_slots, va, spinner, [0; 3], false);
+    ok("spinner priority", tcb::set_priority(thread, TCB, 255));
+    ok("start the spinner", tcb::resume(thread));
+    sys::yield_now();
+
+    let before = SPINS.load(Ordering::Relaxed);
+    let reset = timed(info, || make(region, object::ENDPOINT, endpoint));
+    let during = SPINS.load(Ordering::Relaxed) - before;
+    println!("latency: reset 256 MiB and retype: {reset} us, the spinner ran {during} times");
+    assert!(
+        during > 0,
+        "a {reset} us reset ran without letting a thread of equal priority run"
+    );
+
+    ok("stop the spinner", tcb::suspend(thread));
+    ok("revoke the region's parent", slot(parent).revoke());
+    ok("revoke the spinner's parent", slot(spinner_parent).revoke());
 }

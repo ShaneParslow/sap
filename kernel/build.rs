@@ -16,6 +16,12 @@ fn main() {
     let interval = std::env::var("SAP_AUDIT_INTERVAL").unwrap_or_else(|_| "1".into());
     println!("cargo:rustc-env=SAP_AUDIT_INTERVAL={interval}");
 
+    // With the audit, how often a preemption check stops without an
+    // interrupt (preempt.rs).
+    println!("cargo:rerun-if-env-changed=SAP_INJECT_EVERY");
+    let inject = std::env::var("SAP_INJECT_EVERY").unwrap_or_else(|_| "7".into());
+    println!("cargo:rustc-env=SAP_INJECT_EVERY={inject}");
+
     // The root task, embedded with `include_bytes!(env!("ROOT_TASK_ELF"))`:
     // `init`, or the program `SAP_ROOT` names (`test-kernel`). It is always
     // built in release mode: it is small, and its size is part of the kernel

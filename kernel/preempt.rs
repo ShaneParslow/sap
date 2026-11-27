@@ -10,7 +10,9 @@
 //!
 //! With the audit, every `INJECT_EVERY`th check also stops, so every test
 //! exercises the stopped and restarted paths, and the audit checks the
-//! kernel after each stop.
+//! kernel after each stop. `SAP_INJECT_EVERY=N` at build time sets it (7 by
+//! default; 1 stops at every check, which still makes progress: every call
+//! takes at least one step).
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -37,6 +39,7 @@ pub fn wanted() -> bool {
     checks.is_multiple_of(LOOK_EVERY) && crate::arch::interrupt_pending()
 }
 
-/// With the audit, how often a check stops without an interrupt.
+/// With the audit, how often a check stops without an interrupt
+/// (`SAP_INJECT_EVERY`).
 #[cfg(feature = "audit")]
-const INJECT_EVERY: usize = 7;
+const INJECT_EVERY: usize = crate::audit::parse_count(env!("SAP_INJECT_EVERY"));
