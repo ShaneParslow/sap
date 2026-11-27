@@ -2,20 +2,23 @@
 //! only way kernel objects come into existence after boot, so every object's
 //! memory is accounted to whoever held the untyped capability.
 //!
-//! An untyped capability hands out memory with a watermark (`free_index`):
-//! objects are placed at the next suitably aligned address, and memory below
-//! the watermark is never reused while anything retyped from the region
-//! still exists.
+//! An untyped capability is a bump allocator: the capability itself records
+//! a waterline (`Cap::Untyped::waterline`, seL4's `freeIndex`), the offset
+//! below which the region has been handed out. Each object is placed at the
+//! next address above the waterline aligned to its own size, and the
+//! waterline moves past it. There is no free list: memory below the
+//! waterline is never reused while anything retyped from the region still
+//! exists.
 //!
-//! Memory above the watermark is always zero, so new objects need no
+//! Memory above the waterline is always zero, so new objects need no
 //! zeroing. Once everything retyped from a region is gone (it has no
-//! children), the next retype *resets* it: the memory below the watermark,
+//! children), the next retype *resets* it: the memory below the waterline,
 //! which old objects may have written, is zeroed from the top down, a chunk
-//! at a time, the watermark following it down, with a preemption point
+//! at a time, the waterline following it down, with a preemption point
 //! after each chunk. Zeroing a large region takes as long as it is big, so
 //! the reset stops for interrupts and goes on when the call is restarted,
 //! on the time of whoever retypes: the memory is theirs. Device memory is
-//! never zeroed; its reset only lowers the watermark.
+//! never zeroed; its reset only lowers the waterline.
 
 use sap_abi::{error, object, rights};
 
@@ -85,7 +88,7 @@ pub unsafe fn retype(slot: *mut Slot, request: &Request) -> Result<(), usize> {
         size_bits: region_bits,
         device,
         base,
-        free_index,
+        waterline,
     } = region
     else {
         return Err(error::INVALID_CAPABILITY);
@@ -121,11 +124,11 @@ pub unsafe fn retype(slot: *mut Slot, request: &Request) -> Result<(), usize> {
         return Err(error::DELETE_FIRST);
     }
 
-    // Placement: after the watermark, or from the start if everything
+    // Placement: after the waterline, or from the start if everything
     // retyped from this region is gone, once the region is reset.
     // SAFETY: slot is live.
     let reset = unsafe { !cspace::has_children(slot) };
-    let start = if reset { 0 } else { free_index };
+    let start = if reset { 0 } else { waterline };
     let aligned = start.next_multiple_of(1 << bits);
     let end = aligned + (request.count << bits);
     if bits > region_bits as usize || end > 1 << region_bits {
@@ -138,9 +141,9 @@ pub unsafe fn retype(slot: *mut Slot, request: &Request) -> Result<(), usize> {
         unsafe { reset_region(slot) }?;
     }
 
-    // Commit: advance the watermark, then create and record each object.
+    // Commit: advance the waterline, then create and record each object.
     // SAFETY: slot is live and holds this untyped capability.
-    unsafe { set_watermark(slot, end) };
+    unsafe { set_waterline(slot, end) };
     for i in 0..request.count {
         let pa = base + aligned + (i << bits);
         #[cfg(feature = "audit")]
@@ -158,10 +161,10 @@ pub unsafe fn retype(slot: *mut Slot, request: &Request) -> Result<(), usize> {
     Ok(())
 }
 
-/// Reset the untyped region in `slot`: zero the memory below its watermark
-/// from the top down, a chunk at a time, lowering the watermark after each
+/// Reset the untyped region in `slot`: zero the memory below its waterline
+/// from the top down, a chunk at a time, lowering the waterline after each
 /// chunk, until it is at the bottom. Stops at a preemption point after any
-/// chunk but the last; the watermark is its progress, so a restarted call
+/// chunk but the last; the waterline is its progress, so a restarted call
 /// goes on from there.
 ///
 /// # Safety
@@ -173,7 +176,7 @@ unsafe fn reset_region(slot: *mut Slot) -> Result<(), Preempted> {
     let Cap::Untyped {
         device,
         base,
-        free_index,
+        waterline,
         ..
     } = region
     else {
@@ -182,23 +185,23 @@ unsafe fn reset_region(slot: *mut Slot) -> Result<(), Preempted> {
 
     // Device memory may be registers: it is never zeroed.
     let chunk = 1usize << RESET_CHUNK_BITS;
-    let mut watermark = if device { 0 } else { free_index };
-    while watermark > 0 {
-        let bottom = (watermark - 1) & !(chunk - 1);
+    let mut waterline = if device { 0 } else { waterline };
+    while waterline > 0 {
+        let bottom = (waterline - 1) & !(chunk - 1);
         let at = arch::phys_to_virt(base + bottom) as *mut u8;
-        // SAFETY: below the watermark of a region with no children, nothing
+        // SAFETY: below the waterline of a region with no children, nothing
         // uses the memory.
-        unsafe { core::ptr::write_bytes(at, 0, watermark - bottom) };
+        unsafe { core::ptr::write_bytes(at, 0, waterline - bottom) };
 
-        watermark = bottom;
+        waterline = bottom;
         // SAFETY: slot is live (caller's guarantee).
-        unsafe { set_watermark(slot, watermark) };
-        if watermark > 0 && preempt::wanted() {
+        unsafe { set_waterline(slot, waterline) };
+        if waterline > 0 && preempt::wanted() {
             return Err(Preempted);
         }
     }
     // SAFETY: as above.
-    unsafe { set_watermark(slot, 0) };
+    unsafe { set_waterline(slot, 0) };
 
     #[cfg(feature = "audit")]
     if let Some((base, bits)) = region.extent() {
@@ -207,19 +210,19 @@ unsafe fn reset_region(slot: *mut Slot) -> Result<(), Preempted> {
     Ok(())
 }
 
-/// Set the watermark of the untyped capability in `slot`.
+/// Set the waterline of the untyped capability in `slot`.
 ///
 /// # Safety
 /// `slot` must be a live slot holding an untyped capability.
-unsafe fn set_watermark(slot: *mut Slot, value: usize) {
+unsafe fn set_waterline(slot: *mut Slot, value: usize) {
     // SAFETY: per the caller's guarantee.
-    if let Cap::Untyped { free_index, .. } = unsafe { &mut (*slot).cap } {
-        *free_index = value;
+    if let Cap::Untyped { waterline, .. } = unsafe { &mut (*slot).cap } {
+        *waterline = value;
     }
 }
 
 /// With the audit: check that the `2^bits` bytes at `pa` that a new object
-/// takes are zero, as all memory above a watermark must be.
+/// takes are zero, as all memory above a waterline must be.
 #[cfg(feature = "audit")]
 fn check_zero(pa: usize, bits: usize) {
     let words = arch::phys_to_virt(pa) as *const usize;
@@ -241,7 +244,7 @@ fn create(object_type: usize, size_bits: usize, pa: usize, device: bool) -> Cap 
             size_bits: size_bits as u8,
             device,
             base: pa,
-            free_index: 0,
+            waterline: 0,
         },
 
         // SAFETY: the TCB's memory is zero and belongs to it.

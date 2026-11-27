@@ -7,7 +7,7 @@
 //!
 //! Every object is made from a region of exactly its size, and each cycle
 //! is made and reclaimed `ROUNDS` times, revoking a different member's
-//! memory each time. An object left alive keeps its region's watermark up,
+//! memory each time. An object left alive keeps its region's waterline up,
 //! so the next round's retype from that region fails: running for as long
 //! as it likes leaves nothing behind.
 

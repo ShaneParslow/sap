@@ -191,11 +191,11 @@ pub unsafe fn insert_derived(cap: Cap, src: *mut Slot, dest: *mut Slot) {
             // The copy takes the whole region over.
             if let Cap::Untyped {
                 size_bits,
-                free_index,
+                waterline,
                 ..
             } = &mut (*src).cap
             {
-                *free_index = 1 << *size_bits;
+                *waterline = 1 << *size_bits;
             }
         }
 
@@ -1201,7 +1201,7 @@ pub(crate) mod audit {
     }
 
     /// Check the objects in the untyped region whose capability is in
-    /// `slot`: none is live above its watermark, and every live one is
+    /// `slot`: none is live above its waterline, and every live one is
     /// among its descendants, so revoking it reaches them all.
     ///
     /// # Safety
@@ -1213,7 +1213,7 @@ pub(crate) mod audit {
         let Cap::Untyped {
             base,
             size_bits,
-            free_index,
+            waterline,
             ..
         } = s.cap
         else {
@@ -1221,10 +1221,10 @@ pub(crate) mod audit {
         };
         let end = base + (1usize << size_bits);
 
-        let above = ledger.live_count(base + free_index, end);
+        let above = ledger.live_count(base + waterline, end);
         assert!(
             above == 0,
-            "audit: untyped {slot:p} has {above} live object(s) above its watermark"
+            "audit: untyped {slot:p} has {above} live object(s) above its waterline"
         );
 
         let mut descendants = 0;

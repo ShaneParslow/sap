@@ -3,7 +3,7 @@
 //!
 //! Representation and rules follow seL4. Each variant records the object's
 //! address and the per-capability state that seL4 keeps in its capability
-//! bits (an untyped region's watermark, a frame's mapping). Architecture
+//! bits (an untyped region's waterline, a frame's mapping). Architecture
 //! objects (page tables, frames) are in `Cap::Arch`.
 //!
 //! An all-zero `Cap` is `Cap::Null`, so zeroed memory is a table of empty
@@ -24,13 +24,15 @@ use crate::thread::TCB_BITS;
 pub enum Cap {
     Null = 0,
 
-    /// Untyped memory at physical `base`, `1 << size_bits` bytes, of which
-    /// the first `free_index` bytes have been retyped into objects.
+    /// Untyped memory at physical `base`, `1 << size_bits` bytes. Objects
+    /// are retyped from it above its `waterline`, an offset into the region
+    /// that only rises until the region resets (untyped.rs); below it are
+    /// objects, live or dead, and above it zeroed memory.
     Untyped {
         size_bits: u8,
         device: bool,
         base: usize,
-        free_index: usize,
+        waterline: usize,
     },
 
     /// A table of `1 << radix` slots at kernel address `ptr`. Resolving an

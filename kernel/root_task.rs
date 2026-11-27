@@ -363,7 +363,7 @@ fn thread_slots(tcb: *mut Tcb, caps: &RootCaps, space: &RootSpace) {
 
 /// Everything still free becomes untyped memory, in naturally aligned
 /// power-of-two blocks, each described in `info`. Its contents are
-/// unknown, so its watermark starts at the top: the first retype from it
+/// unknown, so its waterline starts at the top: the first retype from it
 /// zeroes it (untyped.rs). Returns the slots they fill.
 fn untyped_caps(caps: &mut RootCaps, alloc: &BootAllocator, info: &mut BootInfo) -> SlotRange {
     caps.range(|caps| {
@@ -386,7 +386,7 @@ fn untyped_caps(caps: &mut RootCaps, alloc: &BootAllocator, info: &mut BootInfo)
                 caps.push(Cap::Untyped {
                     base: start,
                     size_bits: bits as u8,
-                    free_index: 1 << bits,
+                    waterline: 1 << bits,
                     device: false,
                 });
                 info.untyped_list[count] = UntypedDesc {
