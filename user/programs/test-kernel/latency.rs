@@ -1,12 +1,15 @@
-//! How long the longest kernel calls a program can make take. The kernel
-//! runs with interrupts off, so each is a stretch in which nothing else
-//! runs and no interrupt is taken: retyping a large CNode (the kernel zeroes
-//! it), deleting it (every slot is looked at), deleting a CNode full of
+//! How long the longest kernel calls a program can make take: retyping a
+//! large CNode, deleting it (every slot is looked at), resetting the region
+//! it was in (the kernel zeroes what it used), deleting a CNode full of
 //! capabilities, and revoking untyped memory with thousands of children.
+//! The kernel runs with interrupts off, so each would be a stretch in which
+//! nothing else runs, but for the preemption points each one stops at.
 //!
 //! The times are only reported. `preemption` checks that a long revoke
-//! lets a thread of equal priority run partway through. TODO: the same for
-//! delete and retype, once they have preemption points (I3).
+//! lets a thread of equal priority run partway through; deletion.rs does
+//! the same for deletes. A reset can't outlast a time slice in QEMU's
+//! 128 MiB (zeroing is about 4 GB/s there), so its preemption points are
+//! exercised only under the audit, which also stops without an interrupt.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -47,7 +50,8 @@ pub fn calls(info: &BootInfo) {
     let carve = try_retype(parent, object::UNTYPED, BIG_BITS + 1, region, 1);
     ok("carve the region", carve);
 
-    // A large CNode: zeroing it, then looking at every slot to delete it.
+    // A large CNode: making it, looking at every slot to delete it, then
+    // zeroing the memory it used when the region is next retyped from.
     let made = timed(info, || {
         ok(
             "big CNode",
@@ -55,10 +59,15 @@ pub fn calls(info: &BootInfo) {
         );
     });
     let deleted = timed(info, || ok("delete it", slot(big).delete()));
+    ok("revoke the region", slot(region).revoke());
+    let reset = timed(info, || make(region, object::ENDPOINT, ep));
+    ok("delete the endpoint", slot(ep).delete());
+
     let slots = 1usize << BIG_RADIX;
     let kib = (slots * 64) >> 10;
     println!("latency: retype a {slots}-slot CNode ({kib} KiB): {made} us");
     println!("latency: delete it, empty: {deleted} us");
+    println!("latency: reset its region, zeroing {kib} KiB, and retype: {reset} us");
     ok("revoke the region", slot(region).revoke());
 
     // A CNode full of capabilities, each deleted in turn.

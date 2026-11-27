@@ -5,22 +5,35 @@
 //! An untyped capability hands out memory with a watermark (`free_index`):
 //! objects are placed at the next suitably aligned address, and memory below
 //! the watermark is never reused while anything retyped from the region
-//! still exists. Once all of it has been revoked (no children remain), the
-//! next retype resets the watermark to zero. Objects are zeroed when
-//! created.
+//! still exists.
+//!
+//! Memory above the watermark is always zero, so new objects need no
+//! zeroing. Once everything retyped from a region is gone (it has no
+//! children), the next retype *resets* it: the memory below the watermark,
+//! which old objects may have written, is zeroed from the top down, a chunk
+//! at a time, the watermark following it down, with a preemption point
+//! after each chunk. Zeroing a large region takes as long as it is big, so
+//! the reset stops for interrupts and goes on when the call is restarted,
+//! on the time of whoever retypes: the memory is theirs. Device memory is
+//! never zeroed; its reset only lowers the watermark.
 
 use sap_abi::{error, object, rights};
 
 use crate::arch;
 use crate::cap::Cap;
-use crate::cspace::{self, Slot, SLOT_BITS};
+use crate::cspace::{self, SLOT_BITS, Slot};
 use crate::endpoint::{ENDPOINT_BITS, REPLY_BITS};
 use crate::notification::NOTIFICATION_BITS;
-use crate::thread::{Tcb, TCB_BITS};
+use crate::preempt::{self, Preempted};
+use crate::thread::{TCB_BITS, Tcb};
 
 /// The largest CNode, in bits of slots (seL4 allows up to the word size; 26
 /// bits is a 4 GiB table).
 const MAX_CNODE_RADIX: usize = 26;
+
+/// How much a reset zeroes between preemption points: one page, about a
+/// microsecond on QEMU.
+const RESET_CHUNK_BITS: usize = 12;
 
 /// What the caller asked for.
 pub struct Request {
@@ -36,18 +49,21 @@ pub struct Request {
 fn object_bits(object_type: usize, size_bits: usize) -> Result<usize, usize> {
     match object_type {
         object::UNTYPED => {
-            if !(object::MIN_UNTYPED_BITS..=object::MAX_UNTYPED_BITS).contains(&size_bits) {
+            let sizes = object::MIN_UNTYPED_BITS..=object::MAX_UNTYPED_BITS;
+            if !sizes.contains(&size_bits) {
                 return Err(error::RANGE_ERROR);
             }
             Ok(size_bits)
         }
-        object::TCB => Ok(TCB_BITS),
+
         object::CNODE => {
             if !(1..=MAX_CNODE_RADIX).contains(&size_bits) {
                 return Err(error::RANGE_ERROR);
             }
             Ok(size_bits + SLOT_BITS)
         }
+
+        object::TCB => Ok(TCB_BITS),
         object::NOTIFICATION => Ok(NOTIFICATION_BITS),
         object::ENDPOINT => Ok(ENDPOINT_BITS),
         object::REPLY => Ok(REPLY_BITS),
@@ -57,17 +73,28 @@ fn object_bits(object_type: usize, size_bits: usize) -> Result<usize, usize> {
 
 /// Retype part of the untyped memory capability in `slot` per `request`.
 /// Returns an error code without changing anything if the request can't be
-/// met.
+/// met, or `Preempted` if the region's reset stopped partway (the call is
+/// restarted, and goes on with it).
 ///
 /// # Safety
 /// `slot` must be a live slot holding an untyped capability.
 pub unsafe fn retype(slot: *mut Slot, request: &Request) -> Result<(), usize> {
     // SAFETY: per the caller's guarantee.
-    let Cap::Untyped { size_bits: region_bits, device, base, free_index } = (unsafe { (*slot).cap }) else {
+    let region = unsafe { (*slot).cap };
+    let Cap::Untyped {
+        size_bits: region_bits,
+        device,
+        base,
+        free_index,
+    } = region
+    else {
         return Err(error::INVALID_CAPABILITY);
     };
+
     let bits = object_bits(request.object_type, request.size_bits)?;
-    if device && !matches!(request.object_type, object::UNTYPED) && !arch::is_frame_type(request.object_type) {
+    let is_memory = request.object_type == object::UNTYPED;
+    let describes_memory = is_memory || arch::is_frame_type(request.object_type);
+    if device && !describes_memory {
         // Device memory may hold registers; only untyped and frames can
         // describe it.
         return Err(error::INVALID_ARGUMENT);
@@ -77,20 +104,25 @@ pub unsafe fn retype(slot: *mut Slot, request: &Request) -> Result<(), usize> {
     }
 
     // Destination slots: a range of empty slots in a CNode.
-    let Cap::CNode { ptr: dest, radix, .. } = request.dest else {
+    let Cap::CNode {
+        ptr: dest, radix, ..
+    } = request.dest
+    else {
         return Err(error::INVALID_CAPABILITY);
     };
-    if request.offset.checked_add(request.count).is_none_or(|end| end > 1 << radix) {
+    let end = request.offset.checked_add(request.count);
+    if end.is_none_or(|end| end > 1 << radix) {
         return Err(error::RANGE_ERROR);
     }
     let dest_slot = |i: usize| (dest + ((request.offset + i) << SLOT_BITS)) as *mut Slot;
     // SAFETY: the slots are inside the destination CNode.
-    if (0..request.count).any(|i| unsafe { !(*dest_slot(i)).cap.is_null() }) {
+    let occupied = (0..request.count).any(|i| unsafe { !(*dest_slot(i)).cap.is_null() });
+    if occupied {
         return Err(error::DELETE_FIRST);
     }
 
     // Placement: after the watermark, or from the start if everything
-    // retyped from this region has been revoked.
+    // retyped from this region is gone, once the region is reset.
     // SAFETY: slot is live.
     let reset = unsafe { !cspace::has_children(slot) };
     let start = if reset { 0 } else { free_index };
@@ -100,22 +132,22 @@ pub unsafe fn retype(slot: *mut Slot, request: &Request) -> Result<(), usize> {
         return Err(error::NOT_ENOUGH_MEMORY);
     }
 
-    // Commit: advance the watermark, then create and record each object.
-    #[cfg(feature = "audit")]
     if reset {
-        crate::audit::ledger::reclaimed(base, region_bits as usize);
+        // SAFETY: slot is live and holds an untyped capability with no
+        // children.
+        unsafe { reset_region(slot) }?;
     }
+
+    // Commit: advance the watermark, then create and record each object.
     // SAFETY: slot is live and holds this untyped capability.
-    unsafe {
-        (*slot).cap = Cap::Untyped { size_bits: region_bits, device, base, free_index: end };
-    }
+    unsafe { set_watermark(slot, end) };
     for i in 0..request.count {
         let pa = base + aligned + (i << bits);
+        #[cfg(feature = "audit")]
         if !device {
-            // SAFETY: this memory is inside the region and above the old
-            // watermark (or the region has no children), so nothing uses it.
-            unsafe { core::ptr::write_bytes(arch::phys_to_virt(pa) as *mut u8, 0, 1 << bits) };
+            check_zero(pa, bits);
         }
+
         let cap = create(request.object_type, request.size_bits, pa, device);
         #[cfg(feature = "audit")]
         crate::audit::ledger::created(&cap);
@@ -126,16 +158,116 @@ pub unsafe fn retype(slot: *mut Slot, request: &Request) -> Result<(), usize> {
     Ok(())
 }
 
-/// The capability for a new, zeroed object at physical address `pa`.
+/// Reset the untyped region in `slot`: zero the memory below its watermark
+/// from the top down, a chunk at a time, lowering the watermark after each
+/// chunk, until it is at the bottom. Stops at a preemption point after any
+/// chunk but the last; the watermark is its progress, so a restarted call
+/// goes on from there.
+///
+/// # Safety
+/// `slot` must be a live slot holding an untyped capability with no
+/// children.
+unsafe fn reset_region(slot: *mut Slot) -> Result<(), Preempted> {
+    // SAFETY: per the caller's guarantee.
+    let region = unsafe { (*slot).cap };
+    let Cap::Untyped {
+        device,
+        base,
+        free_index,
+        ..
+    } = region
+    else {
+        unreachable!("reset of a capability that isn't untyped memory");
+    };
+
+    // Device memory may be registers: it is never zeroed.
+    let chunk = 1usize << RESET_CHUNK_BITS;
+    let mut watermark = if device { 0 } else { free_index };
+    while watermark > 0 {
+        let bottom = (watermark - 1) & !(chunk - 1);
+        let at = arch::phys_to_virt(base + bottom) as *mut u8;
+        // SAFETY: below the watermark of a region with no children, nothing
+        // uses the memory.
+        unsafe { core::ptr::write_bytes(at, 0, watermark - bottom) };
+
+        watermark = bottom;
+        // SAFETY: slot is live (caller's guarantee).
+        unsafe { set_watermark(slot, watermark) };
+        if watermark > 0 && preempt::wanted() {
+            return Err(Preempted);
+        }
+    }
+    // SAFETY: as above.
+    unsafe { set_watermark(slot, 0) };
+
+    #[cfg(feature = "audit")]
+    if let Some((base, bits)) = region.extent() {
+        crate::audit::ledger::reclaimed(base, bits as usize);
+    }
+    Ok(())
+}
+
+/// Set the watermark of the untyped capability in `slot`.
+///
+/// # Safety
+/// `slot` must be a live slot holding an untyped capability.
+unsafe fn set_watermark(slot: *mut Slot, value: usize) {
+    // SAFETY: per the caller's guarantee.
+    if let Cap::Untyped { free_index, .. } = unsafe { &mut (*slot).cap } {
+        *free_index = value;
+    }
+}
+
+/// With the audit: check that the `2^bits` bytes at `pa` that a new object
+/// takes are zero, as all memory above a watermark must be.
+#[cfg(feature = "audit")]
+fn check_zero(pa: usize, bits: usize) {
+    let words = arch::phys_to_virt(pa) as *const usize;
+    let count = (1usize << bits) / size_of::<usize>();
+    for i in 0..count {
+        // SAFETY: the object's memory is inside the region, in the direct
+        // map.
+        let word = unsafe { words.add(i).read() };
+        assert!(word == 0, "audit: new object at {pa:#x} isn't zeroed");
+    }
+}
+
+/// The capability for a new object at physical address `pa`, whose memory
+/// is zero.
 fn create(object_type: usize, size_bits: usize, pa: usize, device: bool) -> Cap {
     let ptr = arch::phys_to_virt(pa);
     match object_type {
-        object::UNTYPED => Cap::Untyped { size_bits: size_bits as u8, device, base: pa, free_index: 0 },
-        // SAFETY: the TCB's memory was just zeroed and belongs to it.
-        object::TCB => Cap::Thread { ptr: unsafe { Tcb::init(ptr) } as usize },
-        object::CNODE => Cap::CNode { radix: size_bits as u8, guard_bits: 0, ptr, guard: 0 },
-        object::NOTIFICATION => Cap::Notification { rights: rights::ALL as u8, ptr, badge: 0 },
-        object::ENDPOINT => Cap::Endpoint { rights: rights::ALL as u8, ptr, badge: 0 },
+        object::UNTYPED => Cap::Untyped {
+            size_bits: size_bits as u8,
+            device,
+            base: pa,
+            free_index: 0,
+        },
+
+        // SAFETY: the TCB's memory is zero and belongs to it.
+        object::TCB => Cap::Thread {
+            ptr: unsafe { Tcb::init(ptr) } as usize,
+        },
+
+        object::CNODE => Cap::CNode {
+            radix: size_bits as u8,
+            guard_bits: 0,
+            ptr,
+            guard: 0,
+        },
+
+        object::NOTIFICATION => Cap::Notification {
+            rights: rights::ALL as u8,
+            ptr,
+            badge: 0,
+        },
+
+        object::ENDPOINT => Cap::Endpoint {
+            rights: rights::ALL as u8,
+            ptr,
+            badge: 0,
+        },
+
         object::REPLY => Cap::Reply { ptr },
         other => Cap::Arch(arch::create_object(other, pa)),
     }

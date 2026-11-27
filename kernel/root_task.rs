@@ -10,17 +10,19 @@
 //! space, the frames and page tables of its image, and every byte of free
 //! memory as untyped memory. Its boot-info page says where each is.
 
+use elf::ElfBytes;
 use elf::abi::{EM_RISCV, ET_DYN, PF_R, PF_W, PF_X, PT_LOAD, R_RISCV_RELATIVE};
 use elf::endian::LittleEndian;
-use elf::ElfBytes;
-use sap_abi::{init_slot, BootInfo, SlotRange, UntypedDesc, MAX_BOOT_UNTYPED};
+use elf::segment::{ProgramHeader, SegmentTable};
+use sap_abi::{BootInfo, MAX_BOOT_UNTYPED, SlotRange, UntypedDesc, init_slot, rights};
 
-use crate::arch::{self, AddressSpace, ArchCap, PtMapping, UserContext, UserMapping, FRAME_RIGHTS_ALL, USER_END};
+use crate::arch::{self, AddressSpace, ArchCap, FRAME_RIGHTS_ALL, PtMapping, USER_END};
+use crate::arch::{UserContext, UserMapping};
 use crate::boot::Bytes;
 use crate::cap::Cap;
-use crate::cspace::{self, Slot, SLOT_BITS};
-use crate::mm::{BootAllocator, Perms, PAGE_SIZE};
-use crate::thread::{self, Tcb, MAX_PRIORITY};
+use crate::cspace::{self, SLOT_BITS, Slot};
+use crate::mm::{BootAllocator, PAGE_SIZE, Perms};
+use crate::thread::{self, MAX_PRIORITY, Tcb};
 
 static IMAGE: &[u8] = include_bytes!(env!("ROOT_TASK_ELF"));
 
@@ -41,52 +43,167 @@ const CNODE_RADIX: usize = 12;
 /// The largest untyped region handed out, as seL4 on 64-bit RISC-V.
 const MAX_UNTYPED_BITS: u32 = 38;
 
+/// The root task's ELF file and its program headers.
+type Elf = ElfBytes<'static, LittleEndian>;
+type Segments = SegmentTable<'static, LittleEndian>;
+
 /// Load the root task, give it every capability, and make it runnable. The
 /// rest of free memory becomes its untyped memory, so the boot allocator is
 /// used up here. The caller then starts the scheduler.
 pub fn start(mut alloc: BootAllocator) {
     let alloc = &mut alloc;
-    let elf = ElfBytes::<LittleEndian>::minimal_parse(IMAGE).expect("root task: not an ELF file");
+    let elf = Elf::minimal_parse(IMAGE).expect("root task: not an ELF file");
+    let is_pie = elf.ehdr.e_machine == EM_RISCV && elf.ehdr.e_type == ET_DYN;
     assert!(
-        elf.ehdr.e_machine == EM_RISCV && elf.ehdr.e_type == ET_DYN,
+        is_pie,
         "root task: not a position-independent RISC-V executable"
     );
     let segments = elf.segments().expect("root task: no program headers");
-    let loads = || segments.iter().filter(|s| s.p_type == PT_LOAD);
 
-    // Copy every segment into one contiguous run of frames, at the same
-    // offsets it has in the address space; the gaps and .bss stay zero.
-    let span = loads().map(|s| (s.p_vaddr + s.p_memsz) as usize).max().expect("root task: nothing to load");
+    let image = load_image(&segments, alloc);
+    let relocations = relocate(&elf, image.bytes);
+    let space = address_space(&segments, image.pa, alloc);
+
+    let cnode = root_cnode(alloc);
+    let frame = zeroed_frame(alloc);
+    // SAFETY: a fresh frame, reached through the direct map.
+    let tcb = unsafe { Tcb::init(arch::phys_to_virt(frame)) };
+
+    let mut caps = RootCaps {
+        cnode,
+        next: init_slot::FIRST_FREE,
+    };
+    fixed_caps(&mut caps, tcb, &space);
+    let image_frames = image_frame_caps(&mut caps, space.root);
+    let image_paging = image_table_caps(&mut caps, space.root);
+    thread_slots(tcb, &caps, &space);
+
+    let used_frames = alloc.allocated();
+    // SAFETY: the boot-info page is a frame allocated above, which nothing
+    // else refers to.
+    let info = unsafe { &mut *(arch::phys_to_virt(space.boot_info) as *mut BootInfo) };
+    let untyped = untyped_caps(&mut caps, alloc, info);
+    let empty = SlotRange {
+        start: caps.next,
+        end: 1 << CNODE_RADIX,
+    };
+    fill_boot_info(info, image_frames, image_paging, untyped, empty);
+
+    let entry = LOAD_BASE + elf.ehdr.e_entry as usize;
+    let untyped_bytes: usize = info.untyped_list[..untyped.len()]
+        .iter()
+        .map(|region| 1usize << region.size_bits)
+        .sum();
+    crate::info!(
+        "root task: {} image, {relocations} relocation(s), entry {entry:#x}",
+        Bytes(IMAGE.len())
+    );
+    crate::info!(
+        "root task: {} frame(s), {} page table(s), {} untyped region(s) ({:#}), \
+         {} boot frame(s), {} slot(s) free",
+        image_frames.len(),
+        image_paging.len(),
+        untyped.len(),
+        Bytes(untyped_bytes),
+        used_frames,
+        info.empty.len()
+    );
+
+    #[cfg(feature = "audit")]
+    crate::audit::register_root_task(cnode_cap(cnode), tcb);
+
+    // SAFETY: tcb was initialized above.
+    unsafe { run(tcb, entry) };
+}
+
+/// The root task's image, copied into frames.
+struct Image {
+    /// The physical address of the first frame.
+    pa: usize,
+    /// All of the frames' bytes.
+    bytes: &'static mut [u8],
+}
+
+/// The segments to load.
+fn loads(segments: &Segments) -> impl Iterator<Item = ProgramHeader> + use<> {
+    segments.iter().filter(|s| s.p_type == PT_LOAD)
+}
+
+/// Copy every segment into one contiguous run of frames, at the same
+/// offsets it has in the address space; the gaps and .bss stay zero.
+fn load_image(segments: &Segments, alloc: &mut BootAllocator) -> Image {
+    let span = loads(segments)
+        .map(|s| (s.p_vaddr + s.p_memsz) as usize)
+        .max()
+        .expect("root task: nothing to load");
     let pages = span.div_ceil(PAGE_SIZE);
-    let image_pa = alloc.alloc_contiguous(pages);
-    // SAFETY: the frames were just allocated and the direct map covers them.
-    let image = unsafe { core::slice::from_raw_parts_mut(arch::phys_to_virt(image_pa) as *mut u8, pages * PAGE_SIZE) };
-    image.fill(0);
-    for s in loads() {
-        let (offset, vaddr, filesz) = (s.p_offset as usize, s.p_vaddr as usize, s.p_filesz as usize);
-        image[vaddr..vaddr + filesz].copy_from_slice(&IMAGE[offset..offset + filesz]);
-    }
+    let pa = alloc.alloc_contiguous(pages);
 
-    // Apply relative relocations: each one stores load base + addend at an
-    // offset in the image (pointers in statics, the GOT).
-    let (sections, strings) = elf.section_headers_with_strtab().expect("root task: bad section headers");
-    let (sections, strings) = (sections.expect("root task: no sections"), strings.expect("root task: no strings"));
+    let start = arch::phys_to_virt(pa) as *mut u8;
+    // SAFETY: the frames were just allocated and the direct map covers them.
+    let bytes = unsafe { core::slice::from_raw_parts_mut(start, pages * PAGE_SIZE) };
+    bytes.fill(0);
+
+    for s in loads(segments) {
+        let offset = s.p_offset as usize;
+        let vaddr = s.p_vaddr as usize;
+        let filesz = s.p_filesz as usize;
+        bytes[vaddr..vaddr + filesz].copy_from_slice(&IMAGE[offset..offset + filesz]);
+    }
+    Image { pa, bytes }
+}
+
+/// Apply relative relocations to `image`: each one stores load base +
+/// addend at an offset in the image (pointers in statics, the GOT).
+/// Returns how many there were.
+fn relocate(elf: &Elf, image: &mut [u8]) -> usize {
+    let headers = elf.section_headers_with_strtab();
+    let (sections, strings) = headers.expect("root task: bad section headers");
+    let sections = sections.expect("root task: no sections");
+    let strings = strings.expect("root task: no strings");
+    let is_rela_dyn = |name: &str| name == ".rela.dyn";
+
     let mut relocations = 0;
-    for header in sections.iter().filter(|h| strings.get(h.sh_name as usize).is_ok_and(|name| name == ".rela.dyn")) {
-        for rela in elf.section_data_as_relas(&header).expect("root task: bad relocations") {
-            assert!(rela.r_type == R_RISCV_RELATIVE, "root task: unsupported relocation {}", rela.r_type);
+    for header in sections.iter() {
+        if !strings.get(header.sh_name as usize).is_ok_and(is_rela_dyn) {
+            continue;
+        }
+
+        let relas = elf.section_data_as_relas(&header);
+        for rela in relas.expect("root task: bad relocations") {
+            assert!(
+                rela.r_type == R_RISCV_RELATIVE,
+                "root task: unsupported relocation {}",
+                rela.r_type
+            );
             let at = rela.r_offset as usize;
             let value = (LOAD_BASE as i64 + rela.r_addend) as u64;
             image[at..at + 8].copy_from_slice(&value.to_le_bytes());
             relocations += 1;
         }
     }
+    relocations
+}
 
+/// The root task's address space and the pages the kernel fills for it.
+struct RootSpace {
+    /// The root page table.
+    root: usize,
+    /// Physical addresses of the IPC buffer and boot-info pages.
+    ipc_buffer: usize,
+    boot_info: usize,
+}
+
+/// Build the root task's address space: its segments at `LOAD_BASE` with
+/// the image's permissions, its stack, its IPC buffer and its boot-info
+/// page; then give it its ASID.
+fn address_space(segments: &Segments, image_pa: usize, alloc: &mut BootAllocator) -> RootSpace {
     let mut space = AddressSpace::new_user(alloc);
-    for s in loads() {
+    for s in loads(segments) {
         let start = s.p_vaddr as usize & !(PAGE_SIZE - 1);
         let end = (s.p_vaddr + s.p_memsz) as usize;
         let size = (end - start).next_multiple_of(PAGE_SIZE);
+
         let mut perms = Perms::empty();
         perms.set(Perms::READ, s.p_flags & PF_R != 0);
         perms.set(Perms::WRITE, s.p_flags & PF_W != 0);
@@ -98,98 +215,203 @@ pub fn start(mut alloc: BootAllocator) {
         space.map_user(LOAD_BASE + start, image_pa + start, size, perms, alloc);
     }
 
-    let stack_pa = alloc.alloc_contiguous(STACK_SIZE / PAGE_SIZE);
-    space.map_user(STACK_TOP - STACK_SIZE, stack_pa, STACK_SIZE, Perms::READ | Perms::WRITE, alloc);
+    let read_write = Perms::READ | Perms::WRITE;
+    let stack = alloc.alloc_contiguous(STACK_SIZE / PAGE_SIZE);
+    space.map_user(STACK_TOP - STACK_SIZE, stack, STACK_SIZE, read_write, alloc);
 
-    let ipc_buffer_pa = zeroed_frame(alloc);
-    space.map_user(IPC_BUFFER_VA, ipc_buffer_pa, PAGE_SIZE, Perms::READ | Perms::WRITE, alloc);
-    let boot_info_pa = zeroed_frame(alloc);
-    space.map_user(BOOT_INFO_VA, boot_info_pa, PAGE_SIZE, Perms::READ, alloc);
+    let ipc_buffer = zeroed_frame(alloc);
+    space.map_user(IPC_BUFFER_VA, ipc_buffer, PAGE_SIZE, read_write, alloc);
+    let boot_info = zeroed_frame(alloc);
+    space.map_user(BOOT_INFO_VA, boot_info, PAGE_SIZE, Perms::READ, alloc);
+
     arch::assign_asid(ASID, space.root());
+    RootSpace {
+        root: space.root(),
+        ipc_buffer,
+        boot_info,
+    }
+}
 
-    let cnode_pa = alloc.alloc_contiguous(1 << (CNODE_RADIX + SLOT_BITS - 12));
-    let cnode = arch::phys_to_virt(cnode_pa);
+/// Allocate the root CNode, empty; returns its kernel address.
+fn root_cnode(alloc: &mut BootAllocator) -> usize {
+    let bits = CNODE_RADIX + SLOT_BITS;
+    let pa = alloc.alloc_contiguous(1 << (bits - 12));
+    let cnode = arch::phys_to_virt(pa);
     // SAFETY: just allocated; zeroed slots are empty.
-    unsafe { core::ptr::write_bytes(cnode as *mut u8, 0, 1 << (CNODE_RADIX + SLOT_BITS)) };
-    // SAFETY: a fresh frame, reached through the direct map.
-    let tcb = unsafe { Tcb::init(arch::phys_to_virt(zeroed_frame(alloc))) };
+    unsafe { core::ptr::write_bytes(cnode as *mut u8, 0, 1 << bits) };
+    cnode
+}
 
-    let mut caps = RootCaps { cnode, next: init_slot::FIRST_FREE };
-    let cnode_cap = Cap::CNode {
+/// The root task's capability to its CNode at `cnode`, guarded so a
+/// full-width address resolves in it.
+fn cnode_cap(cnode: usize) -> Cap {
+    Cap::CNode {
         ptr: cnode,
         radix: CNODE_RADIX as u8,
         guard_bits: (usize::BITS as usize - CNODE_RADIX) as u8,
         guard: 0,
-    };
-    let vspace_cap = Cap::Arch(ArchCap::PageTable { pa: space.root(), mapping: PtMapping::Root { asid: ASID } });
-    let frame = |pa, rights: u8, va| Cap::Arch(ArchCap::Frame { size_bits: 12, rights, asid: ASID, pa, va });
-    caps.put(init_slot::TCB, Cap::Thread { ptr: tcb as usize });
-    caps.put(init_slot::CNODE, cnode_cap);
-    caps.put(init_slot::VSPACE, vspace_cap);
-    caps.put(init_slot::IPC_BUFFER, frame(ipc_buffer_pa, FRAME_RIGHTS_ALL, IPC_BUFFER_VA));
-    caps.put(init_slot::BOOT_INFO, frame(boot_info_pa, sap_abi::rights::READ as u8, BOOT_INFO_VA));
-    caps.put(init_slot::ASID_POOL, Cap::Arch(ArchCap::AsidPool));
+    }
+}
 
-    // Capabilities to everything else mapped in the root task's address
-    // space: its frames, then its page tables.
-    let image_frames = caps.range(|caps| {
-        arch::walk_user(space.root(), |m| {
-            if let UserMapping::Page { pa, va, size_bits, writable } = m
-                && va != IPC_BUFFER_VA
-                && va != BOOT_INFO_VA
-            {
-                let rights = if writable { FRAME_RIGHTS_ALL } else { sap_abi::rights::READ as u8 };
-                caps.push(Cap::Arch(ArchCap::Frame { size_bits, rights, asid: ASID, pa, va }));
+/// Frame rights for read-only pages.
+const READ_ONLY: u8 = rights::READ as u8;
+
+/// The root task's capability to its address space, rooted at `root`.
+fn vspace_cap(root: usize) -> Cap {
+    let mapping = PtMapping::Root { asid: ASID };
+    Cap::Arch(ArchCap::PageTable { pa: root, mapping })
+}
+
+/// A capability to the 4 KiB frame at `pa`, mapped at `va`.
+fn frame_cap(pa: usize, rights: u8, va: usize) -> Cap {
+    Cap::Arch(ArchCap::Frame {
+        size_bits: 12,
+        rights,
+        asid: ASID,
+        pa,
+        va,
+    })
+}
+
+/// The capabilities in the root CNode's fixed slots (`init_slot`): its
+/// thread, CNode, address space, IPC buffer, boot-info page and ASID pool.
+fn fixed_caps(caps: &mut RootCaps, tcb: *mut Tcb, space: &RootSpace) {
+    let ipc_buffer = frame_cap(space.ipc_buffer, FRAME_RIGHTS_ALL, IPC_BUFFER_VA);
+    let boot_info = frame_cap(space.boot_info, READ_ONLY, BOOT_INFO_VA);
+
+    caps.put(init_slot::TCB, Cap::Thread { ptr: tcb as usize });
+    caps.put(init_slot::CNODE, cnode_cap(caps.cnode));
+    caps.put(init_slot::VSPACE, vspace_cap(space.root));
+    caps.put(init_slot::IPC_BUFFER, ipc_buffer);
+    caps.put(init_slot::BOOT_INFO, boot_info);
+    caps.put(init_slot::ASID_POOL, Cap::Arch(ArchCap::AsidPool));
+}
+
+/// Capabilities to every other frame mapped in the address space rooted at
+/// `root`: the image's and the stack's. Returns the slots they fill.
+fn image_frame_caps(caps: &mut RootCaps, root: usize) -> SlotRange {
+    caps.range(|caps| {
+        arch::walk_user(root, |mapping| {
+            let UserMapping::Page {
+                pa,
+                va,
+                size_bits,
+                writable,
+            } = mapping
+            else {
+                return;
+            };
+            if va == IPC_BUFFER_VA || va == BOOT_INFO_VA {
+                return;
             }
+
+            let rights = if writable {
+                FRAME_RIGHTS_ALL
+            } else {
+                READ_ONLY
+            };
+            caps.push(Cap::Arch(ArchCap::Frame {
+                size_bits,
+                rights,
+                asid: ASID,
+                pa,
+                va,
+            }));
         })
-    });
-    let image_paging = caps.range(|caps| {
-        arch::walk_user(space.root(), |m| {
-            if let UserMapping::Table { pa, va, level } = m {
-                let mapping = PtMapping::Mapped { asid: ASID, va, level: level as u8 };
+    })
+}
+
+/// Capabilities to the page tables of the address space rooted at `root`.
+/// Returns the slots they fill.
+fn image_table_caps(caps: &mut RootCaps, root: usize) -> SlotRange {
+    caps.range(|caps| {
+        arch::walk_user(root, |mapping| {
+            if let UserMapping::Table { pa, va, level } = mapping {
+                let level = level as u8;
+                let mapping = PtMapping::Mapped {
+                    asid: ASID,
+                    va,
+                    level,
+                };
                 caps.push(Cap::Arch(ArchCap::PageTable { pa, mapping }));
             }
         })
-    });
+    })
+}
 
-    // The thread's own slots hold copies of its CNode, address space and
-    // IPC buffer capabilities, as in seL4.
+/// Fill the thread's own slots with copies of its CNode, address space and
+/// IPC buffer capabilities, as in seL4.
+fn thread_slots(tcb: *mut Tcb, caps: &RootCaps, space: &RootSpace) {
+    let buffer = Cap::Arch(arch::unmapped_frame(space.ipc_buffer, 12, FRAME_RIGHTS_ALL));
     // SAFETY: tcb is live and its slots are empty; the sources were filled
-    // above.
+    // by `fixed_caps`.
     unsafe {
         let t = &mut *tcb;
-        cspace::insert_derived(cnode_cap, caps.slot(init_slot::CNODE), &mut t.slots[thread::CSPACE_SLOT]);
-        cspace::insert_derived(vspace_cap, caps.slot(init_slot::VSPACE), &mut t.slots[thread::VSPACE_SLOT]);
-        let buffer = Cap::Arch(arch::unmapped_frame(ipc_buffer_pa, 12, FRAME_RIGHTS_ALL));
-        cspace::insert_derived(buffer, caps.slot(init_slot::IPC_BUFFER), &mut t.slots[thread::IPC_BUFFER_SLOT]);
+        let cnode = cnode_cap(caps.cnode);
+        let cnode_slot = caps.slot(init_slot::CNODE);
+        cspace::insert_derived(cnode, cnode_slot, &mut t.slots[thread::CSPACE_SLOT]);
+
+        let vspace = vspace_cap(space.root);
+        let vspace_slot = caps.slot(init_slot::VSPACE);
+        cspace::insert_derived(vspace, vspace_slot, &mut t.slots[thread::VSPACE_SLOT]);
+
+        let buffer_slot = caps.slot(init_slot::IPC_BUFFER);
+        cspace::insert_derived(buffer, buffer_slot, &mut t.slots[thread::IPC_BUFFER_SLOT]);
         t.ipc_buffer = IPC_BUFFER_VA;
     }
+}
 
-    // Everything still free becomes untyped memory, in naturally aligned
-    // power-of-two blocks.
-    let used_frames = alloc.allocated();
-    // SAFETY: boot_info_pa is a frame allocated above.
-    let info = unsafe { &mut *(arch::phys_to_virt(boot_info_pa) as *mut BootInfo) };
-    let mut untyped_bytes = 0;
-    let untyped = caps.range(|caps| {
+/// Everything still free becomes untyped memory, in naturally aligned
+/// power-of-two blocks, each described in `info`. Its contents are
+/// unknown, so its watermark starts at the top: the first retype from it
+/// zeroes it (untyped.rs). Returns the slots they fill.
+fn untyped_caps(caps: &mut RootCaps, alloc: &BootAllocator, info: &mut BootInfo) -> SlotRange {
+    caps.range(|caps| {
         let mut count = 0;
-        for r in alloc.free().iter() {
-            let (mut start, end) = (r.start, r.end());
+        for region in alloc.free().iter() {
+            let mut start = region.start;
+            let end = region.end();
             while start < end {
-                let bits = start.trailing_zeros().min((end - start).ilog2()).min(MAX_UNTYPED_BITS);
                 if count == MAX_BOOT_UNTYPED {
-                    crate::warn!("root task: too many untyped regions, dropping {:#x}..{end:#x}", start);
+                    crate::warn!(
+                        "root task: too many untyped regions, dropping {:#x}..{end:#x}",
+                        start
+                    );
                     break;
                 }
-                caps.push(Cap::Untyped { base: start, size_bits: bits as u8, free_index: 0, device: false });
-                info.untyped_list[count] = UntypedDesc { paddr: start, size_bits: bits as u8, is_device: 0, _pad: [0; 6] };
+
+                let aligned = start.trailing_zeros();
+                let fits = (end - start).ilog2();
+                let bits = aligned.min(fits).min(MAX_UNTYPED_BITS);
+                caps.push(Cap::Untyped {
+                    base: start,
+                    size_bits: bits as u8,
+                    free_index: 1 << bits,
+                    device: false,
+                });
+                info.untyped_list[count] = UntypedDesc {
+                    paddr: start,
+                    size_bits: bits as u8,
+                    is_device: 0,
+                    _pad: [0; 6],
+                };
+
                 count += 1;
-                untyped_bytes += 1 << bits;
                 start += 1 << bits;
             }
         }
-    });
+    })
+}
 
+/// Fill the boot-info page: the machine, the root task's own layout, and
+/// where its capabilities are.
+fn fill_boot_info(
+    info: &mut BootInfo,
+    image_frames: SlotRange,
+    image_paging: SlotRange,
+    untyped: SlotRange,
+    empty: SlotRange,
+) {
     info.node_id = 0;
     info.num_nodes = 1;
     info.timer_hz = crate::arch::timer::timebase_hz();
@@ -199,27 +421,15 @@ pub fn start(mut alloc: BootAllocator) {
     info.image_frames = image_frames;
     info.image_paging = image_paging;
     info.untyped = untyped;
-    info.empty = SlotRange { start: caps.next, end: 1 << CNODE_RADIX };
+    info.empty = empty;
+}
 
-    let entry = LOAD_BASE + elf.ehdr.e_entry as usize;
-    crate::info!(
-        "root task: {} image, {relocations} relocation(s), entry {entry:#x}",
-        Bytes(IMAGE.len())
-    );
-    crate::info!(
-        "root task: {} frame(s), {} page table(s), {} untyped region(s) ({:#}), {} boot frame(s), {} slot(s) free",
-        image_frames.len(),
-        image_paging.len(),
-        untyped.len(),
-        Bytes(untyped_bytes),
-        used_frames,
-        info.empty.len()
-    );
-
-    #[cfg(feature = "audit")]
-    crate::audit::register_root_task(cnode_cap, tcb);
-
-    // SAFETY: tcb was initialized above.
+/// Start the root task's thread at `entry`, at the highest priority.
+///
+/// # Safety
+/// `tcb` must be the root task's live, initialized thread.
+unsafe fn run(tcb: *mut Tcb, entry: usize) {
+    // SAFETY: per the caller's guarantee.
     unsafe {
         (*tcb).context = UserContext::new_user(entry, STACK_TOP, BOOT_INFO_VA);
         // Every thread starts with tp = its IPC buffer (the convention
@@ -232,6 +442,7 @@ pub fn start(mut alloc: BootAllocator) {
     }
 }
 
+/// Allocate a frame and zero it; returns its physical address.
 fn zeroed_frame(alloc: &mut BootAllocator) -> usize {
     let pa = alloc.alloc_frame();
     // SAFETY: just allocated, reached through the direct map.
@@ -265,6 +476,9 @@ impl RootCaps {
     fn range(&mut self, f: impl FnOnce(&mut Self)) -> SlotRange {
         let start = self.next;
         f(self);
-        SlotRange { start, end: self.next }
+        SlotRange {
+            start,
+            end: self.next,
+        }
     }
 }

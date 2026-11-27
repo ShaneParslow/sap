@@ -42,6 +42,7 @@ fn sap_main(boot_info: usize, _: usize, _: usize) -> ! {
     caps::retype(info);
     caps::deep_delete(info);
     memory::mapping(info);
+    memory::reuse(info);
     threads::scheduling(info);
     notifications::signalling(info);
     endpoints::calls(info);

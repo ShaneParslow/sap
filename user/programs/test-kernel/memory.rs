@@ -1,10 +1,14 @@
-//! Address spaces: mapping frames and page tables.
+//! Address spaces: mapping frames and page tables; memory reused after a
+//! revoke starts out zero.
 
 use sap_rt::abi::{BootInfo, attr, error, identify, init_slot, object, rights};
 use sap_rt::address::mapped;
 use sap_rt::{println, vspace};
 
-use crate::support::{RW, VSPACE, fails, make, make_many, ok, slot, untyped_at_least};
+use crate::support::{
+    RW, VSPACE, fails, make, make_many, map_data, map_tables, ok, slot, try_retype,
+    untyped_at_least,
+};
 
 /// A value written through one mapping and read back through others.
 const VALUE: u64 = 0x5a9_cafe;
@@ -47,19 +51,15 @@ pub fn mapping(info: &BootInfo) {
     fails("every level has a table", every_level, error::DELETE_FIRST);
     ok("map frame", map(f1, va));
 
-    fails(
-        "map frame twice",
-        map(f1, va + 0x1000),
-        error::INVALID_CAPABILITY,
-    );
+    // Misuse: one mapping per capability, no overlap, alignment, user
+    // addresses only, no write-only pages.
+    let twice = map(f1, va + 0x1000);
+    fails("map frame twice", twice, error::INVALID_CAPABILITY);
     fails("map over a mapping", map(f2, va), error::DELETE_FIRST);
     fails("unaligned", map(f2, va + 1), error::ALIGNMENT_ERROR);
     let kernel_va = 0xffff_ffc0_0000_0000;
-    fails(
-        "kernel address",
-        map(f2, kernel_va),
-        error::INVALID_ARGUMENT,
-    );
+    let in_kernel = map(f2, kernel_va);
+    fails("kernel address", in_kernel, error::INVALID_ARGUMENT);
     let write_only = vspace::map_frame(f2, VSPACE, va + 0x1000, rights::WRITE, 0);
     fails("write-only", write_only, error::INVALID_ARGUMENT);
 
@@ -91,27 +91,23 @@ pub fn mapping(info: &BootInfo) {
     // A new address space: an unmapped page table becomes a root with an
     // ASID, and mappings go into it without touching this one.
     let root = base + 6;
+    let new_l1 = base + 7;
+    let new_l0 = base + 8;
     make_many(parent, object::PAGE_TABLE, root, 3);
-    let non_root = vspace::map_page_table(base + 7, root, va);
+    let non_root = vspace::map_page_table(new_l1, root, va);
     fails("map into non-root", non_root, error::INVALID_CAPABILITY);
-    ok(
-        "assign asid",
-        vspace::assign_asid(init_slot::ASID_POOL, root),
-    );
+
+    let assigned = vspace::assign_asid(init_slot::ASID_POOL, root);
+    ok("assign asid", assigned);
     let twice = vspace::assign_asid(init_slot::ASID_POOL, root);
     fails("assign twice", twice, error::INVALID_CAPABILITY);
-    ok(
-        "map table in new space",
-        vspace::map_page_table(base + 7, root, va),
-    );
-    ok(
-        "map table in new space",
-        vspace::map_page_table(base + 8, root, va),
-    );
-    ok(
-        "map frame in new space",
-        vspace::map_frame(f2, root, va, RW, 0),
-    );
+
+    for table in [new_l1, new_l0] {
+        let mapped = vspace::map_page_table(table, root, va);
+        ok("map table in new space", mapped);
+    }
+    let frame = vspace::map_frame(f2, root, va, RW, 0);
+    ok("map frame in new space", frame);
 
     // Unmapping a page table detaches what is mapped through it: the frame
     // mapped through it must be unmapped and can't be mapped again until a
@@ -119,15 +115,10 @@ pub fn mapping(info: &BootInfo) {
     ok("unmap level-0 table", vspace::unmap_page_table(l0));
     ok("unmap frame", vspace::unmap_frame(f1));
     let no_table = vspace::map_frame(f1, VSPACE, va, RW, 0);
-    fails(
-        "frame needs the table again",
-        no_table,
-        error::FAILED_LOOKUP,
-    );
-    ok(
-        "map the spare table",
-        vspace::map_page_table(spare, VSPACE, va),
-    );
+    fails("needs the table again", no_table, error::FAILED_LOOKUP);
+
+    let spare_mapped = vspace::map_page_table(spare, VSPACE, va);
+    ok("map the spare table", spare_mapped);
     let remapped = vspace::map_frame(f1, VSPACE, va, rights::READ, attr::EXECUTE_NEVER);
     ok("map frame again", remapped);
     // SAFETY: mapped read-only; a fresh table, the same frame.
@@ -188,4 +179,55 @@ fn identifying(parent: usize, big: usize, l0: usize, f1: usize, copy: usize) {
         "untyped memory is never exclusive"
     );
     assert_eq!(identified(copy), Err(error::FAILED_LOOKUP), "an empty slot");
+}
+
+/// Frames in the region `reuse` fills, and the address they are mapped at.
+const REUSED_FRAMES: usize = 16;
+const REUSED_VA: usize = 0x28_0000_0000;
+
+/// Make `count` frames from `region` into the slots from `frames` on, and
+/// map them one after another from `REUSED_VA`. Returns the words they
+/// hold, through the mapping.
+fn mapped_frames(region: usize, frames: usize, count: usize) -> &'static mut [u64] {
+    ok(
+        "frames",
+        try_retype(region, object::FRAME_4K, 0, frames, count),
+    );
+    for i in 0..count {
+        map_data(frames + i, REUSED_VA + i * 0x1000);
+    }
+    // SAFETY: the frames were just mapped read-write there, and nothing
+    // else refers to them.
+    unsafe { core::slice::from_raw_parts_mut(mapped(REUSED_VA), count * 0x1000 / 8) }
+}
+
+/// Memory reused after a revoke reads as zero, though what was made from
+/// it before wrote all over it: the kernel zeroes a region when it resets,
+/// as the first retype after a revoke does. The first round uses half the
+/// region, so the half never used must still be zero after the reset.
+pub fn reuse(info: &BootInfo) {
+    let base = info.empty.start + 32;
+    let parent = untyped_at_least(info, 18);
+    let region = base;
+    let tables = base + 1;
+    let frames = base + 3;
+
+    let carve = try_retype(parent, object::UNTYPED, 16, region, 1);
+    ok("carve the region", carve);
+    make_many(parent, object::PAGE_TABLE, tables, 2);
+    map_tables(tables, REUSED_VA);
+
+    let words = mapped_frames(region, frames, REUSED_FRAMES / 2);
+    words.fill(VALUE);
+    ok("revoke the frames", slot(region).revoke());
+
+    let words = mapped_frames(region, frames, REUSED_FRAMES);
+    let dirty = words.iter().position(|&word| word != 0);
+    assert!(
+        dirty.is_none(),
+        "reused memory isn't zero at word {dirty:?}"
+    );
+
+    ok("revoke", slot(parent).revoke());
+    println!("memory reused after a revoke starts out zero");
 }
