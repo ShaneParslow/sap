@@ -11,15 +11,20 @@
 //! deletion that takes longer. Under the audit (`AUDIT`) the deletions are
 //! smaller, for the audit's ledger, so whether they pause is reported, not
 //! required; the kernel's injected preemption exercises the restarts there.
+//!
+//! Deleting the last capability to an endpoint or notification wakes the
+//! threads waiting on it a step at a time too (`closing`). No test here has
+//! enough threads waiting to outlast a time slice; the audit's injected
+//! preemption stops those deletions partway.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use sap_rt::abi::{BootInfo, error, object, rights};
 use sap_rt::cnode::SlotRef;
-use sap_rt::untyped;
+use sap_rt::{endpoint, notification, untyped};
 use sap_rt::{println, sys, tcb};
 
-use crate::support::{AUDIT, TCB, fails, ok, slot, spawn_with, try_retype, untyped_at_least};
+use crate::support::{AUDIT, TCB, fails, make, ok, slot, spawn_with, try_retype, untyped_at_least};
 
 /// The big CNode's radix: deleting it, full of endpoints, takes longer than
 /// a time slice (about 80 ms on QEMU at 2^18).
@@ -208,6 +213,7 @@ fn paused() -> bool {
 pub fn deletions(info: &BootInfo) {
     meeting(info);
     who_pays(info);
+    closing(info);
 }
 
 /// A deleter paused inside a big delete, then the CNode holding the slot it
@@ -300,4 +306,229 @@ fn who_pays(info: &BootInfo) {
     println!(
         "deletion: revoking a found container's memory finishes only it (paused: {was_paused})"
     );
+}
+
+/// How a waiting thread waits (`waiter`).
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum Wait {
+    Send,
+    Call,
+    Receive,
+    Notification,
+}
+
+/// Threads waiting on one object in `closing`.
+const WAITERS: usize = 8;
+
+/// The thread bound to the notification in `closing`, after the waiters.
+const BOUND: usize = WAITERS;
+
+/// Each waiter's result, then the bound thread's: `NOT_YET` until its call
+/// returns, then the error code it returned (0 for none).
+const NOT_YET: usize = usize::MAX;
+static RESULTS: [AtomicUsize; WAITERS + 1] = [const { AtomicUsize::new(NOT_YET) }; WAITERS + 1];
+
+/// Priorities in `closing`: waiters run below this thread's usual 255, and
+/// this thread drops below them to let them run.
+const WAITER_PRIORITY: usize = 254;
+const STEPPED_ASIDE: usize = 200;
+
+/// Wait on the object at `cptr` as `how` says (both in `how_and_index`,
+/// which also holds the waiter's index in `RESULTS`), record the error the
+/// call ends with, and suspend itself (`me`).
+extern "C" fn waiter(how_and_index: usize, cptr: usize, me: usize) -> ! {
+    let index = how_and_index >> 8;
+    let how = how_and_index & 0xff;
+
+    // A call that reaches no endpoint is an invocation, which the kernel
+    // answers with the error as the reply's label.
+    let ended = if how == Wait::Send as usize {
+        endpoint::send(cptr, 0, &[], &[]).map(|()| 0)
+    } else if how == Wait::Call as usize {
+        endpoint::call(cptr, 0, &[], &[], &mut []).map(|answer| answer.info.label())
+    } else if how == Wait::Receive as usize {
+        endpoint::recv(cptr, 0, &mut []).map(|_| 0)
+    } else {
+        notification::wait(cptr).map(|_| 0)
+    };
+
+    let code = ended.unwrap_or_else(|e| e.0);
+    RESULTS[index].store(code, Ordering::Relaxed);
+    loop {
+        let _ = tcb::suspend(me);
+    }
+}
+
+/// Let threads below this one's priority run until they block or stop.
+fn step_aside() {
+    ok("step aside", tcb::set_priority(TCB, TCB, STEPPED_ASIDE));
+    ok("come back", tcb::set_priority(TCB, TCB, 255));
+}
+
+/// The memory and slots `closing` uses.
+struct Closing {
+    parent: usize,
+    /// The waiters' threads; the objects they wait on (one region per
+    /// object, so revoking one deletes only that object).
+    threads: usize,
+    objects: usize,
+    /// The object waited on; a CNode to move it into; an endpoint the
+    /// bound thread receives on.
+    object: usize,
+    holder: usize,
+    bound_endpoint: usize,
+    /// Six slots for each waiter, then for the bound thread.
+    thread_slots: usize,
+    reuse: usize,
+}
+
+/// Where the waiters' threads live in this address space: 1 GiB each.
+const WAITER_VA: usize = 0x20_0000_0000;
+
+impl Closing {
+    fn new(info: &BootInfo) -> Closing {
+        let base = info.empty.start + 970;
+        Closing {
+            parent: untyped_at_least(info, 21),
+            threads: base,
+            objects: base + 1,
+            object: base + 2,
+            holder: base + 3,
+            bound_endpoint: base + 4,
+            thread_slots: base + 16,
+            reuse: base + 16 + 6 * (WAITERS + 1),
+        }
+    }
+
+    fn carve(&self) {
+        ok(
+            "carve the threads' region",
+            try_retype(self.parent, object::UNTYPED, 20, self.threads, 1),
+        );
+        ok(
+            "carve the objects' region",
+            try_retype(self.parent, object::UNTYPED, 12, self.objects, 1),
+        );
+    }
+
+    /// The six slots of waiter `index` (or the bound thread), from the
+    /// thread's own on.
+    fn waiter_slots(&self, index: usize) -> usize {
+        self.thread_slots + 6 * index
+    }
+
+    /// Start waiter `index` (or the bound thread, `BOUND`), waiting on
+    /// `cptr` as `how` says; returns its thread's slot.
+    fn spawn_waiter(&self, index: usize, how: Wait, cptr: usize) -> usize {
+        RESULTS[index].store(NOT_YET, Ordering::Relaxed);
+        let slots = self.waiter_slots(index);
+        let va = WAITER_VA + (index << 30);
+        let how_and_index = how as usize | index << 8;
+        // The thread is its first slot.
+        let args = [how_and_index, cptr, slots];
+        let thread = spawn_with(self.threads, slots, va, waiter, args, false);
+        ok(
+            "waiter priority",
+            tcb::set_priority(thread, TCB, WAITER_PRIORITY),
+        );
+        ok("start the waiter", tcb::resume(thread));
+        thread
+    }
+
+    /// Start `WAITERS` waiters on `cptr`, waiting as `how` says for
+    /// waiter `i`, and let them block.
+    fn waiters(&self, cptr: usize, how: impl Fn(usize) -> Wait) {
+        for index in 0..WAITERS {
+            self.spawn_waiter(index, how(index), cptr);
+        }
+        step_aside();
+        for (index, result) in RESULTS[..WAITERS].iter().enumerate() {
+            let code = result.load(Ordering::Relaxed);
+            assert_eq!(code, NOT_YET, "waiter {index} didn't block");
+        }
+    }
+
+    /// Let the woken waiters run, then check that each one's call, run
+    /// again, found the capability gone.
+    fn woken(&self, what: &str) {
+        step_aside();
+        for (index, result) in RESULTS[..WAITERS].iter().enumerate() {
+            let code = result.load(Ordering::Relaxed);
+            assert_eq!(code, error::FAILED_LOOKUP, "{what}: waiter {index}");
+        }
+    }
+
+    /// Delete the waiters' threads and check that both regions are free.
+    fn nothing_left(&self, what: &str) {
+        for index in 0..WAITERS {
+            let thread = self.waiter_slots(index);
+            ok("delete a waiter", slot(thread).delete());
+        }
+        reusable(what, self.threads, self.reuse, 20);
+        reusable(what, self.objects, self.reuse, 12);
+        ok("revoke the parent", slot(self.parent).revoke());
+    }
+}
+
+/// Deleting the last capability to an endpoint or notification with
+/// threads waiting on it wakes each one a step at a time, through each
+/// path a deletion takes: deleting the capability itself (senders and
+/// callers on an endpoint), deleting a CNode that holds it (receivers),
+/// and revoking the object's memory (a notification's waiters, with a
+/// thread bound to it, which is unbound).
+fn closing(info: &BootInfo) {
+    let s = Closing::new(info);
+    s.carve();
+
+    // Senders and callers; the capability deleted itself.
+    let senders = |index: usize| [Wait::Send, Wait::Call][index % 2];
+    make(s.objects, object::ENDPOINT, s.object);
+    s.waiters(s.object, senders);
+    ok("delete the endpoint", slot(s.object).delete());
+    s.woken("deleting an endpoint");
+    s.nothing_left("deleting an endpoint");
+
+    // Receivers; the capability moved into a CNode, which is deleted.
+    s.carve();
+    let receivers = |_| Wait::Receive;
+    make(s.objects, object::ENDPOINT, s.object);
+    s.waiters(s.object, receivers);
+    ok(
+        "holder",
+        try_retype(s.objects, object::CNODE, 2, s.holder, 1),
+    );
+    let held = SlotRef {
+        root: s.holder,
+        index: 3,
+        depth: 2,
+    };
+    ok("hold the endpoint", held.move_from(slot(s.object)));
+    ok("delete the holder", slot(s.holder).delete());
+    s.woken("deleting a CNode holding an endpoint");
+    s.nothing_left("deleting a CNode holding an endpoint");
+
+    // A notification's waiters, and a thread bound to it receiving on an
+    // endpoint; the notification's memory is revoked.
+    s.carve();
+    let waiting = |_| Wait::Notification;
+    make(s.objects, object::NOTIFICATION, s.object);
+    make(s.threads, object::ENDPOINT, s.bound_endpoint);
+    let bound = s.spawn_waiter(BOUND, Wait::Receive, s.bound_endpoint);
+    ok("bind", tcb::bind_notification(bound, s.object));
+    s.waiters(s.object, waiting);
+    ok("revoke the notification's memory", slot(s.objects).revoke());
+    s.woken("revoking a notification");
+
+    // The bound thread still receives on its endpoint, unbound: binding it
+    // again works.
+    let still = RESULTS[BOUND].load(Ordering::Relaxed);
+    assert_eq!(still, NOT_YET, "the bound thread stopped receiving");
+    make(s.objects, object::NOTIFICATION, s.object);
+    ok("bind again", tcb::bind_notification(bound, s.object));
+    ok("delete the bound thread", slot(bound).delete());
+    ok("delete its endpoint", slot(s.bound_endpoint).delete());
+    s.nothing_left("revoking a notification");
+
+    println!("deletion: closing an endpoint or notification wakes every waiter");
 }

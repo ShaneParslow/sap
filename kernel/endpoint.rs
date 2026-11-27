@@ -18,13 +18,13 @@
 
 use core::ptr;
 
-use sap_abi::{error, recv_source, MessageInfo, MAX_EXTRA_CAPS, MAX_MESSAGE_LENGTH, MESSAGE_REGISTERS};
+use sap_abi::{
+    MAX_EXTRA_CAPS, MAX_MESSAGE_LENGTH, MESSAGE_REGISTERS, MessageInfo, error, recv_source,
+};
 
 use crate::cap::Cap;
-use crate::cspace;
-
-use crate::sched;
 use crate::thread::{self, Tcb, ThreadState};
+use crate::{cspace, sched};
 
 /// log2 of an endpoint's size in memory.
 pub const ENDPOINT_BITS: usize = 4;
@@ -69,6 +69,20 @@ pub unsafe fn set_error(tcb: *mut Tcb, code: usize) {
     unsafe { (*tcb).context.set_result(ERROR, code) };
 }
 
+/// Complete `tcb`'s receive: `badge`, message `info` and what woke it
+/// (`recv_source`), with no error. The message words are the caller's.
+///
+/// # Safety
+/// `tcb` must point at a live TCB.
+unsafe fn received(tcb: *mut Tcb, badge: usize, info: MessageInfo, source: usize) {
+    // SAFETY: per the caller's guarantee.
+    let c = unsafe { &mut (*tcb).context };
+    c.set_result(BADGE, badge);
+    c.set_result(INFO, info.0);
+    c.set_result(SOURCE, source);
+    c.set_result(ERROR, error::OK);
+}
+
 /// Move `from`'s message to `to`, with `badge`, and complete `to`'s
 /// receive: the message registers go register to register, the rest from
 /// `from`'s IPC buffer to `to`'s. A message longer than the registers is cut
@@ -86,36 +100,38 @@ unsafe fn transfer(from: *mut Tcb, to: *mut Tcb, badge: usize, grant: bool) {
             for (i, word) in words.iter().enumerate() {
                 (*to).context.set_result(2 + i, *word);
             }
-            let c = &mut (*to).context;
-            c.set_result(BADGE, badge);
-            c.set_result(INFO, info.0);
-            c.set_result(SOURCE, recv_source::MESSAGE);
-            c.set_result(ERROR, error::OK);
+            received(to, badge, info, recv_source::MESSAGE);
             return;
         }
+
         let info = MessageInfo((*from).context.arg(INFO));
         let mut length = info.length().min(MAX_MESSAGE_LENGTH);
         for i in 0..length.min(MESSAGE_REGISTERS) {
             let word = (*from).context.arg(2 + i);
             (*to).context.set_result(2 + i, word);
         }
+
+        // The words beyond the registers, buffer to buffer.
         if length > MESSAGE_REGISTERS {
             match (thread::ipc_buffer_ptr(from), thread::ipc_buffer_ptr(to)) {
                 (Some(src), Some(dst)) => {
                     let n = length - MESSAGE_REGISTERS;
-                    let src = (&raw const (*src).msg).cast::<usize>().add(MESSAGE_REGISTERS);
-                    let dst = (&raw mut (*dst).msg).cast::<usize>().add(MESSAGE_REGISTERS);
+                    let src_words = (&raw const (*src).msg).cast::<usize>();
+                    let dst_words = (&raw mut (*dst).msg).cast::<usize>();
+                    let src = src_words.add(MESSAGE_REGISTERS);
+                    let dst = dst_words.add(MESSAGE_REGISTERS);
                     ptr::copy(src, dst, n);
                 }
                 _ => length = MESSAGE_REGISTERS,
             }
         }
-        let caps = if grant { transfer_caps(from, to, info.extra_caps()) } else { 0 };
-        let c = &mut (*to).context;
-        c.set_result(BADGE, badge);
-        c.set_result(INFO, MessageInfo::new(info.label(), caps, length).0);
-        c.set_result(SOURCE, recv_source::MESSAGE);
-        c.set_result(ERROR, error::OK);
+
+        let caps = match grant {
+            true => transfer_caps(from, to, info.extra_caps()),
+            false => 0,
+        };
+        let delivered = MessageInfo::new(info.label(), caps, length);
+        received(to, badge, delivered, recv_source::MESSAGE);
     }
 }
 
@@ -127,31 +143,49 @@ unsafe fn transfer_caps(from: *mut Tcb, to: *mut Tcb, requested: usize) -> usize
     // SAFETY: both TCBs are live; their IPC buffers are kernel-mapped
     // frames they hold, read through raw pointers since they may coincide.
     unsafe {
-        let (Some(src), Some(dst)) = (thread::ipc_buffer_ptr(from), thread::ipc_buffer_ptr(to)) else {
+        let Some(src) = thread::ipc_buffer_ptr(from) else {
             return 0;
         };
-        let (from_root, to_root) = (thread::cspace(from), thread::cspace(to));
+        let Some(dst) = thread::ipc_buffer_ptr(to) else {
+            return 0;
+        };
+
+        // The window: a range of slots in a CNode of the receiver's.
+        let to_root = thread::cspace(to);
         let Ok((_, window)) = cspace::lookup_cap(to_root, (*dst).receive_cnode) else {
             return 0;
         };
         if !matches!(window, Cap::CNode { .. }) {
             return 0;
         }
-        let (first, room, moves) = ((*dst).receive_index, (*dst).receive_count, (*src).caps_move);
+        let first = (*dst).receive_index;
+        let room = (*dst).receive_count;
+
+        let from_root = thread::cspace(from);
+        let moves = (*src).caps_move;
         let mut sent = 0;
         while sent < requested.min(MAX_EXTRA_CAPS).min(room) {
-            let Some(dest) = first.checked_add(sent).and_then(|i| cspace::cnode_slot(window, i)) else { break };
+            let index = first.checked_add(sent);
+            let Some(dest) = index.and_then(|i| cspace::cnode_slot(window, i)) else {
+                break;
+            };
             if !(*dest).cap.is_null() {
                 break;
             }
-            let Ok((slot, cap)) = cspace::lookup_cap(from_root, (*src).caps[sent]) else { break };
-            if matches!(cap, Cap::Zombie { .. }) {
+
+            let Ok((slot, cap)) = cspace::lookup_cap(from_root, (*src).caps[sent]) else {
+                break;
+            };
+            if cap.is_finalising() {
                 break;
             }
+
             if moves & (1 << sent) != 0 {
                 cspace::move_cap(slot, dest);
             } else {
-                let Ok(copy) = crate::invocation::derive(slot, cap) else { break };
+                let Ok(copy) = crate::invocation::derive(slot, cap) else {
+                    break;
+                };
                 cspace::insert_derived(copy, slot, dest);
             }
             sent += 1;
@@ -163,7 +197,13 @@ unsafe fn transfer_caps(from: *mut Tcb, to: *mut Tcb, requested: usize) -> usize
 /// After `sender`'s message was delivered: a CALL links the sender to
 /// `reply` and blocks it there; without a reply object it can't be
 /// answered, so it continues with NO_REPLY. A plain send completes.
-unsafe fn after_delivery(sender: *mut Tcb, call: bool, grant_reply: bool, reply: *mut Reply, sender_was_running: bool) {
+unsafe fn after_delivery(
+    sender: *mut Tcb,
+    call: bool,
+    grant_reply: bool,
+    reply: *mut Reply,
+    sender_was_running: bool,
+) {
     // SAFETY: sender is live; reply is null or live (callers' guarantee).
     unsafe {
         if call && !reply.is_null() {
@@ -177,6 +217,7 @@ unsafe fn after_delivery(sender: *mut Tcb, call: bool, grant_reply: bool, reply:
             }
             return;
         }
+
         if (*sender).fault.is_some() {
             // A fault the handler can't answer: the thread stays stopped.
             (*sender).fault.take();
@@ -187,7 +228,9 @@ unsafe fn after_delivery(sender: *mut Tcb, call: bool, grant_reply: bool, reply:
             }
             return;
         }
-        set_error(sender, if call { error::NO_REPLY } else { error::OK });
+
+        let code = if call { error::NO_REPLY } else { error::OK };
+        set_error(sender, code);
         if !sender_was_running {
             sched::make_runnable(sender);
         }
@@ -207,13 +250,23 @@ pub struct Rights {
 ///
 /// # Safety
 /// `ep` must be a live endpoint and `sender` the live, running thread.
-pub unsafe fn send(ep: *mut Endpoint, sender: *mut Tcb, badge: usize, rights: Rights, call: bool, blocking: bool) {
+pub unsafe fn send(
+    ep: *mut Endpoint,
+    sender: *mut Tcb,
+    badge: usize,
+    rights: Rights,
+    call: bool,
+    blocking: bool,
+) {
     // SAFETY: per the caller's guarantee; queued TCBs and lent reply
     // objects are live.
     unsafe {
         let e = &mut *ep;
         let receiver = e.head;
-        if !receiver.is_null() && (*receiver).state == ThreadState::BlockedOnReceive {
+        let receiving = !receiver.is_null() && (*receiver).state == ThreadState::BlockedOnReceive;
+        if receiving {
+            // Hand the message over; the receiver's lent reply object comes
+            // back for the call.
             dequeue(e, receiver);
             let reply = core::mem::replace(&mut (*receiver).ipc_reply, ptr::null_mut());
             if !reply.is_null() {
@@ -223,6 +276,7 @@ pub unsafe fn send(ep: *mut Endpoint, sender: *mut Tcb, badge: usize, rights: Ri
             sched::make_runnable(receiver);
             after_delivery(sender, call, rights.grant_reply, reply, true);
         } else if blocking || call {
+            // Wait in the queue with what the message needs.
             (*sender).ipc_badge = badge;
             (*sender).ipc_call = call;
             (*sender).ipc_grant = rights.grant;
@@ -252,21 +306,26 @@ pub unsafe fn recv(ep: *mut Endpoint, receiver: *mut Tcb, reply: *mut Reply, blo
                 return;
             }
         }
+
         // Lending it again would strand the caller still waiting on it, or,
         // if another receiver waits with it, the caller of whichever message
         // reaches that receiver second.
-        let in_use = !reply.is_null()
-            && (!(*reply).caller.is_null() || !(*reply).receiver.is_null());
-        if in_use {
+        let lent = !reply.is_null() && !(*reply).receiver.is_null();
+        let answering = !reply.is_null() && !(*reply).caller.is_null();
+        if lent || answering {
             set_error(receiver, error::ILLEGAL_OPERATION);
             return;
         }
+
         let e = &mut *ep;
         let sender = e.head;
-        if !sender.is_null() && (*sender).state == ThreadState::BlockedOnSend {
+        let sending = !sender.is_null() && (*sender).state == ThreadState::BlockedOnSend;
+        if sending {
             dequeue(e, sender);
             transfer(sender, receiver, (*sender).ipc_badge, (*sender).ipc_grant);
-            after_delivery(sender, (*sender).ipc_call, (*sender).ipc_grant_reply, reply, false);
+            let call = (*sender).ipc_call;
+            let grant_reply = (*sender).ipc_grant_reply;
+            after_delivery(sender, call, grant_reply, reply, false);
         } else if blocking {
             (*receiver).ipc_reply = reply;
             if !reply.is_null() {
@@ -275,11 +334,7 @@ pub unsafe fn recv(ep: *mut Endpoint, receiver: *mut Tcb, reply: *mut Reply, blo
             sched::block(receiver, ThreadState::BlockedOnReceive, ep as usize);
             enqueue(e, receiver);
         } else {
-            let c = &mut (*receiver).context;
-            c.set_result(BADGE, 0);
-            c.set_result(INFO, 0);
-            c.set_result(SOURCE, recv_source::NOTHING);
-            c.set_result(ERROR, error::OK);
+            received(receiver, 0, MessageInfo(0), recv_source::NOTHING);
         }
     }
 }
@@ -290,13 +345,7 @@ pub unsafe fn recv(ep: *mut Endpoint, receiver: *mut Tcb, reply: *mut Reply, blo
 /// `receiver` must be a live TCB, not queued anywhere.
 pub unsafe fn deliver_signal(receiver: *mut Tcb, bits: usize) {
     // SAFETY: per the caller's guarantee.
-    unsafe {
-        let c = &mut (*receiver).context;
-        c.set_result(BADGE, bits);
-        c.set_result(INFO, 0);
-        c.set_result(SOURCE, recv_source::NOTIFICATION);
-        c.set_result(ERROR, error::OK);
-    }
+    unsafe { received(receiver, bits, MessageInfo(0), recv_source::NOTIFICATION) };
 }
 
 /// A signal arrived on `receiver`'s bound notification while it waits in
@@ -326,6 +375,7 @@ pub unsafe fn reply(reply: *mut Reply, replier: *mut Tcb) {
         if caller.is_null() {
             return;
         }
+
         (*caller).blocked_on = 0;
         if (*caller).fault.is_some() {
             let label = MessageInfo((*replier).context.arg(INFO)).label();
@@ -338,7 +388,7 @@ pub unsafe fn reply(reply: *mut Reply, replier: *mut Tcb) {
 }
 
 /// Take `tcb` out of the queue of the endpoint it is blocked on (sending or
-/// receiving), returning any reply object it had lent.
+/// receiving), and take back any reply object it had lent.
 ///
 /// # Safety
 /// `tcb` must be live and blocked on send or receive.
@@ -368,25 +418,28 @@ pub unsafe fn cancel_reply(tcb: *mut Tcb) {
     }
 }
 
-/// The last capability to `ep` is gone: every queued thread's system call
-/// is restarted, so it runs again, finds the capability missing and fails.
+/// One step of deleting the last capability to `ep` (`cspace::close`): the
+/// first queued thread's system call is restarted, so it runs again, finds
+/// the capability gone and fails. A thread delivering a fault re-runs the
+/// faulting instruction instead. Returns whether threads are still queued.
 ///
 /// # Safety
 /// `ep` must be a live endpoint.
-pub unsafe fn finalise_endpoint(ep: *mut Endpoint) {
+pub unsafe fn wake_first(ep: *mut Endpoint) -> bool {
     // SAFETY: per the caller's guarantee; queued TCBs are live.
     unsafe {
-        while !(*ep).head.is_null() {
-            let tcb = (*ep).head;
-            cancel(tcb);
-            (*tcb).state = ThreadState::Inactive;
-            // A thread delivering a fault re-runs the faulting instruction
-            // instead of a system call.
-            if !(*tcb).fault.take() {
-                (*tcb).context.restart_syscall();
-            }
-            sched::make_runnable(tcb);
+        let tcb = (*ep).head;
+        if tcb.is_null() {
+            return false;
         }
+
+        cancel(tcb);
+        (*tcb).state = ThreadState::Inactive;
+        if !(*tcb).fault.take() {
+            (*tcb).context.restart_syscall();
+        }
+        sched::make_runnable(tcb);
+        !(*ep).head.is_null()
     }
 }
 
@@ -407,6 +460,7 @@ pub unsafe fn finalise_reply(reply: *mut Reply) {
                 sched::make_runnable(caller);
             }
         }
+
         let receiver = core::mem::replace(&mut (*reply).receiver, ptr::null_mut());
         if !receiver.is_null() {
             (*receiver).ipc_reply = ptr::null_mut();

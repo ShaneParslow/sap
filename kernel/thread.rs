@@ -3,9 +3,10 @@
 //!
 //! A TCB holds a thread's saved user registers, its scheduling state, and,
 //! as in seL4, slots for the capabilities that define where it runs: its
-//! capability space root, its address space root and its IPC buffer frame.
-//! Holding copies (rather than pointers) means deleting the address space or
-//! capability space also takes the thread's reference away. A TCB occupies
+//! capability space root, its address space root and its IPC buffer frame,
+//! and the endpoint its faults go to. Holding copies (rather than pointers)
+//! means deleting the address space or capability space also takes the
+//! thread's reference away. A TCB occupies
 //! a block of `1 << TCB_BITS` bytes, from untyped memory or, for the root
 //! task, boot memory.
 
@@ -14,6 +15,7 @@ use sap_abi::IpcBuffer;
 use crate::arch::{self, UserContext};
 use crate::cap::Cap;
 use crate::cspace::Slot;
+use crate::{endpoint, notification, sched};
 
 /// log2 of a TCB's size in memory, as in seL4 on RISC-V.
 pub const TCB_BITS: usize = 10;
@@ -71,7 +73,7 @@ pub struct Tcb {
     pub(crate) ipc_next: *mut Tcb,
     pub(crate) ipc_prev: *mut Tcb,
     /// The notification bound to this thread, if any.
-    pub(crate) bound_notification: *mut crate::notification::Notification,
+    pub(crate) bound_notification: *mut notification::Notification,
     /// While blocked on send: the badge the message carries and whether it
     /// is a CALL.
     pub(crate) ipc_badge: usize,
@@ -81,7 +83,7 @@ pub struct Tcb {
     pub(crate) ipc_grant: bool,
     pub(crate) ipc_grant_reply: bool,
     /// While blocked on receive: the reply object lent for a CALL.
-    pub(crate) ipc_reply: *mut crate::endpoint::Reply,
+    pub(crate) ipc_reply: *mut endpoint::Reply,
     /// The fault being delivered, while the thread waits for its handler
     /// (kind 0 when none, so a zeroed TCB has none).
     pub(crate) fault: crate::fault::Fault,
@@ -102,7 +104,6 @@ impl Tcb {
         unsafe { core::ptr::write_bytes(at as *mut u8, 0, 1 << TCB_BITS) };
         at as *mut Tcb
     }
-
 }
 
 // The functions below take a raw pointer and read single fields, because
@@ -134,8 +135,11 @@ pub unsafe fn ipc_buffer(tcb: *const Tcb) -> Option<&'static mut IpcBuffer> {
 /// # Safety
 /// `tcb` must point at a live TCB.
 pub unsafe fn ipc_buffer_ptr(tcb: *const Tcb) -> Option<*mut IpcBuffer> {
-    // SAFETY: per the caller's guarantee; reads two fields.
-    let (frame, va) = unsafe { ((*tcb).slots[IPC_BUFFER_SLOT].cap, (*tcb).ipc_buffer) };
+    // SAFETY: per the caller's guarantee; reads one field.
+    let frame = unsafe { (*tcb).slots[IPC_BUFFER_SLOT].cap };
+    // SAFETY: as above.
+    let va = unsafe { (*tcb).ipc_buffer };
+
     // The frame capability in the TCB keeps the frame from being reused
     // while the thread exists, and `frame_kernel_address` checks that a
     // whole IpcBuffer fits inside it.
@@ -151,9 +155,9 @@ unsafe fn cancel_blocking(tcb: *mut Tcb) -> bool {
     // SAFETY: per the caller's guarantee; a blocked thread's object is live.
     unsafe {
         match (*tcb).state {
-            ThreadState::BlockedOnNotification => crate::notification::cancel(tcb),
-            ThreadState::BlockedOnSend | ThreadState::BlockedOnReceive => crate::endpoint::cancel(tcb),
-            ThreadState::BlockedOnReply => crate::endpoint::cancel_reply(tcb),
+            ThreadState::BlockedOnNotification => notification::cancel(tcb),
+            ThreadState::BlockedOnSend | ThreadState::BlockedOnReceive => endpoint::cancel(tcb),
+            ThreadState::BlockedOnReply => endpoint::cancel_reply(tcb),
             ThreadState::Inactive | ThreadState::Running => return false,
         }
         (*tcb).state = ThreadState::Inactive;
@@ -176,7 +180,7 @@ pub unsafe fn suspend(tcb: *mut Tcb) {
                 (*tcb).context.restart_syscall();
             }
         }
-        crate::sched::make_inactive(tcb);
+        sched::make_inactive(tcb);
     }
 }
 
@@ -189,7 +193,27 @@ pub unsafe fn resume(tcb: *mut Tcb) {
     // SAFETY: per the caller's guarantee.
     unsafe {
         if (*tcb).state == ThreadState::Inactive {
-            crate::sched::make_runnable(tcb);
+            sched::make_runnable(tcb);
+        }
+    }
+}
+
+/// Stop a thread whose last capability is being deleted: cancel what it
+/// waits for, take it off the CPU and unbind its notification. Deleting its
+/// capabilities is `cspace::delete`'s part.
+///
+/// # Safety
+/// `tcb` must point at a live TCB.
+pub unsafe fn stop(tcb: *mut Tcb) {
+    // SAFETY: per the caller's guarantee.
+    unsafe {
+        cancel_blocking(tcb);
+        sched::make_inactive(tcb);
+
+        let bound = (*tcb).bound_notification;
+        if !bound.is_null() {
+            (*bound).bound = core::ptr::null_mut();
+            (*tcb).bound_notification = core::ptr::null_mut();
         }
     }
 }
@@ -329,6 +353,7 @@ pub(crate) mod audit {
             assert!(back == tcb, "{at} {tcb:p}'s notification isn't bound to it");
         }
 
+        let fault_handler = t.slots[FAULT_SLOT].cap;
         let kinds = [
             (
                 CSPACE_SLOT,
@@ -355,7 +380,9 @@ pub(crate) mod audit {
             ),
             (
                 FAULT_SLOT,
-                matches!(t.slots[FAULT_SLOT].cap, Cap::Null | Cap::Endpoint { .. }),
+                // An endpoint, or the closing last capability to one (the
+                // handler's, being deleted), names an endpoint.
+                fault_handler.is_null() || matches!(fault_handler.named(), Cap::Endpoint { .. }),
             ),
         ];
         for (slot, right_kind) in kinds {
@@ -363,25 +390,6 @@ pub(crate) mod audit {
                 right_kind,
                 "{at} {tcb:p}'s slot {slot} holds the wrong kind of capability"
             );
-        }
-    }
-}
-
-/// Stop a thread whose last capability is being deleted: cancel what it
-/// waits for, take it off the CPU and unbind its notification. Deleting its
-/// capabilities is `cspace::delete`'s part.
-///
-/// # Safety
-/// `tcb` must point at a live TCB.
-pub unsafe fn stop(tcb: *mut Tcb) {
-    // SAFETY: per the caller's guarantee.
-    unsafe {
-        cancel_blocking(tcb);
-        crate::sched::make_inactive(tcb);
-        let bound = (*tcb).bound_notification;
-        if !bound.is_null() {
-            (*bound).bound = core::ptr::null_mut();
-            (*tcb).bound_notification = core::ptr::null_mut();
         }
     }
 }

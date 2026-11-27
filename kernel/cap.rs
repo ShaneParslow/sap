@@ -23,26 +23,56 @@ use crate::thread::TCB_BITS;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cap {
     Null = 0,
+
     /// Untyped memory at physical `base`, `1 << size_bits` bytes, of which
     /// the first `free_index` bytes have been retyped into objects.
-    Untyped { size_bits: u8, device: bool, base: usize, free_index: usize },
+    Untyped {
+        size_bits: u8,
+        device: bool,
+        base: usize,
+        free_index: usize,
+    },
+
     /// A table of `1 << radix` slots at kernel address `ptr`. Resolving an
     /// address through it first matches `guard_bits` bits against `guard`.
-    CNode { radix: u8, guard_bits: u8, ptr: usize, guard: usize },
+    CNode {
+        radix: u8,
+        guard_bits: u8,
+        ptr: usize,
+        guard: usize,
+    },
+
     /// A thread control block at kernel address `ptr`.
-    Thread { ptr: usize },
+    Thread {
+        ptr: usize,
+    },
+
     /// A notification at kernel address `ptr`. Signalling through this
     /// capability ORs `badge` into the notification's word; `rights` (abi
     /// `rights` bits) say whether it may signal (WRITE) and wait (READ).
-    Notification { rights: u8, ptr: usize, badge: usize },
+    Notification {
+        rights: u8,
+        ptr: usize,
+        badge: usize,
+    },
+
     /// An endpoint at kernel address `ptr`. Messages sent through this
     /// capability carry `badge` to the receiver; `rights` say whether it may
     /// send (WRITE), receive (READ) and send capabilities (GRANT).
-    Endpoint { rights: u8, ptr: usize, badge: usize },
+    Endpoint {
+        rights: u8,
+        ptr: usize,
+        badge: usize,
+    },
+
     /// A reply object at kernel address `ptr`, which a receiver lends to
     /// RECV so it can answer a CALL.
-    Reply { ptr: usize },
+    Reply {
+        ptr: usize,
+    },
+
     Arch(ArchCap),
+
     /// What the last capability to a container (a CNode, or a thread's own
     /// slots) becomes while the container is emptied (`cspace::delete`):
     /// the CNode of radix `radix` or the thread at kernel address `ptr`,
@@ -59,6 +89,16 @@ pub enum Cap {
         next: usize,
         prev: usize,
     },
+
+    /// What the last capability to an endpoint, or to a notification if
+    /// `notification`, at kernel address `ptr` becomes while the threads
+    /// waiting on it are woken, one per step (`cspace::delete`). Nothing
+    /// can wait on it again, so the waking ends. Only delete and revoke
+    /// accept one.
+    Closing {
+        notification: bool,
+        ptr: usize,
+    },
 }
 
 const _: () = assert!(core::mem::size_of::<Cap>() <= 40);
@@ -68,17 +108,43 @@ impl Cap {
         matches!(self, Cap::Null)
     }
 
-    /// For a zombie, the capability to the container it stands for;
-    /// otherwise the capability itself.
+    /// Whether this is the last capability to an object being finalised in
+    /// steps, a zombie or a closing capability, which only delete and
+    /// revoke may touch.
+    pub fn is_finalising(&self) -> bool {
+        matches!(self, Cap::Zombie { .. } | Cap::Closing { .. })
+    }
+
+    /// For a zombie or a closing capability, a capability to the object it
+    /// stands for; otherwise the capability itself.
     pub fn named(&self) -> Cap {
         match *self {
-            Cap::Zombie { thread: true, ptr, .. } => Cap::Thread { ptr },
+            Cap::Zombie {
+                thread: true, ptr, ..
+            } => Cap::Thread { ptr },
+
             Cap::Zombie { radix, ptr, .. } => Cap::CNode {
                 radix,
                 guard_bits: 0,
                 ptr,
                 guard: 0,
             },
+
+            Cap::Closing {
+                notification: true,
+                ptr,
+            } => Cap::Notification {
+                rights: 0,
+                ptr,
+                badge: 0,
+            },
+
+            Cap::Closing { ptr, .. } => Cap::Endpoint {
+                rights: 0,
+                ptr,
+                badge: 0,
+            },
+
             other => other,
         }
     }
@@ -86,36 +152,43 @@ impl Cap {
     /// The physical memory the object occupies, if it has a fixed extent:
     /// `(base, size_bits)`.
     pub fn extent(&self) -> Option<(usize, u8)> {
-        match *self {
-            Cap::Untyped { base, size_bits, .. } => Some((base, size_bits)),
-            Cap::CNode { ptr, radix, .. } => Some((arch::kernel_to_phys(ptr), radix + SLOT_BITS as u8)),
-            Cap::Thread { ptr } => Some((arch::kernel_to_phys(ptr), TCB_BITS as u8)),
-            Cap::Notification { ptr, .. } => Some((arch::kernel_to_phys(ptr), NOTIFICATION_BITS as u8)),
-            Cap::Endpoint { ptr, .. } => Some((arch::kernel_to_phys(ptr), ENDPOINT_BITS as u8)),
-            Cap::Reply { ptr } => Some((arch::kernel_to_phys(ptr), REPLY_BITS as u8)),
-            Cap::Arch(a) => a.extent(),
-            Cap::Zombie { .. } => self.named().extent(),
-            Cap::Null => None,
-        }
+        let (ptr, bits) = match *self {
+            Cap::Untyped {
+                base, size_bits, ..
+            } => return Some((base, size_bits)),
+            Cap::Arch(a) => return a.extent(),
+            Cap::Zombie { .. } | Cap::Closing { .. } => return self.named().extent(),
+            Cap::Null => return None,
+
+            Cap::CNode { ptr, radix, .. } => (ptr, radix as usize + SLOT_BITS),
+            Cap::Thread { ptr } => (ptr, TCB_BITS),
+            Cap::Notification { ptr, .. } => (ptr, NOTIFICATION_BITS),
+            Cap::Endpoint { ptr, .. } => (ptr, ENDPOINT_BITS),
+            Cap::Reply { ptr } => (ptr, REPLY_BITS),
+        };
+        Some((arch::kernel_to_phys(ptr), bits as u8))
     }
 
     /// Whether `b` names the same object as `self` or, for untyped memory,
     /// an object inside it. Decides parenthood in the derivation tree.
     pub fn same_region_as(&self, b: &Cap) -> bool {
+        if matches!(self, Cap::Untyped { .. }) {
+            let (Some((base, bits)), Some((b_base, b_bits))) = (self.extent(), b.extent()) else {
+                return false;
+            };
+            // Last bytes, so a region at the top of memory doesn't overflow.
+            let last = base + (1usize << bits) - 1;
+            let b_last = b_base + (1usize << b_bits) - 1;
+            return base <= b_base && b_last <= last;
+        }
+
         match (*self, *b) {
-            (Cap::Untyped { base, size_bits, .. }, _) => match b.extent() {
-                Some((b_base, b_bits)) => {
-                    let top = base + (1usize << size_bits) - 1;
-                    let b_top = b_base + (1usize << b_bits) - 1;
-                    base <= b_base && b_top <= top
-                }
-                None => false,
-            },
-            (Cap::CNode { ptr, radix, .. }, Cap::CNode { ptr: p2, radix: r2, .. }) => ptr == p2 && radix == r2,
-            (Cap::Thread { ptr }, Cap::Thread { ptr: p2 }) => ptr == p2,
-            (Cap::Notification { ptr, .. }, Cap::Notification { ptr: p2, .. }) => ptr == p2,
-            (Cap::Endpoint { ptr, .. }, Cap::Endpoint { ptr: p2, .. }) => ptr == p2,
-            (Cap::Reply { ptr }, Cap::Reply { ptr: p2 }) => ptr == p2,
+            // The same table: the same address and size.
+            (Cap::CNode { .. }, Cap::CNode { .. }) => self.extent() == b.extent(),
+            (Cap::Thread { ptr }, Cap::Thread { ptr: p }) => ptr == p,
+            (Cap::Notification { ptr, .. }, Cap::Notification { ptr: p, .. }) => ptr == p,
+            (Cap::Endpoint { ptr, .. }, Cap::Endpoint { ptr: p, .. }) => ptr == p,
+            (Cap::Reply { ptr }, Cap::Reply { ptr: p }) => ptr == p,
             (Cap::Arch(a), Cap::Arch(b)) => a.same_region_as(&b),
             _ => false,
         }
@@ -153,8 +226,9 @@ impl Cap {
     /// The object type (`sap_abi::object`) this capability names.
     pub fn object_type(&self) -> Option<usize> {
         Some(match *self {
-            // A zombie is not an object anyone may use.
-            Cap::Null | Cap::Zombie { .. } => return None,
+            // An object being finalised is not one anyone may use.
+            Cap::Null | Cap::Zombie { .. } | Cap::Closing { .. } => return None,
+
             Cap::Untyped { .. } => object::UNTYPED,
             Cap::CNode { .. } => object::CNODE,
             Cap::Thread { .. } => object::TCB,
@@ -166,12 +240,24 @@ impl Cap {
     }
 
     /// The capability with its rights reduced to `rights` (abi `rights`
-    /// bits). Only frames carry rights so far.
+    /// bits). Only frames, notifications and endpoints carry rights.
     pub fn masked(&self, rights: usize) -> Cap {
+        let mask = rights as u8;
         match *self {
             Cap::Arch(a) => Cap::Arch(a.masked(rights)),
-            Cap::Notification { rights: r, ptr, badge } => Cap::Notification { rights: r & rights as u8, ptr, badge },
-            Cap::Endpoint { rights: r, ptr, badge } => Cap::Endpoint { rights: r & rights as u8, ptr, badge },
+
+            Cap::Notification { rights, ptr, badge } => Cap::Notification {
+                rights: rights & mask,
+                ptr,
+                badge,
+            },
+
+            Cap::Endpoint { rights, ptr, badge } => Cap::Endpoint {
+                rights: rights & mask,
+                ptr,
+                badge,
+            },
+
             other => other,
         }
     }

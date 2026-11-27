@@ -21,6 +21,7 @@ use core::ptr;
 
 use crate::cap::Cap;
 use crate::preempt::{self, Preempted};
+use crate::{endpoint, notification};
 
 /// log2 of the size of a slot in memory.
 pub const SLOT_BITS: usize = 6;
@@ -56,7 +57,11 @@ pub enum LookupError {
 }
 
 fn mask(bits: u32) -> usize {
-    if bits >= usize::BITS { usize::MAX } else { (1 << bits) - 1 }
+    if bits >= usize::BITS {
+        usize::MAX
+    } else {
+        (1 << bits) - 1
+    }
 }
 
 /// The slot at index `i` of the CNode at kernel address `cnode`.
@@ -85,7 +90,13 @@ pub fn resolve(root: Cap, cptr: usize, depth: usize) -> Result<(*mut Slot, usize
     let mut node = root;
     let mut left = depth;
     loop {
-        let Cap::CNode { ptr, radix, guard_bits, guard } = node else {
+        let Cap::CNode {
+            ptr,
+            radix,
+            guard_bits,
+            guard,
+        } = node
+        else {
             return Err(LookupError::InvalidRoot);
         };
         let (radix, guard_bits) = (radix as usize, guard_bits as usize);
@@ -128,7 +139,11 @@ pub fn lookup_cap(root: Cap, cptr: usize) -> Result<(*mut Slot, Cap), LookupErro
     let (slot, _) = resolve(root, cptr, usize::BITS as usize)?;
     // SAFETY: resolve returns slots inside live CNodes.
     let cap = unsafe { (*slot).cap };
-    if cap.is_null() { Err(LookupError::MissingCapability) } else { Ok((slot, cap)) }
+    if cap.is_null() {
+        Err(LookupError::MissingCapability)
+    } else {
+        Ok((slot, cap))
+    }
 }
 
 /// Put an original capability (a boot capability or a newly created
@@ -169,11 +184,21 @@ pub unsafe fn insert_derived(cap: Cap, src: *mut Slot, dest: *mut Slot) {
     // SAFETY: per the caller's guarantee.
     unsafe {
         debug_assert!((*dest).cap.is_null());
-        if let (Cap::Untyped { size_bits, device, base, .. }, Cap::Untyped { size_bits: s2, base: b2, .. }) = ((*src).cap, cap)
-            && (base, size_bits) == (b2, s2)
-        {
-            (*src).cap = Cap::Untyped { size_bits, device, base, free_index: 1 << size_bits };
+
+        let source = (*src).cap;
+        let both_untyped = matches!((source, cap), (Cap::Untyped { .. }, Cap::Untyped { .. }));
+        if both_untyped && source.extent() == cap.extent() {
+            // The copy takes the whole region over.
+            if let Cap::Untyped {
+                size_bits,
+                free_index,
+                ..
+            } = &mut (*src).cap
+            {
+                *free_index = 1 << *size_bits;
+            }
         }
+
         (*dest).cap = cap;
         (*dest).revocable = cap.is_revocable_copy(&(*src).cap);
         (*dest).first_badged = (*dest).revocable;
@@ -289,16 +314,20 @@ pub unsafe fn has_children(slot: *mut Slot) -> bool {
 }
 
 /// Delete the capability in `slot`. If it was the last capability to its
-/// object, the object is finalised: a thread stops, a mapped frame is
-/// unmapped, and a CNode's or thread's capabilities are deleted in turn,
-/// however deeply they nest. The object's memory stays where it is until
-/// the untyped memory it came from is revoked.
+/// object, the object is finalised: a thread stops, the threads waiting on
+/// an endpoint or notification are woken, a mapped frame is unmapped, and a
+/// CNode's or thread's capabilities are deleted in turn, however deeply they
+/// nest. The object's memory stays where it is until the untyped memory it
+/// came from is revoked.
 ///
 /// Emptying a container (a CNode, or a thread's slots) can take as long as
-/// what it holds, so it is done in steps, with a preemption point after
-/// each; a preempted call is restarted and goes on from where the objects
-/// say it was (design/kernel.md, "Preemptible delete"). The container's last
-/// capability becomes a *top* zombie, in place: `slot` heads the deletion.
+/// what it holds, and waking waiters as long as the queue, so both are done
+/// in steps, with a preemption point after each; a preempted call is
+/// restarted and goes on from where the objects say it was (design/kernel.md,
+/// "Preemptible delete"). Waiters are woken one per step (`close`).
+///
+/// A container's last capability becomes a *top* zombie, in place: `slot`
+/// heads the deletion.
 /// The last capability to another container found inside swaps with that
 /// container's slot 0, which becomes a *member* zombie, linked into the
 /// deletion's circle; from then on the two depend on nothing in each other,
@@ -315,22 +344,30 @@ pub unsafe fn delete(slot: *mut Slot) -> Result<(), Preempted> {
     unsafe {
         let cap = (*slot).cap;
         match cap {
-            Cap::Null => return Ok(()),
-            Cap::Zombie { top: true, .. } => {}
+            Cap::Null => Ok(()),
+            Cap::Zombie { top: true, .. } => empty_from(slot),
             // Only revoke reaches a member, through the derivation tree.
-            Cap::Zombie { top: false, .. } => return reclaim(slot),
+            Cap::Zombie { top: false, .. } => reclaim(slot),
+            Cap::Closing { .. } => close(slot),
 
-            _ => {
-                let last = is_final(slot);
-                if !last || Container::of(cap).is_none() {
-                    remove(slot, cap, last);
-                    return Ok(());
-                }
+            _ if !is_final(slot) => {
+                remove(slot, cap, false);
+                Ok(())
+            }
+
+            _ if Container::of(cap).is_some() => {
                 stop_thread(cap);
                 become_zombie(slot, cap, true);
+                empty_from(slot)
+            }
+
+            _ if can_wait_on(cap) => close(slot),
+
+            _ => {
+                remove(slot, cap, true);
+                Ok(())
             }
         }
-        empty_from(slot)
     }
 }
 
@@ -500,8 +537,17 @@ unsafe fn step(z: *mut Slot, h: *mut Slot, may_absorb: bool) -> Step {
                 panic!("cspace: a member zombie outside its own slot 0, at {current:p}")
             }
 
+            Cap::Closing { .. } => {
+                close_step(current);
+                Step::Head(h)
+            }
+
             _ => {
                 let last = is_final(current);
+                if last && can_wait_on(cap) {
+                    close_step(current);
+                    return Step::Head(h);
+                }
                 let Some(inner) = Container::of(cap).filter(|_| last) else {
                     remove(current, cap, last);
                     return Step::Head(h);
@@ -574,6 +620,61 @@ unsafe fn bury(z: *mut Slot) {
     }
 }
 
+/// Whether threads can wait on the object `cap` names: an endpoint or a
+/// notification.
+fn can_wait_on(cap: Cap) -> bool {
+    matches!(cap, Cap::Endpoint { .. } | Cap::Notification { .. })
+}
+
+/// Delete the last capability to an endpoint or notification, in `slot`, a
+/// step at a time (`close_step`), with a preemption point after each.
+///
+/// # Safety
+/// `slot` must hold the last capability to an endpoint or notification, or
+/// a closing capability.
+unsafe fn close(slot: *mut Slot) -> Result<(), Preempted> {
+    loop {
+        // SAFETY: per the caller's guarantee.
+        if unsafe { close_step(slot) } {
+            return Ok(());
+        }
+        if preempt::wanted() {
+            return Err(Preempted);
+        }
+    }
+}
+
+/// One step in deleting the last capability to an endpoint or notification,
+/// in `slot`. While threads wait on the object, the capability is closing
+/// and the first waiter's call is restarted: it runs again, finds the
+/// capability gone and fails. Once none waits, the object is finalised and
+/// the slot emptied. Returns whether the slot is empty.
+///
+/// The work is as long as the queue, which the deleter pays for: it drops
+/// the last reference, and closing keeps anyone from making the queue
+/// longer meanwhile.
+///
+/// # Safety
+/// As for `close`.
+unsafe fn close_step(slot: *mut Slot) -> bool {
+    // SAFETY: per the caller's guarantee; a queued thread is live.
+    unsafe {
+        let object = (*slot).cap.named();
+        let (notification, ptr, still_waiting) = match object {
+            Cap::Endpoint { ptr, .. } => (false, ptr, endpoint::wake_first(ptr as *mut _)),
+            Cap::Notification { ptr, .. } => (true, ptr, notification::wake_first(ptr as *mut _)),
+            other => panic!("cspace: closing {other:?}, which nothing waits on"),
+        };
+
+        if still_waiting {
+            (*slot).cap = Cap::Closing { notification, ptr };
+            return false;
+        }
+        remove(slot, object, true);
+        true
+    }
+}
+
 /// Delete `cap`, which is in `slot` and isn't a container being emptied.
 unsafe fn remove(slot: *mut Slot, cap: Cap, last: bool) {
     #[cfg(feature = "audit")]
@@ -621,7 +722,14 @@ impl Zombie {
 unsafe fn zombie(z: *mut Slot) -> Zombie {
     // SAFETY: per the caller's guarantee.
     let cap = unsafe { (*z).cap };
-    let Cap::Zombie { top, remaining, next, prev, .. } = cap else {
+    let Cap::Zombie {
+        top,
+        remaining,
+        next,
+        prev,
+        ..
+    } = cap
+    else {
         panic!("cspace: no zombie at {z:p}");
     };
     Zombie {
@@ -646,7 +754,15 @@ unsafe fn become_zombie(slot: *mut Slot, cap: Cap, top: bool) {
     // SAFETY: slot is live (caller's guarantee); its place in the
     // derivation tree stays.
     unsafe {
-        (*slot).cap = Cap::Zombie { top, thread, radix, ptr, remaining, next: here, prev: here };
+        (*slot).cap = Cap::Zombie {
+            top,
+            thread,
+            radix,
+            ptr,
+            remaining,
+            next: here,
+            prev: here,
+        };
     }
 }
 
@@ -815,24 +931,15 @@ impl Container {
 }
 
 /// Finalise an object that holds no slots, if `last` was its last
-/// capability.
+/// capability. Nothing waits on an endpoint or notification by now
+/// (`close`); an endpoint needs nothing more.
 unsafe fn finalise(cap: Cap, last: bool) {
     // SAFETY: the object is live until its memory is reused, which can't
     // happen while this kernel call runs.
     unsafe {
         match cap {
-            Cap::Notification { ptr, .. } if last => {
-                crate::notification::finalise(ptr as *mut crate::notification::Notification);
-            }
-
-            Cap::Endpoint { ptr, .. } if last => {
-                crate::endpoint::finalise_endpoint(ptr as *mut crate::endpoint::Endpoint);
-            }
-
-            Cap::Reply { ptr } if last => {
-                crate::endpoint::finalise_reply(ptr as *mut crate::endpoint::Reply);
-            }
-
+            Cap::Notification { ptr, .. } if last => notification::finalise(ptr as *mut _),
+            Cap::Reply { ptr } if last => endpoint::finalise_reply(ptr as *mut _),
             Cap::Arch(a) => crate::arch::finalise_cap(a, last),
             _ => {}
         }
@@ -875,10 +982,12 @@ pub(crate) mod audit {
     unsafe fn circle(slot: *mut Slot, ledger: &Ledger) {
         // SAFETY: per the caller's guarantee.
         let me = unsafe { zombie(slot) };
+        // SAFETY: as above.
         let named = unsafe { (*slot).cap.named() };
         let identity = Identity::of(&named).expect("a zombie names an object");
         let live = ledger.live(identity).is_some();
         assert!(live, "audit: zombie {slot:p} stands for a dead container");
+
         if !me.top {
             assert!(
                 slot == me.container.base,
@@ -890,7 +999,11 @@ pub(crate) mod audit {
         let mut at = slot;
         for _ in 0..=crate::audit::ledger::CAPACITY {
             let linked = ledger.is_slot(at);
-            assert!(linked, "audit: zombie circle at {slot:p} reaches {at:p}, not a live slot");
+            assert!(
+                linked,
+                "audit: zombie circle at {slot:p} reaches {at:p}, not a live slot"
+            );
+
             // SAFETY: a live slot; it must hold a zombie.
             let here = unsafe {
                 assert!(
@@ -906,7 +1019,10 @@ pub(crate) mod audit {
             tops += here.top as usize;
             at = here.next;
             if at == slot {
-                assert!(tops == 1, "audit: zombie circle at {slot:p} has {tops} tops");
+                assert!(
+                    tops == 1,
+                    "audit: zombie circle at {slot:p} has {tops} tops"
+                );
                 return;
             }
         }
@@ -942,6 +1058,7 @@ pub(crate) mod audit {
             flags_agree,
             "audit: {slot:p} is first-badged but not revocable, or the reverse"
         );
+
         if matches!(s.cap, Cap::Untyped { .. }) {
             assert!(
                 s.revocable,
@@ -1098,7 +1215,8 @@ pub(crate) mod audit {
         let inside = ledger.live_count(base, end);
         assert!(
             descendants == inside,
-            "audit: untyped {slot:p} holds {inside} live object(s), {descendants} of them descendants"
+            "audit: untyped {slot:p} holds {inside} live object(s), \
+             {descendants} of them descendants"
         );
     }
 }
