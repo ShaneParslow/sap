@@ -14,15 +14,20 @@ use crate::boot::{BootInfo, Region, Regions};
 /// the `fdt` crate's accessors for them panic rather than return `None`.
 pub fn parse(dtb: usize, boot_cpu: usize) -> BootInfo {
     let fdt = open(dtb);
-    let blob = Region { start: dtb, size: fdt.total_size() };
+    let blob = Region {
+        start: dtb,
+        size: fdt.total_size(),
+    };
 
     let mut memory = Regions::new();
     for r in fdt.memory().regions() {
-        if let Some(size) = r.size
-            && !memory.push(Region { start: r.starting_address as usize, size })
-        {
+        let Some(size) = r.size else {
+            continue;
+        };
+        let start = r.starting_address as usize;
+        if !memory.push(Region { start, size }) {
             // Losing a memory region only wastes RAM.
-            crate::warn!("devicetree: too many memory regions, ignoring {:#x}", r.starting_address as usize);
+            crate::warn!("devicetree: too many memory regions, ignoring {start:#x}");
         }
     }
 
@@ -36,16 +41,20 @@ pub fn parse(dtb: usize, boot_cpu: usize) -> BootInfo {
     let mut reserve = |region: Region| {
         // Dropping a reservation could hand firmware memory to the
         // allocator, so this is fatal rather than a warning.
-        assert!(reserved.push(region), "devicetree: too many reserved regions");
+        let kept = reserved.push(region);
+        assert!(kept, "devicetree: too many reserved regions");
     };
     for r in fdt.memory_reservations() {
-        reserve(Region { start: r.address() as usize, size: r.size() });
+        let start = r.address() as usize;
+        let size = r.size();
+        reserve(Region { start, size });
     }
     if let Some(node) = fdt.find_node("/reserved-memory") {
         for child in node.children() {
             for r in child.reg().into_iter().flatten() {
                 if let Some(size) = r.size {
-                    reserve(Region { start: r.starting_address as usize, size });
+                    let start = r.starting_address as usize;
+                    reserve(Region { start, size });
                 }
             }
         }
@@ -62,11 +71,21 @@ pub fn parse(dtb: usize, boot_cpu: usize) -> BootInfo {
         } else if hz != timer_hz {
             // On RISC-V the `time` counter is platform-wide, so every hart
             // should report the same frequency.
-            crate::warn!("devicetree: cpus disagree on timebase ({hz} vs {timer_hz} Hz), using {timer_hz}");
+            crate::warn!(
+                "devicetree: cpus disagree on timebase ({hz} vs {timer_hz} Hz), \
+                 using {timer_hz}"
+            );
         }
     }
 
-    BootInfo { boot_cpu, cpus, timer_hz, memory, reserved, devicetree: Some(blob) }
+    BootInfo {
+        boot_cpu,
+        cpus,
+        timer_hz,
+        memory,
+        reserved,
+        devicetree: Some(blob),
+    }
 }
 
 /// Address of the first register range of the first node compatible with
@@ -78,12 +97,16 @@ pub fn find_device(dtb: usize, compatible: &[&str]) -> Option<usize> {
         .map(|r| r.starting_address as usize)
 }
 
+/// The blob at physical address `dtb`, read through the direct map.
 fn open(dtb: usize) -> Fdt<'static> {
-    // SAFETY: firmware passes a valid blob address, the blob stays reserved
-    // for the kernel's lifetime, and the direct map covers it. `from_ptr`
-    // checks the header and bounds every later read by its `totalsize`. A bad address would fault
+    let at = crate::arch::phys_to_virt(dtb) as *const u8;
+    // SAFETY: firmware passes a valid blob address; the blob stays reserved
+    // (never untyped memory) for the kernel's lifetime, so nothing writes
+    // it, and the direct map covers it. `from_ptr` checks the header and
+    // bounds every later read by its `totalsize`. A bad address would fault
     // in here and panic through the trap handler; there is no unwinding.
-    match unsafe { Fdt::from_ptr(crate::arch::phys_to_virt(dtb) as *const u8) } {
+    let parsed = unsafe { Fdt::from_ptr(at) };
+    match parsed {
         Ok(fdt) => fdt,
         Err(e) => panic!("invalid device tree at {dtb:#x}: {e:?}"),
     }

@@ -80,9 +80,12 @@ fn object_bits(object_type: usize, size_bits: usize) -> Result<usize, usize> {
 /// restarted, and goes on with it).
 ///
 /// # Safety
-/// `slot` must be a live slot holding an untyped capability.
+/// `slot` must be a live slot (in a live CNode or thread) holding an untyped
+/// capability, and `request.dest`, if it is a CNode capability, must name a
+/// live CNode, as every capability found by a lookup does.
 pub unsafe fn retype(slot: *mut Slot, request: &Request) -> Result<(), usize> {
-    // SAFETY: per the caller's guarantee.
+    // SAFETY: slot is live (caller's guarantee); this copies its capability
+    // out, keeping no reference.
     let region = unsafe { (*slot).cap };
     let Cap::Untyped {
         size_bits: region_bits,
@@ -118,7 +121,9 @@ pub unsafe fn retype(slot: *mut Slot, request: &Request) -> Result<(), usize> {
         return Err(error::RANGE_ERROR);
     }
     let dest_slot = |i: usize| (dest + ((request.offset + i) << SLOT_BITS)) as *mut Slot;
-    // SAFETY: the slots are inside the destination CNode.
+    // SAFETY: the range was checked against the CNode's size, so each slot
+    // is inside the live destination CNode (caller's guarantee); each read
+    // copies a tag, keeping no reference.
     let occupied = (0..request.count).any(|i| unsafe { !(*dest_slot(i)).cap.is_null() });
     if occupied {
         return Err(error::DELETE_FIRST);
@@ -126,7 +131,7 @@ pub unsafe fn retype(slot: *mut Slot, request: &Request) -> Result<(), usize> {
 
     // Placement: after the waterline, or from the start if everything
     // retyped from this region is gone, once the region is reset.
-    // SAFETY: slot is live.
+    // SAFETY: slot is live (caller's guarantee).
     let reset = unsafe { !cspace::has_children(slot) };
     let start = if reset { 0 } else { waterline };
     let aligned = start.next_multiple_of(1 << bits);
@@ -136,13 +141,14 @@ pub unsafe fn retype(slot: *mut Slot, request: &Request) -> Result<(), usize> {
     }
 
     if reset {
-        // SAFETY: slot is live and holds an untyped capability with no
-        // children.
+        // SAFETY: slot is live and holds an untyped capability, which has no
+        // children (just checked).
         unsafe { reset_region(slot) }?;
     }
 
     // Commit: advance the waterline, then create and record each object.
-    // SAFETY: slot is live and holds this untyped capability.
+    // SAFETY: slot is live and still holds the untyped capability: nothing
+    // since the lookup could have removed it.
     unsafe { set_waterline(slot, end) };
     for i in 0..request.count {
         let pa = base + aligned + (i << bits);
@@ -154,8 +160,10 @@ pub unsafe fn retype(slot: *mut Slot, request: &Request) -> Result<(), usize> {
         let cap = create(request.object_type, request.size_bits, pa, device);
         #[cfg(feature = "audit")]
         crate::audit::ledger::created(&cap);
-        // SAFETY: the parent and destination slots are live; the
-        // destination is empty (checked above).
+        // SAFETY: the parent slot is live; the destination slot is inside the
+        // live destination CNode and empty (checked above, and nothing since
+        // has filled it: the reset touches only the region's memory, which
+        // the CNode isn't in, since then it would be a child).
         unsafe { cspace::insert_original(cap, Some(slot), dest_slot(i)) };
     }
     Ok(())
@@ -169,9 +177,12 @@ pub unsafe fn retype(slot: *mut Slot, request: &Request) -> Result<(), usize> {
 ///
 /// # Safety
 /// `slot` must be a live slot holding an untyped capability with no
-/// children.
+/// children: then no capability names anything made from the region, so no
+/// live object is in it (the audit checks that every live object in a
+/// region is among its descendants).
 unsafe fn reset_region(slot: *mut Slot) -> Result<(), Preempted> {
-    // SAFETY: per the caller's guarantee.
+    // SAFETY: slot is live (caller's guarantee); this copies its capability
+    // out.
     let region = unsafe { (*slot).cap };
     let Cap::Untyped {
         device,
@@ -189,18 +200,21 @@ unsafe fn reset_region(slot: *mut Slot) -> Result<(), Preempted> {
     while waterline > 0 {
         let bottom = (waterline - 1) & !(chunk - 1);
         let at = arch::phys_to_virt(base + bottom) as *mut u8;
-        // SAFETY: below the waterline of a region with no children, nothing
-        // uses the memory.
+        // SAFETY: `bottom..waterline` is inside the region, which the direct
+        // map covers, and holds no live object (caller's guarantee), so no
+        // reference or mapping reaches it.
         unsafe { core::ptr::write_bytes(at, 0, waterline - bottom) };
 
         waterline = bottom;
-        // SAFETY: slot is live (caller's guarantee).
+        // SAFETY: slot is live and holds the untyped capability (caller's
+        // guarantee); zeroing the region didn't touch it, since the slot is
+        // in a live object, which isn't in the region.
         unsafe { set_waterline(slot, waterline) };
         if waterline > 0 && preempt::wanted() {
             return Err(Preempted);
         }
     }
-    // SAFETY: as above.
+    // SAFETY: as for the waterline above.
     unsafe { set_waterline(slot, 0) };
 
     #[cfg(feature = "audit")]
@@ -213,9 +227,11 @@ unsafe fn reset_region(slot: *mut Slot) -> Result<(), Preempted> {
 /// Set the waterline of the untyped capability in `slot`.
 ///
 /// # Safety
-/// `slot` must be a live slot holding an untyped capability.
+/// `slot` must be a live slot holding an untyped capability, and no
+/// reference to it may be live.
 unsafe fn set_waterline(slot: *mut Slot, value: usize) {
-    // SAFETY: per the caller's guarantee.
+    // SAFETY: slot is live and unreferenced (caller's guarantee); the
+    // reference lasts only for this write.
     if let Cap::Untyped { waterline, .. } = unsafe { &mut (*slot).cap } {
         *waterline = value;
     }
@@ -228,8 +244,9 @@ fn check_zero(pa: usize, bits: usize) {
     let words = arch::phys_to_virt(pa) as *const usize;
     let count = (1usize << bits) / size_of::<usize>();
     for i in 0..count {
-        // SAFETY: the object's memory is inside the region, in the direct
-        // map.
+        // SAFETY: the object's memory is inside the region, which the direct
+        // map covers; the object isn't made yet, so nothing else refers to
+        // it.
         let word = unsafe { words.add(i).read() };
         assert!(word == 0, "audit: new object at {pa:#x} isn't zeroed");
     }
@@ -247,7 +264,8 @@ fn create(object_type: usize, size_bits: usize, pa: usize, device: bool) -> Cap 
             waterline: 0,
         },
 
-        // SAFETY: the TCB's memory is zero and belongs to it.
+        // SAFETY: the TCB's memory is zero, above the waterline it was
+        // placed above, and nothing else refers to it yet.
         object::TCB => Cap::Thread {
             ptr: unsafe { Tcb::init(ptr) } as usize,
         },

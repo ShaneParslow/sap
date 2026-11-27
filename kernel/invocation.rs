@@ -7,7 +7,9 @@
 //!
 //! Operations follow seL4's invocations of the same name.
 
-use sap_abi::{MAX_EXTRA_CAPS, MESSAGE_REGISTERS, MessageInfo, error, identify, label, reg};
+use sap_abi::{
+    IpcBuffer, MAX_EXTRA_CAPS, MESSAGE_REGISTERS, MessageInfo, error, identify, label, reg,
+};
 
 use crate::arch::UserContext;
 use crate::cap::Cap;
@@ -34,15 +36,23 @@ impl From<LookupError> for usize {
     }
 }
 
-/// The message of an invocation: words in registers, then the IPC buffer.
-pub struct Message<'a> {
+/// The message of an invocation: words in the caller's registers, then its
+/// IPC buffer.
+///
+/// The registers are reached through a raw pointer, one access at a time:
+/// an invocation can act on the calling thread itself (suspend it, change
+/// its priority, delete its last capability), and that code reaches the
+/// same TCB through other pointers, so no reference to the registers may
+/// live across the handler.
+pub struct Message {
     info: MessageInfo,
-    context: &'a mut UserContext,
+    /// The caller's saved registers, inside its TCB.
+    context: *mut UserContext,
     /// The calling thread.
     pub tcb: *const Tcb,
 }
 
-impl Message<'_> {
+impl Message {
     pub fn label(&self) -> usize {
         self.info.label()
     }
@@ -50,12 +60,16 @@ impl Message<'_> {
     /// Set result word `i`: in a register, or the caller's IPC buffer.
     pub fn set_result(&mut self, i: usize, value: usize) -> Result<()> {
         if i < MESSAGE_REGISTERS {
-            self.context.set_result(2 + i, value);
+            // SAFETY: the caller's TCB is live (`call`); the reference the
+            // call makes to its registers lasts this one write.
+            unsafe { (*self.context).set_result(2 + i, value) };
             return Ok(());
         }
-        // SAFETY: the calling thread's TCB is live.
-        let buffer = unsafe { thread::ipc_buffer(self.tcb) }.ok_or(error::INVALID_ARGUMENT)?;
-        buffer.msg[i] = value;
+
+        let buffer = self.ipc_buffer().ok_or(error::INVALID_ARGUMENT)?;
+        // SAFETY: the buffer is a kernel-mapped frame the caller holds;
+        // nothing else refers to it during the invocation.
+        unsafe { (*buffer).msg[i] = value };
         Ok(())
     }
 
@@ -65,11 +79,13 @@ impl Message<'_> {
             return Err(error::TRUNCATED_MESSAGE);
         }
         if i < MESSAGE_REGISTERS {
-            return Ok(self.context.arg(2 + i));
+            // SAFETY: as in `set_result`, for one read.
+            return Ok(unsafe { (*self.context).arg(2 + i) });
         }
-        // SAFETY: the calling thread's TCB is live.
-        let buffer = unsafe { thread::ipc_buffer(self.tcb) }.ok_or(error::TRUNCATED_MESSAGE)?;
-        Ok(buffer.msg[i])
+
+        let buffer = self.ipc_buffer().ok_or(error::TRUNCATED_MESSAGE)?;
+        // SAFETY: as in `set_result`, for one read.
+        Ok(unsafe { (*buffer).msg[i] })
     }
 
     /// The slot and capability named by extra-capability address `i`.
@@ -77,33 +93,65 @@ impl Message<'_> {
         if i >= self.info.extra_caps() || i >= MAX_EXTRA_CAPS {
             return Err(error::TRUNCATED_MESSAGE);
         }
-        // SAFETY: the calling thread's TCB is live.
-        let buffer = unsafe { thread::ipc_buffer(self.tcb) }.ok_or(error::TRUNCATED_MESSAGE)?;
-        // SAFETY: as above.
+
+        let buffer = self.ipc_buffer().ok_or(error::TRUNCATED_MESSAGE)?;
+        // SAFETY: as in `set_result`, for one read.
+        let cptr = unsafe { (*buffer).caps[i] };
+        // SAFETY: the caller's TCB is live (`call`); one field.
         let root = unsafe { thread::cspace(self.tcb) };
-        Ok(cspace::lookup_cap(root, buffer.caps[i])?)
+        Ok(cspace::lookup_cap(root, cptr)?)
+    }
+
+    /// The caller's IPC buffer, if it has a valid one.
+    fn ipc_buffer(&self) -> Option<*mut IpcBuffer> {
+        // SAFETY: the caller's TCB is live (`call`).
+        unsafe { thread::ipc_buffer_ptr(self.tcb) }
+    }
+
+    /// Answer the invocation: an error code as the label and the number of
+    /// result words, in the first two result registers.
+    fn answer(&mut self, info: MessageInfo) {
+        // SAFETY: as in `set_result`, for each write.
+        unsafe {
+            (*self.context).set_result(0, 0);
+            (*self.context).set_result(1, info.0);
+        }
+    }
+
+    /// Run the call again when the thread next runs.
+    fn restart(&mut self) {
+        // SAFETY: as in `set_result`.
+        unsafe { (*self.context).restart_syscall() };
     }
 }
 
-/// Handle `CALL` from thread `tcb`, whose registers are `context`.
+/// Handle `CALL` on a kernel object from the running thread `tcb`.
 ///
 /// # Safety
-/// `tcb` must be the live TCB that holds `context`.
-pub unsafe fn call(tcb: *const Tcb, context: &mut UserContext) {
-    let cptr = context.arg(0);
-    let info = MessageInfo(context.arg(1));
-    // SAFETY: per the caller's guarantee.
+/// `tcb` must be the live, running current thread, and no reference to its
+/// registers may be live: the invocation reaches them through `tcb`.
+pub unsafe fn call(tcb: *mut Tcb) {
+    // SAFETY: the TCB is live (caller's guarantee); this only takes the
+    // address of its registers.
+    let context = unsafe { &raw mut (*tcb).context };
+    // SAFETY: as above, for one read each.
+    let cptr = unsafe { (*context).arg(0) };
+    // SAFETY: as above.
+    let info = MessageInfo(unsafe { (*context).arg(1) });
+    // SAFETY: the TCB is live; one field.
     let root = unsafe { thread::cspace(tcb) };
+
     let mut message = Message { info, context, tcb };
     let reply = match cspace::lookup_cap(root, cptr) {
-        Ok((slot, cap)) => invoke(slot, cap, &mut message),
+        // SAFETY: lookup returns the live slot holding the capability.
+        Ok((slot, cap)) => unsafe { invoke(slot, cap, &mut message) },
         Err(e) => Err(e.into()),
     };
 
     // Stopped at a preemption point: run the call again when the thread
     // next runs, and it goes on.
     if reply == Err(PREEMPTED) {
-        message.context.restart_syscall();
+        message.restart();
         return;
     }
 
@@ -111,21 +159,30 @@ pub unsafe fn call(tcb: *const Tcb, context: &mut UserContext) {
         Ok(results) => MessageInfo::new(error::OK, 0, results),
         Err(code) => MessageInfo::new(code, 0, 0),
     };
-    message.context.set_result(0, 0);
-    message.context.set_result(1, info.0);
+    message.answer(info);
 }
 
-fn invoke(slot: *mut Slot, cap: Cap, message: &mut Message) -> Result {
+/// Invoke `cap`, found in `slot`.
+///
+/// # Safety
+/// `slot` must be the live slot holding `cap`.
+unsafe fn invoke(slot: *mut Slot, cap: Cap, message: &mut Message) -> Result {
     match cap {
         Cap::CNode { .. } => cnode(cap, message),
-        Cap::Untyped { .. } => untyped(slot, message),
+        // SAFETY: `slot` holds this untyped capability (the contract).
+        Cap::Untyped { .. } => unsafe { untyped(slot, message) },
         Cap::Thread { ptr } => tcb(ptr as *mut Tcb, message),
-        Cap::Arch(a) => crate::arch::invoke(slot, a, message),
+        // SAFETY: as above, for this architecture capability.
+        Cap::Arch(a) => unsafe { crate::arch::invoke(slot, a, message) },
         _ => Err(error::ILLEGAL_OPERATION),
     }
 }
 
-fn untyped(slot: *mut Slot, m: &mut Message) -> Result {
+/// UNTYPED_RETYPE on the untyped capability in `slot`.
+///
+/// # Safety
+/// `slot` must be the live slot holding the invoked untyped capability.
+unsafe fn untyped(slot: *mut Slot, m: &mut Message) -> Result {
     if m.label() != label::UNTYPED_RETYPE {
         return Err(error::ILLEGAL_OPERATION);
     }
@@ -136,7 +193,7 @@ fn untyped(slot: *mut Slot, m: &mut Message) -> Result {
         0 => root,
         depth => {
             let node = cspace::lookup_target(root, m.word(2)?, depth)?;
-            // SAFETY: lookup returns live slots.
+            // SAFETY: a lookup returns a slot of a live CNode.
             unsafe { (*node).cap }
         }
     };
@@ -148,7 +205,9 @@ fn untyped(slot: *mut Slot, m: &mut Message) -> Result {
         offset: m.word(4)?,
         count: m.word(5)?,
     };
-    // SAFETY: slot is live and holds the invoked untyped capability.
+    // SAFETY: `slot` is the live slot holding untyped memory (this
+    // function's contract); `request.dest` came from a lookup in the
+    // caller's own space, so it names a live CNode.
     unsafe { untyped::retype(slot, &request) }?;
     Ok(0)
 }
@@ -157,14 +216,14 @@ fn cnode(cnode: Cap, m: &mut Message) -> Result {
     match m.label() {
         label::CNODE_REVOKE => {
             let slot = target(cnode, m, 0)?;
-            // SAFETY: lookup returns live slots.
+            // SAFETY: a lookup returns a slot of a live CNode.
             unsafe { cspace::revoke(slot) }?;
             Ok(0)
         }
 
         label::CNODE_DELETE => {
             let slot = target(cnode, m, 0)?;
-            // SAFETY: as above.
+            // SAFETY: a lookup returns a slot of a live CNode.
             unsafe { cspace::delete(slot) }?;
             Ok(0)
         }
@@ -195,13 +254,14 @@ fn target(root: Cap, m: &Message, first: usize) -> Result<*mut Slot> {
 /// is the only capability to its object, is mapped, or is device memory;
 /// and untyped memory's size and physical address.
 fn identify_slot(slot: *mut Slot, m: &mut Message) -> Result {
-    // SAFETY: lookup returns live slots.
+    // SAFETY: a lookup returns a slot of a live CNode.
     let cap = unsafe { (*slot).cap };
     let object_type = cap.object_type().ok_or(error::FAILED_LOOKUP)?;
 
     let mut flags = 0;
-    // SAFETY: as above.
-    if !matches!(cap, Cap::Untyped { .. }) && unsafe { cspace::is_final(slot) } {
+    // SAFETY: as above, the slot is live.
+    let exclusive = !matches!(cap, Cap::Untyped { .. }) && unsafe { cspace::is_final(slot) };
+    if exclusive {
         flags |= identify::EXCLUSIVE;
     }
     if matches!(cap, Cap::Arch(a) if a.is_mapped()) {
@@ -239,7 +299,7 @@ fn copy_or_move(op: usize, dest: *mut Slot, m: &mut Message) -> Result {
     let (_, src_root) = m.extra_cap(0)?;
     let src = target(src_root, m, 2)?;
 
-    // SAFETY: lookup returns live slots.
+    // SAFETY: lookups return slots of live CNodes.
     let src_cap = unsafe { (*src).cap };
     // SAFETY: as above.
     let dest_cap = unsafe { (*dest).cap };
@@ -254,24 +314,27 @@ fn copy_or_move(op: usize, dest: *mut Slot, m: &mut Message) -> Result {
     }
 
     if op == label::CNODE_MOVE {
-        // SAFETY: both live; dest is empty.
+        // SAFETY: both are live slots (lookups), `dest` empty (checked).
         unsafe { cspace::move_cap(src, dest) };
         return Ok(0);
     }
 
-    let mut new = derive(src, src_cap)?.masked(m.word(4)?);
+    // SAFETY: `src` is a live slot holding `src_cap`.
+    let derived = unsafe { derive(src, src_cap) }?;
+    let mut new = derived.masked(m.word(4)?);
     if op == label::CNODE_MINT {
         new = mint(new, m.word(5)?)?;
     }
-    // SAFETY: both live; dest is empty.
+    // SAFETY: both are live slots, `src` full and `dest` empty (checked).
     unsafe { cspace::insert_derived(new, src, dest) };
     Ok(0)
 }
 
 /// Thread invocations. `target` is the invoked TCB, which may be the
 /// caller's own; its registers are only touched when it isn't (seL4 refuses
-/// those operations on the calling thread too, and here the caller's
-/// registers are borrowed by `m`).
+/// those operations on the calling thread too). Every operation here reaches
+/// `target` through its raw pointer, field by field, so acting on the
+/// caller itself never overlaps `m`'s access to the caller's registers.
 fn tcb(target: *mut Tcb, m: &mut Message) -> Result {
     let is_caller = core::ptr::eq(target, m.tcb);
     match m.label() {
@@ -292,13 +355,13 @@ fn tcb(target: *mut Tcb, m: &mut Message) -> Result {
         }
 
         label::TCB_RESUME => {
-            // SAFETY: target is live.
+            // SAFETY: a thread capability names a live TCB.
             unsafe { thread::resume(target) };
             Ok(0)
         }
 
         label::TCB_SUSPEND => {
-            // SAFETY: target is live.
+            // SAFETY: as above.
             unsafe { thread::suspend(target) };
             Ok(0)
         }
@@ -307,14 +370,7 @@ fn tcb(target: *mut Tcb, m: &mut Message) -> Result {
         label::TCB_SET_FAULT_HANDLER => set_fault_handler(target, m),
 
         label::TCB_UNBIND_NOTIFICATION => {
-            // SAFETY: target is live; a bound notification is live.
-            unsafe {
-                let bound = &mut (*target).bound_notification;
-                let ntfn = core::mem::replace(bound, core::ptr::null_mut());
-                if !ntfn.is_null() {
-                    (*ntfn).bound = core::ptr::null_mut();
-                }
-            }
+            unbind_notification(target);
             Ok(0)
         }
 
@@ -322,6 +378,22 @@ fn tcb(target: *mut Tcb, m: &mut Message) -> Result {
 
         _ => Err(error::ILLEGAL_OPERATION),
     }
+}
+
+/// TCB_UNBIND_NOTIFICATION: `target` and its bound notification, if any,
+/// let go of each other.
+fn unbind_notification(target: *mut Tcb) {
+    // SAFETY: a thread capability names a live TCB; one field.
+    let ntfn = unsafe { (*target).bound_notification };
+    if ntfn.is_null() {
+        return;
+    }
+
+    // SAFETY: as above.
+    unsafe { (*target).bound_notification = core::ptr::null_mut() };
+    // SAFETY: a bound notification is live: deleting it unbinds it first
+    // (`notification::finalise`).
+    unsafe { (*ntfn).bound = core::ptr::null_mut() };
 }
 
 /// The capability in extra capability slot `i`, if the message has one.
@@ -358,19 +430,23 @@ fn configure(target: *mut Tcb, m: &mut Message) -> Result {
         (thread::IPC_BUFFER_SLOT, buffer),
     ];
     for (index, source) in sources {
-        // SAFETY: target is a live TCB; its slots are live slots.
+        // SAFETY: a thread capability names a live TCB; this only takes
+        // the address of one of its slots.
         let dest = unsafe { &raw mut (*target).slots[index] };
-        // SAFETY: as above.
+        // SAFETY: a slot of a live TCB is a live slot.
         unsafe { cspace::delete(dest) }?;
+
         if let Some((src, cap)) = source {
-            let copy = derive(src, cap)?;
-            // SAFETY: both live; dest was just emptied.
+            // SAFETY: `src` is a live slot holding `cap` (`extra_cap`).
+            let copy = unsafe { derive(src, cap) }?;
+            // SAFETY: both are live slots; `dest` was just emptied.
             unsafe { cspace::insert_derived(copy, src, dest) };
         }
     }
 
-    // SAFETY: target is live; one field.
-    unsafe { (*target).ipc_buffer = if buffer.is_some() { buffer_va } else { 0 } };
+    let buffer_va = if buffer.is_some() { buffer_va } else { 0 };
+    // SAFETY: the TCB is live; one field.
+    unsafe { (*target).ipc_buffer = buffer_va };
     Ok(0)
 }
 
@@ -387,15 +463,18 @@ fn write_registers(target: *mut Tcb, m: &mut Message) -> Result {
         *v = m.word(2 + i)?;
     }
 
-    // SAFETY: target is a live TCB other than the caller.
-    let context = unsafe { &mut (*target).context };
-    for (i, v) in values.iter().enumerate().take(count) {
-        context.set_user_reg(i, *v);
+    // The target is a live TCB other than the caller (checked in `tcb`),
+    // so its registers are nobody else's to touch during this call.
+    let registers = values.iter().enumerate().take(count);
+    for (i, value) in registers {
+        // SAFETY: as above, for one write.
+        unsafe { (*target).context.set_user_reg(i, *value) };
     }
-    context.reset_status();
+    // SAFETY: as above.
+    unsafe { (*target).context.reset_status() };
 
     if flags & 1 != 0 {
-        // SAFETY: target is live.
+        // SAFETY: a thread capability names a live TCB.
         unsafe { thread::resume(target) };
     }
     Ok(0)
@@ -409,7 +488,8 @@ fn read_registers(target: *mut Tcb, m: &mut Message) -> Result {
         return Err(error::RANGE_ERROR);
     }
     for i in 0..count {
-        // SAFETY: target is a live TCB other than the caller.
+        // SAFETY: a live TCB other than the caller (checked in `tcb`); one
+        // read of its registers.
         let value = unsafe { (*target).context.user_reg(i) };
         m.set_result(i, value)?;
     }
@@ -427,14 +507,19 @@ fn bind_notification(target: *mut Tcb, m: &mut Message) -> Result {
     }
 
     let ntfn = ptr as *mut crate::notification::Notification;
-    // SAFETY: target and the notification are live; one field each.
-    unsafe {
-        if !(*target).bound_notification.is_null() || !(*ntfn).bound.is_null() {
-            return Err(error::ILLEGAL_OPERATION);
-        }
-        (*target).bound_notification = ntfn;
-        (*ntfn).bound = target;
+    // SAFETY: a thread capability names a live TCB; one field.
+    let thread_bound = unsafe { !(*target).bound_notification.is_null() };
+    // SAFETY: a notification capability names a live notification; one
+    // field.
+    let notification_bound = unsafe { !(*ntfn).bound.is_null() };
+    if thread_bound || notification_bound {
+        return Err(error::ILLEGAL_OPERATION);
     }
+
+    // SAFETY: as above, one field each.
+    unsafe { (*target).bound_notification = ntfn };
+    // SAFETY: as above.
+    unsafe { (*ntfn).bound = target };
     Ok(0)
 }
 
@@ -450,13 +535,16 @@ fn set_fault_handler(target: *mut Tcb, m: &mut Message) -> Result {
         return Err(error::INVALID_CAPABILITY);
     }
 
-    // SAFETY: target is a live TCB; its slots are live.
+    // SAFETY: a thread capability names a live TCB; this only takes the
+    // address of its fault slot.
     let dest = unsafe { &raw mut (*target).slots[thread::FAULT_SLOT] };
-    // SAFETY: as above.
+    // SAFETY: a slot of a live TCB is a live slot.
     unsafe { cspace::delete(dest) }?;
+
     if let Some((src, cap)) = handler {
-        let copy = derive(src, cap)?;
-        // SAFETY: both live; dest was just emptied.
+        // SAFETY: `src` is a live slot holding `cap` (`extra_cap`).
+        let copy = unsafe { derive(src, cap) }?;
+        // SAFETY: both are live slots; `dest` was just emptied.
         unsafe { cspace::insert_derived(copy, src, dest) };
     }
     Ok(0)
@@ -477,10 +565,10 @@ fn set_priority(op: usize, target: *mut Tcb, m: &mut Message) -> Result {
     }
 
     if op == label::TCB_SET_PRIORITY {
-        // SAFETY: target is live.
+        // SAFETY: a thread capability names a live TCB.
         unsafe { crate::sched::set_priority(target, value as u8) };
     } else {
-        // SAFETY: target is live; one field.
+        // SAFETY: as above; one field.
         unsafe { (*target).mcp = value as u8 };
     }
     Ok(0)
@@ -493,15 +581,19 @@ fn set_priority(op: usize, target: *mut Tcb, m: &mut Message) -> Result {
 /// mapping, so if one were mapped (or made a root) while another still said
 /// unmapped, deleting them would leave the table mapped, or its ASID taken,
 /// after it is gone.
-pub(crate) fn derive(slot: *mut Slot, cap: Cap) -> Result<Cap> {
+///
+/// # Safety
+/// `slot` must be a live slot holding `cap`.
+pub(crate) unsafe fn derive(slot: *mut Slot, cap: Cap) -> Result<Cap> {
     use crate::arch::{ArchCap, PtMapping};
 
+    // SAFETY: `slot` is live (caller's guarantee).
+    let has_children = || unsafe { cspace::has_children(slot) };
     match cap {
         // An object being finalised: only delete and revoke may touch it.
         Cap::Zombie { .. } | Cap::Closing { .. } => Err(error::ILLEGAL_OPERATION),
 
-        // SAFETY: slot is live.
-        Cap::Untyped { .. } if unsafe { cspace::has_children(slot) } => Err(error::REVOKE_FIRST),
+        Cap::Untyped { .. } if has_children() => Err(error::REVOKE_FIRST),
 
         Cap::Arch(ArchCap::PageTable { mapping, .. }) if mapping == PtMapping::Unmapped => {
             Err(error::ILLEGAL_OPERATION)

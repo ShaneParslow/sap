@@ -66,7 +66,8 @@ pub fn start(mut alloc: BootAllocator) {
 
     let cnode = root_cnode(alloc);
     let frame = zeroed_frame(alloc);
-    // SAFETY: a fresh frame, reached through the direct map.
+    // SAFETY: a fresh, zeroed frame (the boot allocator hands each frame out
+    // once), reached through the direct map; nothing else refers to it.
     let tcb = unsafe { Tcb::init(arch::phys_to_virt(frame)) };
 
     let mut caps = RootCaps {
@@ -79,8 +80,10 @@ pub fn start(mut alloc: BootAllocator) {
     thread_slots(tcb, &caps, &space);
 
     let used_frames = alloc.allocated();
-    // SAFETY: the boot-info page is a frame allocated above, which nothing
-    // else refers to.
+    // SAFETY: the boot-info page is a zeroed frame allocated above. It is
+    // mapped into the root task's address space, but the root task doesn't
+    // run before `start` returns, and nothing in the kernel reaches it
+    // another way while this reference lives.
     let info = unsafe { &mut *(arch::phys_to_virt(space.boot_info) as *mut BootInfo) };
     let untyped = untyped_caps(&mut caps, alloc, info);
     let empty = SlotRange {
@@ -94,6 +97,7 @@ pub fn start(mut alloc: BootAllocator) {
         .iter()
         .map(|region| 1usize << region.size_bits)
         .sum();
+
     crate::info!(
         "root task: {} image, {relocations} relocation(s), entry {entry:#x}",
         Bytes(IMAGE.len())
@@ -112,7 +116,8 @@ pub fn start(mut alloc: BootAllocator) {
     #[cfg(feature = "audit")]
     crate::audit::register_root_task(cnode_cap(cnode), tcb);
 
-    // SAFETY: tcb was initialized above.
+    // SAFETY: tcb is the root task's thread, initialized above, and on no
+    // queue yet.
     unsafe { run(tcb, entry) };
 }
 
@@ -140,7 +145,9 @@ fn load_image(segments: &Segments, alloc: &mut BootAllocator) -> Image {
     let pa = alloc.alloc_contiguous(pages);
 
     let start = arch::phys_to_virt(pa) as *mut u8;
-    // SAFETY: the frames were just allocated and the direct map covers them.
+    // SAFETY: the frames were just allocated, contiguous, and the direct map
+    // covers them. They are mapped into the root task later, but it doesn't
+    // run while the kernel uses this slice (only during `start`).
     let bytes = unsafe { core::slice::from_raw_parts_mut(start, pages * PAGE_SIZE) };
     bytes.fill(0);
 
@@ -237,7 +244,9 @@ fn root_cnode(alloc: &mut BootAllocator) -> usize {
     let bits = CNODE_RADIX + SLOT_BITS;
     let pa = alloc.alloc_contiguous(1 << (bits - 12));
     let cnode = arch::phys_to_virt(pa);
-    // SAFETY: just allocated; zeroed slots are empty.
+    // SAFETY: the table's frames were just allocated, contiguous, and the
+    // direct map covers them; nothing else refers to them. Zeroed slots are
+    // empty.
     unsafe { core::ptr::write_bytes(cnode as *mut u8, 0, 1 << bits) };
     cnode
 }
@@ -291,33 +300,37 @@ fn fixed_caps(caps: &mut RootCaps, tcb: *mut Tcb, space: &RootSpace) {
 /// `root`: the image's and the stack's. Returns the slots they fill.
 fn image_frame_caps(caps: &mut RootCaps, root: usize) -> SlotRange {
     caps.range(|caps| {
-        arch::walk_user(root, |mapping| {
-            let UserMapping::Page {
-                pa,
-                va,
-                size_bits,
-                writable,
-            } = mapping
-            else {
-                return;
-            };
-            if va == IPC_BUFFER_VA || va == BOOT_INFO_VA {
-                return;
-            }
+        // SAFETY: `root` is the root task's address space, built by
+        // `address_space`; the closure only reads what it is given.
+        unsafe {
+            arch::walk_user(root, |mapping| {
+                let UserMapping::Page {
+                    pa,
+                    va,
+                    size_bits,
+                    writable,
+                } = mapping
+                else {
+                    return;
+                };
+                if va == IPC_BUFFER_VA || va == BOOT_INFO_VA {
+                    return;
+                }
 
-            let rights = if writable {
-                FRAME_RIGHTS_ALL
-            } else {
-                READ_ONLY
-            };
-            caps.push(Cap::Arch(ArchCap::Frame {
-                size_bits,
-                rights,
-                asid: ASID,
-                pa,
-                va,
-            }));
-        })
+                let rights = if writable {
+                    FRAME_RIGHTS_ALL
+                } else {
+                    READ_ONLY
+                };
+                caps.push(Cap::Arch(ArchCap::Frame {
+                    size_bits,
+                    rights,
+                    asid: ASID,
+                    pa,
+                    va,
+                }));
+            })
+        }
     })
 }
 
@@ -325,40 +338,47 @@ fn image_frame_caps(caps: &mut RootCaps, root: usize) -> SlotRange {
 /// Returns the slots they fill.
 fn image_table_caps(caps: &mut RootCaps, root: usize) -> SlotRange {
     caps.range(|caps| {
-        arch::walk_user(root, |mapping| {
-            if let UserMapping::Table { pa, va, level } = mapping {
-                let level = level as u8;
-                let mapping = PtMapping::Mapped {
-                    asid: ASID,
-                    va,
-                    level,
-                };
-                caps.push(Cap::Arch(ArchCap::PageTable { pa, mapping }));
-            }
-        })
+        // SAFETY: `root` is the root task's address space, built by
+        // `address_space`; the closure only reads what it is given.
+        unsafe {
+            arch::walk_user(root, |mapping| {
+                if let UserMapping::Table { pa, va, level } = mapping {
+                    let level = level as u8;
+                    let mapping = PtMapping::Mapped {
+                        asid: ASID,
+                        va,
+                        level,
+                    };
+                    caps.push(Cap::Arch(ArchCap::PageTable { pa, mapping }));
+                }
+            })
+        }
     })
 }
 
 /// Fill the thread's own slots with copies of its CNode, address space and
 /// IPC buffer capabilities, as in seL4.
 fn thread_slots(tcb: *mut Tcb, caps: &RootCaps, space: &RootSpace) {
+    let cnode = cnode_cap(caps.cnode);
+    let vspace = vspace_cap(space.root);
     let buffer = Cap::Arch(arch::unmapped_frame(space.ipc_buffer, 12, FRAME_RIGHTS_ALL));
-    // SAFETY: tcb is live and its slots are empty; the sources were filled
-    // by `fixed_caps`.
-    unsafe {
-        let t = &mut *tcb;
-        let cnode = cnode_cap(caps.cnode);
-        let cnode_slot = caps.slot(init_slot::CNODE);
-        cspace::insert_derived(cnode, cnode_slot, &mut t.slots[thread::CSPACE_SLOT]);
-
-        let vspace = vspace_cap(space.root);
-        let vspace_slot = caps.slot(init_slot::VSPACE);
-        cspace::insert_derived(vspace, vspace_slot, &mut t.slots[thread::VSPACE_SLOT]);
-
-        let buffer_slot = caps.slot(init_slot::IPC_BUFFER);
-        cspace::insert_derived(buffer, buffer_slot, &mut t.slots[thread::IPC_BUFFER_SLOT]);
-        t.ipc_buffer = IPC_BUFFER_VA;
+    let copies = [
+        (cnode, init_slot::CNODE, thread::CSPACE_SLOT),
+        (vspace, init_slot::VSPACE, thread::VSPACE_SLOT),
+        (buffer, init_slot::IPC_BUFFER, thread::IPC_BUFFER_SLOT),
+    ];
+    for (copy, source, index) in copies {
+        // SAFETY: tcb is the live root thread (`start`); this only takes the
+        // address of one of its slots, making no reference.
+        let dest = unsafe { &raw mut (*tcb).slots[index] };
+        // SAFETY: the source slot in the root CNode holds the original
+        // (`fixed_caps`); the thread's slot is empty (`Tcb::init`). Both are
+        // live, and no reference to either is held.
+        unsafe { cspace::insert_derived(copy, caps.slot(source), dest) };
     }
+
+    // SAFETY: tcb is live; one field, no reference held.
+    unsafe { (*tcb).ipc_buffer = IPC_BUFFER_VA };
 }
 
 /// Everything still free becomes untyped memory, in naturally aligned
@@ -429,24 +449,31 @@ fn fill_boot_info(
 /// # Safety
 /// `tcb` must be the root task's live, initialized thread.
 unsafe fn run(tcb: *mut Tcb, entry: usize) {
-    // SAFETY: per the caller's guarantee.
+    // Every thread starts with tp = its IPC buffer (the convention sap-rt
+    // relies on).
+    let mut context = UserContext::new_user(entry, STACK_TOP, BOOT_INFO_VA);
+    context.set_user_reg(sap_abi::reg::TP, IPC_BUFFER_VA);
+
+    // SAFETY: tcb is live and not running (caller's guarantee); field
+    // writes through the pointer, no reference held.
     unsafe {
-        (*tcb).context = UserContext::new_user(entry, STACK_TOP, BOOT_INFO_VA);
-        // Every thread starts with tp = its IPC buffer (the convention
-        // sap-rt relies on).
-        (*tcb).context.set_user_reg(sap_abi::reg::TP, IPC_BUFFER_VA);
+        (*tcb).context = context;
         (*tcb).priority = MAX_PRIORITY;
         (*tcb).mcp = MAX_PRIORITY;
-        crate::fault::set_root(tcb);
-        crate::sched::make_runnable(tcb);
     }
+
+    crate::fault::set_root(tcb);
+    // SAFETY: tcb is live, initialized and on no queue (caller's guarantee).
+    unsafe { crate::sched::make_runnable(tcb) };
 }
 
 /// Allocate a frame and zero it; returns its physical address.
 fn zeroed_frame(alloc: &mut BootAllocator) -> usize {
     let pa = alloc.alloc_frame();
-    // SAFETY: just allocated, reached through the direct map.
-    unsafe { core::ptr::write_bytes(arch::phys_to_virt(pa) as *mut u8, 0, PAGE_SIZE) };
+    let at = arch::phys_to_virt(pa) as *mut u8;
+    // SAFETY: the frame was just allocated, so nothing else refers to it,
+    // and the direct map covers it.
+    unsafe { core::ptr::write_bytes(at, 0, PAGE_SIZE) };
     pa
 }
 
@@ -463,7 +490,9 @@ impl RootCaps {
     }
 
     fn put(&mut self, index: usize, cap: Cap) {
-        // SAFETY: the slot is in the root CNode and empty.
+        // SAFETY: the slot is inside the live root CNode (`slot` checks the
+        // index) and empty: fixed slots are each put once, and `push` only
+        // fills slots from `FIRST_FREE` on, one after another.
         unsafe { cspace::insert_original(cap, None, self.slot(index)) };
     }
 

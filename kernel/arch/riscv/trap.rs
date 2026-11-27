@@ -22,8 +22,8 @@
 
 use core::arch::global_asm;
 
-use riscv::interrupt::supervisor::{Exception, Interrupt};
 use riscv::interrupt::Trap;
+use riscv::interrupt::supervisor::{Exception, Interrupt};
 use riscv::register::{scause, stval, stvec};
 
 use super::timer;
@@ -296,7 +296,7 @@ trap_entry:
     sd      t0, 33*{slot}(sp)
 .endif
 
-    # user_trap(&mut UserContext) on a fresh kernel stack. It never returns;
+    # user_trap(*mut UserContext) on a fresh kernel stack. It never returns;
     # it ends in return_to_user.
     mv      a0, sp
     lla     sp, __boot_stack_top
@@ -454,46 +454,77 @@ pub fn enable_cheri() {
     let senvcfg: usize;
     // SAFETY: setting senvcfg.Y changes only what user mode may do.
     unsafe {
-        core::arch::asm!("csrs senvcfg, {y}", "csrr {v}, senvcfg", y = in(reg) SENVCFG_Y, v = out(reg) senvcfg);
+        core::arch::asm!(
+            "csrs senvcfg, {y}",
+            "csrr {v}, senvcfg",
+            y = in(reg) SENVCFG_Y,
+            v = out(reg) senvcfg,
+        );
     }
-    assert!(senvcfg & SENVCFG_Y != 0, "a kernel built with the cheri feature needs CHERI (RVY) hardware and firmware that enables it");
+    assert!(
+        senvcfg & SENVCFG_Y != 0,
+        "a kernel built with the cheri feature needs CHERI (RVY) hardware and firmware \
+         that enables it"
+    );
     // SAFETY: runs once, before any user thread; writes only USER_ROOT.
     unsafe { make_user_root() };
     crate::info!("trap: CHERI on for user mode; user capabilities are saved whole");
 }
 
 /// Resume user mode with the registers in `context`.
+///
+/// The reference is the last use of the registers this kernel entry makes:
+/// `return_to_user` restores every register from it and `sret`s, and never
+/// comes back.
 pub fn resume_user(context: &mut UserContext) -> ! {
-    // SAFETY: `context` lives in a TCB, which outlives the thread running;
-    // return_to_user restores every register from it and srets.
+    // SAFETY: `context` is the running thread's saved registers, in its
+    // TCB, which outlives the switch to user mode; `return_to_user` reads
+    // only them.
     unsafe { return_to_user(context) }
 }
 
+/// The trap entry from user mode calls this with the current thread's saved
+/// registers, in its TCB. It never returns; it ends in `sched::run`, which
+/// resumes some thread.
+///
+/// `context` stays a raw pointer: during the call the kernel reads and
+/// writes these registers through the thread's TCB too (system call results,
+/// IPC, scheduling), so no reference to them may live across it. It is read
+/// and written here only field by field, before anything else touches them;
+/// system calls get the thread itself.
 #[unsafe(no_mangle)]
-extern "C" fn user_trap(context: &mut UserContext) -> ! {
+extern "C" fn user_trap(context: *mut UserContext) -> ! {
     let cause = scause::read().cause();
     match cause.try_into::<Interrupt, Exception>() {
         Ok(Trap::Interrupt(Interrupt::SupervisorTimer)) => timer::on_interrupt(),
+
         Ok(Trap::Exception(Exception::UserEnvCall)) => {
             // Return past the ecall, which is always 4 bytes.
-            context.sepc.value += 4;
-            crate::syscall::handle(context);
+            // SAFETY: the entry code passes the running thread's live
+            // registers, and nothing else refers to them yet.
+            unsafe { (*context).sepc.value += 4 };
+
+            let tcb = crate::sched::current();
+            // SAFETY: the current thread is live; this only takes the
+            // address of its registers.
+            let own = unsafe { &raw mut (*tcb).context };
+            debug_assert!(own == context, "trap: registers of another thread");
+            // SAFETY: the current thread is live and running, and no
+            // reference to its registers exists: `context` is a raw
+            // pointer, used only above.
+            unsafe { crate::syscall::handle(tcb) };
         }
+
         other => {
-            let kind = match other {
-                Ok(Trap::Exception(
-                    Exception::InstructionPageFault
-                    | Exception::LoadPageFault
-                    | Exception::StorePageFault
-                    | Exception::InstructionFault
-                    | Exception::LoadFault
-                    | Exception::StoreFault,
-                )) => sap_abi::fault::VM,
-                _ => sap_abi::fault::USER_EXCEPTION,
+            // SAFETY: as above.
+            let pc = unsafe { (*context).sepc.value };
+            let fault = crate::fault::Fault {
+                kind: fault_kind(other),
+                pc,
+                address: stval::read(),
+                cause: scause::read().code(),
             };
-            let fault = crate::fault::Fault { kind, pc: context.sepc.value, address: stval::read(), cause: scause::read().code() };
-            // SAFETY: the current thread is live and running; `context` (its
-            // registers) isn't used after this.
+            // SAFETY: the current thread is live and running.
             unsafe { crate::fault::deliver(crate::sched::current(), fault) };
         }
     }
@@ -504,17 +535,38 @@ extern "C" fn user_trap(context: &mut UserContext) -> ! {
     crate::sched::run()
 }
 
+/// The kind of fault (`sap_abi::fault`) a user trap that isn't a system
+/// call or an interrupt makes: a memory fault, or any other exception.
+fn fault_kind(trap: riscv::result::Result<Trap<Interrupt, Exception>>) -> usize {
+    match trap {
+        Ok(Trap::Exception(
+            Exception::InstructionPageFault
+            | Exception::LoadPageFault
+            | Exception::StorePageFault
+            | Exception::InstructionFault
+            | Exception::LoadFault
+            | Exception::StoreFault,
+        )) => sap_abi::fault::VM,
+        _ => sap_abi::fault::USER_EXCEPTION,
+    }
+}
+
+/// The trap entry from the kernel calls this with the registers it saved on
+/// the kernel stack; it returns to the interrupted code. `frame` is that
+/// stack copy, which nothing else refers to.
 #[unsafe(no_mangle)]
 extern "C" fn kernel_trap(frame: &mut UserContext) {
     let cause = scause::read().cause();
     match cause.try_into::<Interrupt, Exception>() {
         Ok(Trap::Interrupt(Interrupt::SupervisorTimer)) => timer::on_interrupt(),
+
         Ok(Trap::Exception(Exception::Breakpoint)) => {
             crate::debug!("breakpoint at {:#x}", frame.sepc.value);
             // Resume after the ebreak. This is the standard way to continue
             // from a breakpoint: sepc points at the ebreak itself.
             frame.sepc.value += instruction_len(frame.sepc.value);
         }
+
         _ => panic!(
             "unhandled trap {cause:?} at sepc {:#x}, stval {:#x}",
             frame.sepc.value,

@@ -69,7 +69,9 @@ pub fn run() {
     }
     SINCE_LAST.store(0, Ordering::Relaxed);
 
-    let ledger = ledger::get();
+    // SAFETY: no hook runs during the audit, so this is the only reference
+    // to the ledger until `run` returns.
+    let ledger = unsafe { ledger::get() };
     ledger.clear_counters();
 
     slots(ledger);
@@ -83,13 +85,15 @@ pub fn run() {
 /// Record the root task's objects, which the kernel makes at boot: those
 /// its CNode (`cnode`) and thread (`tcb`) hold capabilities to.
 pub fn register_root_task(cnode: Cap, tcb: *mut Tcb) {
-    let ledger = ledger::get();
+    // SAFETY: at boot, nothing else uses the ledger.
+    let ledger = unsafe { ledger::get() };
     let Cap::CNode { ptr, radix, .. } = cnode else {
         panic!("audit: the root task's CNode isn't a CNode");
     };
 
     let register = |ledger: &mut Ledger, slot: *mut Slot| {
-        // SAFETY: the root task's slots are live.
+        // SAFETY: the slot is in the root task's live CNode or thread; this
+        // copies its capability out, keeping no reference.
         let cap = unsafe { (*slot).cap };
         if let Some(identity) = Identity::of(&cap) {
             ledger.register(identity);
@@ -99,8 +103,10 @@ pub fn register_root_task(cnode: Cap, tcb: *mut Tcb) {
         register(ledger, (ptr + (i << SLOT_BITS)) as *mut Slot);
     }
     for i in 0..TCB_SLOTS {
-        // SAFETY: the root task's thread is live.
-        register(ledger, unsafe { &raw mut (*tcb).slots[i] });
+        // SAFETY: the root task's thread is live; this only takes a slot's
+        // address.
+        let slot = unsafe { &raw mut (*tcb).slots[i] };
+        register(ledger, slot);
     }
 }
 
@@ -123,7 +129,8 @@ fn slots(ledger: &mut Ledger) {
             object::TCB => {
                 let tcb = address as *mut Tcb;
                 for index in 0..TCB_SLOTS {
-                    // SAFETY: the ledger holds the thread, so it is in memory.
+                    // SAFETY: the ledger holds the thread, so its memory hasn't
+                    // been reused; this only takes a slot's address.
                     let slot = unsafe { &raw mut (*tcb).slots[index] };
                     check_slot(ledger, slot, container);
                 }
@@ -136,7 +143,8 @@ fn slots(ledger: &mut Ledger) {
 
 /// Check one slot of `container`, and count what its capability names.
 fn check_slot(ledger: &mut Ledger, slot: *mut Slot, container: Entry) {
-    // SAFETY: the slot is inside an object the ledger holds.
+    // SAFETY: the slot is inside a CNode or thread the ledger holds, so in
+    // memory not reused since; the audit only reads it.
     let cap = unsafe { crate::cspace::audit::slot(slot, ledger) };
     if cap.is_null() {
         return;
@@ -149,7 +157,7 @@ fn check_slot(ledger: &mut Ledger, slot: *mut Slot, container: Entry) {
     );
 
     if matches!(cap, Cap::Untyped { .. }) {
-        // SAFETY: as above.
+        // SAFETY: as above; `slot` checked its list's slots are live.
         unsafe { crate::cspace::audit::untyped(slot, ledger) };
         return;
     }
@@ -161,7 +169,8 @@ fn check_slot(ledger: &mut Ledger, slot: *mut Slot, container: Entry) {
         panic!("audit: {slot:p} names {identity:?}, which isn't live");
     };
 
-    // SAFETY: as above; its neighbours were checked by `slot`.
+    // SAFETY: the slot is live (as above), and `cspace::audit::slot`
+    // checked that its neighbours are live slots.
     let starts_run = unsafe { crate::cspace::audit::starts_run(slot) };
     let present = crate::arch::audit::mapping_in_place(&cap);
 
@@ -180,7 +189,8 @@ fn waiting(ledger: &mut Ledger) {
         }
         let address = crate::arch::phys_to_virt(entry.identity.pa);
 
-        // SAFETY: live objects in the ledger are in memory.
+        // SAFETY: the ledger says a live object of this type is at `address`,
+        // so its memory holds it; the checks only read it.
         unsafe {
             match entry.identity.object_type {
                 object::ENDPOINT => crate::endpoint::audit::queue(address as *mut _, ledger),
@@ -201,7 +211,8 @@ fn threads(ledger: &mut Ledger) {
         let entry = ledger.entries()[i];
         if entry.live && entry.identity.object_type == object::TCB {
             let tcb = crate::arch::phys_to_virt(entry.identity.pa) as *mut Tcb;
-            // SAFETY: as above.
+            // SAFETY: the ledger holds a live thread at `tcb`; the check
+            // only reads it.
             unsafe { crate::thread::audit::thread(tcb, entry, ledger) };
         }
     }

@@ -152,25 +152,33 @@ static LEDGER: Global<Ledger> = Global::new(Ledger {
 pub fn init(alloc: &mut BootAllocator) {
     let bytes = CAPACITY * size_of::<Entry>();
     let pa = alloc.alloc_contiguous(bytes.div_ceil(PAGE_SIZE));
-    get().entries = crate::arch::phys_to_virt(pa) as *mut Entry;
+    let entries = crate::arch::phys_to_virt(pa) as *mut Entry;
+    // SAFETY: nothing else uses the ledger before the root task starts.
+    unsafe { get() }.entries = entries;
 }
 
 /// The ledger.
-pub fn get() -> &'static mut Ledger {
-    // SAFETY: the hooks and the audit run one at a time, between and
-    // inside kernel operations, and none holds the reference past its call.
+///
+/// # Safety
+/// No other reference from `get` may be live while the returned one is
+/// used. The hooks below each hold theirs only for their call; the audit
+/// holds one for its whole run, during which no hook runs (the audit only
+/// reads kernel objects).
+pub unsafe fn get() -> &'static mut Ledger {
+    // SAFETY: one reference at a time (caller's guarantee).
     unsafe { LEDGER.get() }
 }
 
 impl Ledger {
     pub fn entries(&mut self) -> &mut [Entry] {
-        // SAFETY: the first `len` entries are initialised; the memory is
-        // the ledger's own.
+        // SAFETY: the first `len` entries are initialised, in the ledger's own
+        // memory (from the boot allocator, never untyped), which only the
+        // ledger reaches; `&mut self` makes this slice the only reference.
         unsafe { core::slice::from_raw_parts_mut(self.entries, self.len) }
     }
 
     fn sorted(&self) -> &[Entry] {
-        // SAFETY: as above.
+        // SAFETY: as in `entries`; `&self` keeps any `&mut` slice away.
         unsafe { core::slice::from_raw_parts(self.entries, self.len) }
     }
 
@@ -255,15 +263,16 @@ impl Ledger {
             "audit: the ledger is full ({CAPACITY} objects)"
         );
 
-        // SAFETY: `at <= len < CAPACITY`, inside the ledger's memory.
-        unsafe {
-            ptr::copy(
-                self.entries.add(at),
-                self.entries.add(at + 1),
-                self.len - at,
-            );
-            self.entries.add(at).write(Entry::new(identity));
-        }
+        // Make room at `at`: shift the entries after it up by one.
+        let from = self.entries.wrapping_add(at);
+        let to = from.wrapping_add(1);
+        let count = self.len - at;
+        // SAFETY: `at <= len < CAPACITY`, so both runs are inside the
+        // ledger's memory (`ptr::copy` allows the overlap); no slice of the
+        // entries is live (`&mut self`).
+        unsafe { ptr::copy(from, to, count) };
+        // SAFETY: `at < CAPACITY`, inside the ledger's memory.
+        unsafe { from.write(Entry::new(identity)) };
         self.len += 1;
     }
 
@@ -297,15 +306,13 @@ impl Ledger {
         }
 
         let removed = range.len();
-        // SAFETY: both ranges are inside the first `len` entries.
-        unsafe {
-            let tail = self.len - range.end;
-            ptr::copy(
-                self.entries.add(range.end),
-                self.entries.add(range.start),
-                tail,
-            );
-        }
+        // Close the gap: shift the entries after the range down onto it.
+        let tail = self.len - range.end;
+        let from = self.entries.wrapping_add(range.end);
+        let to = self.entries.wrapping_add(range.start);
+        // SAFETY: both runs are inside the first `len` entries (`ptr::copy`
+        // allows the overlap); the slice read above is no longer live.
+        unsafe { ptr::copy(from, to, tail) };
         self.len -= removed;
     }
 }
@@ -313,18 +320,22 @@ impl Ledger {
 /// Record the objects `cap` makes.
 pub fn created(cap: &Cap) {
     if let Some(identity) = Identity::of(cap) {
-        get().created(identity);
+        // SAFETY: hooks don't run during the audit, and no other reference
+        // to the ledger outlives its call (`get`).
+        unsafe { get() }.created(identity);
     }
 }
 
 /// Record that `cap` was the last capability to its object.
 pub fn finalised(cap: &Cap) {
     if let Some(identity) = Identity::of(cap) {
-        get().finalised(identity);
+        // SAFETY: as in `created`.
+        unsafe { get() }.finalised(identity);
     }
 }
 
 /// Record that the untyped region at `base` of `2^bits` bytes is reset.
 pub fn reclaimed(base: usize, bits: usize) {
-    get().reclaimed(base, bits);
+    // SAFETY: as in `created`.
+    unsafe { get() }.reclaimed(base, bits);
 }

@@ -16,7 +16,7 @@ use bitflags::bitflags;
 use riscv::register::satp;
 
 use crate::boot::{BootInfo, Region};
-use crate::mm::{BootAllocator, Perms, PAGE_SIZE};
+use crate::mm::{BootAllocator, PAGE_SIZE, Perms};
 
 /// Physical address `p` is mapped at `PHYSMAP_BASE + p` (entry.rs agrees).
 pub const PHYSMAP_BASE: usize = 0xFFFF_FFC0_0000_0000;
@@ -68,7 +68,11 @@ bitflags! {
 // User mappings get it when the mapper asks (`attr::CAPABILITIES`).
 const KERNEL_RW: Flags = {
     let rw = Flags::READ.union(Flags::WRITE).union(Flags::GLOBAL);
-    if cfg!(feature = "cheri") { rw.union(Flags::CAP) } else { rw }
+    if cfg!(feature = "cheri") {
+        rw.union(Flags::CAP)
+    } else {
+        rw
+    }
 };
 const KERNEL_RX: Flags = Flags::READ.union(Flags::EXECUTE).union(Flags::GLOBAL);
 const KERNEL_RO: Flags = Flags::READ.union(Flags::GLOBAL);
@@ -124,12 +128,36 @@ pub fn virt_to_phys(va: usize) -> usize {
     }
 }
 
+// Page tables are reached through raw pointers, an entry at a time, never
+// through a reference to a whole table: the tables of an address space
+// are reached from several places (the ASID table, frame and table
+// capabilities, a walk in progress), and the kernel holds no reference to
+// one across a call. Tables are only edited with interrupts off on the one
+// hart; the hardware walker's reads are ordered by `sfence.vma`.
+
 /// The table at physical address `pa`, through the direct map.
-fn table(pa: usize) -> &'static mut Table {
-    // SAFETY: `pa` is a page-table frame this module allocated or the root;
-    // the direct map covers it, and the kernel is single-threaded with
-    // interrupts off while page tables are edited.
-    unsafe { &mut *(phys_to_virt(pa) as *mut Table) }
+fn table(pa: usize) -> *mut Table {
+    phys_to_virt(pa) as *mut Table
+}
+
+/// Entry `i` of the page table at physical address `pa`.
+///
+/// # Safety
+/// `pa` must be a page table: a frame this module or a page-table
+/// capability made one, in the direct map, not reused while it is read.
+unsafe fn entry(pa: usize, i: usize) -> Entry {
+    // SAFETY: a page table in the direct map (caller's guarantee); one
+    // entry, copied out.
+    unsafe { (*table(pa)).0[i] }
+}
+
+/// Set entry `i` of the page table at physical address `pa`.
+///
+/// # Safety
+/// As for `entry`.
+unsafe fn set_entry(pa: usize, i: usize, value: Entry) {
+    // SAFETY: as in `entry`; one entry, written in place.
+    unsafe { (*table(pa)).0[i] = value };
 }
 
 /// Bytes mapped by one entry at `level` (0 = 4 KiB, 1 = 2 MiB, 2 = 1 GiB).
@@ -143,16 +171,25 @@ const fn index(va: usize, level: usize) -> usize {
 
 /// The entry at `level` for `va` in the tree rooted at `root`, if the tables
 /// above it exist (and aren't leaves).
-pub(super) fn entry_at(root: usize, va: usize, level: usize) -> Option<&'static mut Entry> {
+///
+/// # Safety
+/// `root` must be the root of a live page-table tree. The pointer is valid
+/// until the table holding the entry is unmapped or reused; callers use it
+/// at once.
+pub(super) unsafe fn entry_at(root: usize, va: usize, level: usize) -> Option<*mut Entry> {
     let mut t = root;
     for l in (level + 1..LEVELS).rev() {
-        let entry = table(t).0[index(va, l)];
-        if !entry.is_valid() || entry.is_leaf() {
+        // SAFETY: t is the root or a table a valid non-leaf entry of the
+        // tree points at, so a live page table.
+        let next = unsafe { entry(t, index(va, l)) };
+        if !next.is_valid() || next.is_leaf() {
             return None;
         }
-        t = entry.pa();
+        t = next.pa();
     }
-    Some(&mut table(t).0[index(va, level)])
+
+    // SAFETY: as above, for the table at `level`; the address of one entry.
+    Some(unsafe { &raw mut (*table(t)).0[index(va, level)] })
 }
 
 /// Something mapped in the user half of an address space.
@@ -160,32 +197,62 @@ pub enum UserMapping {
     /// A page table at physical `pa` at `level` (0 or 1), covering virtual
     /// addresses from `va`.
     Table { pa: usize, va: usize, level: usize },
+
     /// A page of `1 << size_bits` bytes at physical `pa`, mapped at `va`.
-    Page { pa: usize, va: usize, size_bits: u8, writable: bool },
+    Page {
+        pa: usize,
+        va: usize,
+        size_bits: u8,
+        writable: bool,
+    },
 }
 
 /// Call `f` for every table and page in the user half of the tree rooted at
 /// `root`, tables before the pages they hold.
-pub fn walk_user(root: usize, mut f: impl FnMut(UserMapping)) {
-    fn walk(t: usize, level: usize, base: usize, f: &mut impl FnMut(UserMapping)) {
-        let entries = if level == LEVELS - 1 { KERNEL_HALF } else { ENTRIES };
+///
+/// # Safety
+/// `root` must be the root of a live page-table tree, and `f` must not
+/// change the tree.
+pub unsafe fn walk_user(root: usize, mut f: impl FnMut(UserMapping)) {
+    /// Walk the table `t` at `level`, which maps from `base`.
+    ///
+    /// # Safety
+    /// `t` must be a live page table.
+    unsafe fn walk(t: usize, level: usize, base: usize, f: &mut impl FnMut(UserMapping)) {
+        let entries = if level == LEVELS - 1 {
+            KERNEL_HALF
+        } else {
+            ENTRIES
+        };
         for i in 0..entries {
-            let entry = table(t).0[i];
+            // SAFETY: t is a live page table (caller's guarantee).
+            let entry = unsafe { entry(t, i) };
             if !entry.is_valid() {
                 continue;
             }
+
             let va = base + i * level_size(level);
+            let pa = entry.pa();
             if entry.is_leaf() {
                 let size_bits = (12 + 9 * level) as u8;
                 let writable = entry.flags().contains(Flags::WRITE);
-                f(UserMapping::Page { pa: entry.pa(), va, size_bits, writable });
+                f(UserMapping::Page {
+                    pa,
+                    va,
+                    size_bits,
+                    writable,
+                });
             } else {
-                f(UserMapping::Table { pa: entry.pa(), va, level: level - 1 });
-                walk(entry.pa(), level - 1, va, f);
+                let level = level - 1;
+                f(UserMapping::Table { pa, va, level });
+                // SAFETY: a valid non-leaf entry points at a live table.
+                unsafe { walk(pa, level, va, f) };
             }
         }
     }
-    walk(root, LEVELS - 1, 0, &mut f);
+
+    // SAFETY: the caller passes a live tree's root (above).
+    unsafe { walk(root, LEVELS - 1, 0, &mut f) };
 }
 
 /// A page-table tree, by the physical address of its root.
@@ -195,7 +262,9 @@ pub struct AddressSpace {
 
 impl AddressSpace {
     pub fn new(alloc: &mut BootAllocator) -> Self {
-        Self { root: alloc_table(alloc) }
+        Self {
+            root: alloc_table(alloc),
+        }
     }
 
     /// An empty user address space. Its upper half points at the kernel's
@@ -206,13 +275,23 @@ impl AddressSpace {
     /// existing user spaces. Today the kernel never adds any after boot.
     pub fn new_user(alloc: &mut BootAllocator) -> Self {
         let space = Self::new(alloc);
-        make_root(space.root);
+        // SAFETY: a table just made, in no tree.
+        unsafe { make_root(space.root) };
         space
     }
 
     /// Map user memory: `size` bytes at `va` (below `USER_END`) to `pa`.
-    pub fn map_user(&mut self, va: usize, pa: usize, size: usize, perms: Perms, alloc: &mut BootAllocator) {
-        assert!(va + size <= USER_END, "map_user: {va:#x} is not a user address");
+    pub fn map_user(
+        &mut self,
+        va: usize,
+        pa: usize,
+        size: usize,
+        perms: Perms,
+        alloc: &mut BootAllocator,
+    ) {
+        let user = va + size <= USER_END;
+        assert!(user, "map_user: {va:#x} is not a user address");
+
         let mut flags = Flags::USER;
         flags.set(Flags::READ, perms.contains(Perms::READ));
         flags.set(Flags::WRITE, perms.contains(Perms::WRITE));
@@ -222,35 +301,60 @@ impl AddressSpace {
 
     /// Map `size` bytes at `va` to `pa` with the largest pages that fit.
     /// All three must be page-aligned. Panics if anything is already mapped.
-    pub fn map(&mut self, va: usize, pa: usize, size: usize, flags: Flags, alloc: &mut BootAllocator) {
-        assert!((va | pa | size) % PAGE_SIZE == 0, "map: unaligned {va:#x} -> {pa:#x} ({size:#x})");
+    pub fn map(
+        &mut self,
+        va: usize,
+        pa: usize,
+        size: usize,
+        flags: Flags,
+        alloc: &mut BootAllocator,
+    ) {
+        let aligned = (va | pa | size) % PAGE_SIZE == 0;
+        assert!(aligned, "map: unaligned {va:#x} -> {pa:#x} ({size:#x})");
+
         let mut offset = 0;
         while offset < size {
-            let level = (0..LEVELS)
-                .rev()
-                .find(|&l| {
-                    let s = level_size(l);
-                    (va + offset) % s == 0 && (pa + offset) % s == 0 && size - offset >= s
-                })
-                .unwrap_or(0);
+            let fits = |l: usize| {
+                let s = level_size(l);
+                (va + offset) % s == 0 && (pa + offset) % s == 0 && size - offset >= s
+            };
+            let level = (0..LEVELS).rev().find(|&l| fits(l)).unwrap_or(0);
             self.map_page(va + offset, pa + offset, level, flags, alloc);
             offset += level_size(level);
         }
     }
 
-    fn map_page(&mut self, va: usize, pa: usize, level: usize, flags: Flags, alloc: &mut BootAllocator) {
+    fn map_page(
+        &mut self,
+        va: usize,
+        pa: usize,
+        level: usize,
+        flags: Flags,
+        alloc: &mut BootAllocator,
+    ) {
+        // Every table in this tree was made by `alloc_table` for it, so each
+        // `t` below is a live page table.
         let mut t = self.root;
         for l in (level + 1..LEVELS).rev() {
-            let entry = &mut table(t).0[index(va, l)];
-            if !entry.is_valid() {
-                *entry = Entry::new(alloc_table(alloc), Flags::VALID);
+            let i = index(va, l);
+            // SAFETY: t is a table of this tree (above).
+            let mut next = unsafe { entry(t, i) };
+            if !next.is_valid() {
+                next = Entry::new(alloc_table(alloc), Flags::VALID);
+                // SAFETY: as above.
+                unsafe { set_entry(t, i, next) };
             }
-            assert!(!entry.is_leaf(), "map: {va:#x} is inside a larger page");
-            t = entry.pa();
+            assert!(!next.is_leaf(), "map: {va:#x} is inside a larger page");
+            t = next.pa();
         }
-        let entry = &mut table(t).0[index(va, level)];
-        assert!(!entry.is_valid(), "map: {va:#x} is already mapped");
-        *entry = Entry::new(pa, flags | Flags::VALID | Flags::ACCESSED | Flags::DIRTY);
+
+        let i = index(va, level);
+        // SAFETY: as above.
+        let old = unsafe { entry(t, i) };
+        assert!(!old.is_valid(), "map: {va:#x} is already mapped");
+        let leaf = Entry::new(pa, flags | Flags::VALID | Flags::ACCESSED | Flags::DIRTY);
+        // SAFETY: as above.
+        unsafe { set_entry(t, i, leaf) };
     }
 
     /// Physical address of the root table.
@@ -264,7 +368,8 @@ impl AddressSpace {
     /// Everything the kernel is about to touch, including its own code,
     /// stack and the direct map it uses for page tables, must be mapped.
     pub unsafe fn activate(&self) {
-        // SAFETY: per the caller's guarantee. ASID 0 for the kernel.
+        // SAFETY: everything the kernel touches next is mapped in this space
+        // (caller's guarantee). ASID 0 is the kernel's own.
         unsafe { satp::set(satp::Mode::Sv39, 0, self.root >> 12) };
         riscv::asm::sfence_vma_all();
     }
@@ -297,7 +402,11 @@ fn hardware_asid(asid: u16) -> bool {
 /// without them, every switch flushes the TLB.
 pub fn activate_root(root: usize, asid: u16) {
     let current = satp::read();
-    let hw = if hardware_asid(asid) { asid as usize } else { 0 };
+    let hw = if hardware_asid(asid) {
+        asid as usize
+    } else {
+        0
+    };
     if current.ppn() != root >> 12 || current.asid() != hw {
         // SAFETY: user address spaces share the kernel's upper half, so the
         // kernel stays mapped across the switch.
@@ -341,58 +450,103 @@ fn user_flags(perms: Perms) -> Flags {
     flags.set(Flags::READ, perms.contains(Perms::READ));
     flags.set(Flags::WRITE, perms.contains(Perms::WRITE));
     flags.set(Flags::EXECUTE, perms.contains(Perms::EXECUTE));
-    flags.set(Flags::CAP, cfg!(feature = "cheri") && perms.contains(Perms::CAPABILITIES));
+    let capabilities = cfg!(feature = "cheri") && perms.contains(Perms::CAPABILITIES);
+    flags.set(Flags::CAP, capabilities);
     flags
 }
 
 /// Install the page table at physical `pt` at the first level below the
 /// root where `va` has no table yet. Returns that level and the virtual
 /// address the new table covers from.
-pub(super) fn install_table(root: usize, va: usize, pt: usize) -> Result<(usize, usize), MapError> {
+///
+/// # Safety
+/// `root` must be the root of a live page-table tree, and `pt` a page table
+/// that is in no tree.
+pub(super) unsafe fn install_table(
+    root: usize,
+    va: usize,
+    pt: usize,
+) -> Result<(usize, usize), MapError> {
     let mut t = root;
     for level in (1..LEVELS).rev() {
-        let entry = &mut table(t).0[index(va, level)];
-        if !entry.is_valid() {
-            *entry = Entry::new(pt, Flags::VALID);
+        let i = index(va, level);
+        // SAFETY: t is the root or a table a valid non-leaf entry points at.
+        let next = unsafe { entry(t, i) };
+        if !next.is_valid() {
+            // SAFETY: as above.
+            unsafe { set_entry(t, i, Entry::new(pt, Flags::VALID)) };
             let span = level_size(level);
             return Ok((level - 1, va & !(span - 1)));
         }
-        if entry.is_leaf() {
+
+        if next.is_leaf() {
             return Err(MapError::Occupied);
         }
-        t = entry.pa();
+        t = next.pa();
     }
     Err(MapError::Occupied)
 }
 
 /// Map a user page of the size `level` implies at `va` to `pa`. The tables
 /// above it must exist.
-pub(super) fn map_user_page(root: usize, va: usize, pa: usize, level: usize, perms: Perms) -> Result<(), MapError> {
-    let entry = entry_at(root, va, level).ok_or(MapError::MissingTable)?;
-    if entry.is_valid() {
-        return Err(MapError::Occupied);
+///
+/// # Safety
+/// `root` must be the root of a live page-table tree.
+pub(super) unsafe fn map_user_page(
+    root: usize,
+    va: usize,
+    pa: usize,
+    level: usize,
+    perms: Perms,
+) -> Result<(), MapError> {
+    // SAFETY: root is a live tree's root (caller's guarantee).
+    let place = unsafe { entry_at(root, va, level) }.ok_or(MapError::MissingTable)?;
+    // SAFETY: entry_at's pointer, used at once.
+    unsafe {
+        if (*place).is_valid() {
+            return Err(MapError::Occupied);
+        }
+        *place = Entry::new(pa, user_flags(perms));
     }
-    *entry = Entry::new(pa, user_flags(perms));
     Ok(())
 }
 
 /// Clear a page table's entries (when it is unmapped, as seL4 does).
-pub(super) fn clear_table(pa: usize) {
-    table(pa).0.fill(Entry::EMPTY);
+///
+/// # Safety
+/// `pa` must be a page table that no tree points at any more.
+pub(super) unsafe fn clear_table(pa: usize) {
+    // SAFETY: a page table in the direct map (caller's guarantee); the
+    // whole table, written in place.
+    unsafe { (*table(pa)).0 = [Entry::EMPTY; ENTRIES] };
 }
 
 /// Make a fresh page table into an address-space root: empty user half,
 /// and the kernel's upper half.
-pub(super) fn make_root(pa: usize) {
-    let kernel = table(KERNEL_ROOT.load(Ordering::Relaxed));
-    let t = table(pa);
-    t.0[..KERNEL_HALF].fill(Entry::EMPTY);
-    t.0[KERNEL_HALF..].copy_from_slice(&kernel.0[KERNEL_HALF..]);
+///
+/// # Safety
+/// `pa` must be a page table in no tree.
+pub(super) unsafe fn make_root(pa: usize) {
+    let kernel = KERNEL_ROOT.load(Ordering::Relaxed);
+    for i in 0..ENTRIES {
+        let value = if i < KERNEL_HALF {
+            Entry::EMPTY
+        } else {
+            // SAFETY: the kernel's root is a live page table, and not `pa`
+            // (which is in no tree).
+            unsafe { entry(kernel, i) }
+        };
+        // SAFETY: pa is a page table (caller's guarantee).
+        unsafe { set_entry(pa, i, value) };
+    }
 }
 
+/// A new, empty page table from the boot allocator.
 fn alloc_table(alloc: &mut BootAllocator) -> usize {
     let pa = alloc.alloc_frame();
-    table(pa).0.fill(Entry(0));
+    // SAFETY: a frame just allocated, in the direct map, used by nothing
+    // else; the whole table, written in place.
+    unsafe { (*table(pa)).0 = [Entry::EMPTY; ENTRIES] };
     pa
 }
 
@@ -407,7 +561,10 @@ unsafe extern "C" {
 pub fn kernel_image() -> Region {
     let start = &raw const __kernel_start as usize;
     let end = &raw const __kernel_end as usize;
-    Region { start: virt_to_phys(start), size: end - start }
+    Region {
+        start: virt_to_phys(start),
+        size: end - start,
+    }
 }
 
 /// Build the kernel's address space and switch to it, replacing the boot
@@ -432,7 +589,11 @@ pub fn init(boot: &BootInfo, devices: &[Region], alloc: &mut BootAllocator) -> A
     // TODO: skip reservations marked `no-map` (OpenSBI's own memory, which
     // PMP protects anyway) once the device-tree parser records the flag.
     for r in boot.memory.iter() {
-        assert!(r.end() <= PHYSMAP_SIZE, "paging: RAM above {:#x} needs Sv48", PHYSMAP_SIZE);
+        assert!(
+            r.end() <= PHYSMAP_SIZE,
+            "paging: RAM above {:#x} needs Sv48",
+            PHYSMAP_SIZE
+        );
         space.map(phys_to_virt(r.start), r.start, r.size, KERNEL_RW, alloc);
     }
     for d in devices {

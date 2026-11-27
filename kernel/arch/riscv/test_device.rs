@@ -26,7 +26,11 @@ pub fn exit(failure: bool, code: u16) {
     if address == 0 {
         return;
     }
-    let value = if failure { FINISHER_FAIL | (code as u32) << 16 } else { FINISHER_PASS };
+    let value = if failure {
+        FINISHER_FAIL | (code as u32) << 16
+    } else {
+        FINISHER_PASS
+    };
     let register = super::phys_to_virt(address) as *mut u32;
     // SAFETY: `address` is the test device's register, from the device
     // tree, and the direct map covers it.

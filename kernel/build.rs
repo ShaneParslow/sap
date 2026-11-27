@@ -6,7 +6,8 @@ fn main() {
     let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
     if arch == "riscv64" {
-        println!("cargo:rustc-link-arg-bins=-T{}", dir.join("arch/riscv/linker.ld").display());
+        let script = dir.join("arch/riscv/linker.ld");
+        println!("cargo:rustc-link-arg-bins=-T{}", script.display());
         println!("cargo:rerun-if-changed=arch/riscv/linker.ld");
     }
     // How often the audit runs, with the `audit` feature: every Nth return

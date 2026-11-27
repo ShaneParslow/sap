@@ -9,8 +9,10 @@ pub mod timer;
 pub mod trap;
 mod vspace;
 
-pub use caps::{create_object, is_frame_type, object_bits, unmapped_frame, ArchCap, PtMapping, FRAME_RIGHTS_ALL};
-pub use paging::{phys_to_virt, walk_user, AddressSpace, UserMapping, USER_END};
+pub use caps::{
+    ArchCap, FRAME_RIGHTS_ALL, PtMapping, create_object, is_frame_type, object_bits, unmapped_frame,
+};
+pub use paging::{AddressSpace, USER_END, UserMapping, phys_to_virt, walk_user};
 pub use trap::UserContext;
 pub use vspace::assign_asid;
 #[cfg(feature = "audit")]
@@ -39,10 +41,12 @@ extern "C" fn riscv_start(hart_id: usize, dtb: usize, image_pa: usize) -> ! {
     }
 
     let mut boot = devicetree::parse(dtb, hart_id);
-    assert!(boot.reserved.push(paging::kernel_image()), "boot: no room to reserve the kernel image");
+    let reserved = boot.reserved.push(paging::kernel_image());
+    assert!(reserved, "boot: no room to reserve the kernel image");
 
     let mut alloc = BootAllocator::new(mm::free_regions(&boot.memory, &boot.reserved));
-    let devices = test_device.map(|start| Region { start, size: PAGE_SIZE });
+    let size = PAGE_SIZE;
+    let devices = test_device.map(|start| Region { start, size });
     paging::init(&boot, devices.as_slice(), &mut alloc);
     #[cfg(feature = "cheri")]
     trap::enable_cheri();
@@ -57,9 +61,18 @@ pub fn activate_vspace(cap: crate::cap::Cap) -> bool {
     vspace::activate(cap)
 }
 
-/// Handle an invocation of an architecture capability.
-pub fn invoke(slot: *mut crate::cspace::Slot, cap: ArchCap, message: &mut crate::invocation::Message) -> Result<usize, usize> {
-    vspace::invoke(slot, cap, message)
+/// Handle an invocation of an architecture capability, found in `slot`.
+///
+/// # Safety
+/// `slot` must be the live slot holding `cap`.
+pub unsafe fn invoke(
+    slot: *mut crate::cspace::Slot,
+    cap: ArchCap,
+    message: &mut crate::invocation::Message,
+) -> Result<usize, usize> {
+    // SAFETY: `slot` is the live slot holding `cap` (this function's
+    // contract), which is `vspace::invoke`'s.
+    unsafe { vspace::invoke(slot, cap, message) }
 }
 
 /// What deleting an architecture capability does to the page tables.
@@ -114,7 +127,10 @@ static CONSOLE: AtomicU8 = AtomicU8::new(CONSOLE_UNPROBED);
 pub fn console_write(bytes: &[u8]) {
     let mut kind = CONSOLE.load(Ordering::Relaxed);
     if kind == CONSOLE_UNPROBED {
-        kind = if sbi::has_debug_console() { CONSOLE_DBCN } else { CONSOLE_LEGACY };
+        kind = match sbi::has_debug_console() {
+            true => CONSOLE_DBCN,
+            false => CONSOLE_LEGACY,
+        };
         CONSOLE.store(kind, Ordering::Relaxed);
     }
     if kind == CONSOLE_DBCN && sbi::debug_console_write(bytes) {
@@ -130,13 +146,19 @@ pub fn shutdown(failure: bool) -> ! {
     halt()
 }
 
+/// Let interrupts be taken in supervisor mode (`sstatus.SIE`): only in the
+/// idle loop, which holds no references to kernel state.
 pub fn enable_interrupts() {
-    // SAFETY: the trap vector is installed before this is called.
+    // SAFETY: `trap::init` installs the trap vector first thing at boot, so
+    // an interrupt taken now is handled; the only caller, `idle_once`,
+    // holds no references the handler could invalidate.
     unsafe { riscv::register::sstatus::set_sie() };
 }
 
+/// Stop interrupts being taken in supervisor mode.
 pub fn disable_interrupts() {
-    // SAFETY: masking interrupts can't break any invariant.
+    // SAFETY: masking interrupts only delays them; nothing relies on one
+    // being taken at once.
     unsafe { riscv::register::sstatus::clear_sie() };
 }
 

@@ -34,7 +34,10 @@ pub struct Regions {
 
 impl Regions {
     pub const fn new() -> Self {
-        Self { items: [Region { start: 0, size: 0 }; MAX_REGIONS], len: 0 }
+        Self {
+            items: [Region { start: 0, size: 0 }; MAX_REGIONS],
+            len: 0,
+        }
     }
 
     /// Returns false if the list is full.
@@ -84,17 +87,24 @@ pub struct BootInfo {
 
 impl BootInfo {
     pub fn log(&self) {
-        crate::info!("boot: cpu {} of {}, timer {} Hz", self.boot_cpu, self.cpus, self.timer_hz);
-        if let Some(dt) = self.devicetree {
-            crate::info!("boot: device tree {:#012x}..{:#012x} {:#}", dt.start, dt.end(), Bytes(dt.size));
+        let (cpu, cpus, hz) = (self.boot_cpu, self.cpus, self.timer_hz);
+        crate::info!("boot: cpu {cpu} of {cpus}, timer {hz} Hz");
+        if let Some(blob) = self.devicetree {
+            log_region("device tree", blob);
         }
         for r in self.memory.iter() {
-            crate::info!("boot: memory   {:#012x}..{:#012x} {:#}", r.start, r.end(), Bytes(r.size));
+            log_region("memory  ", *r);
         }
         for r in self.reserved.iter() {
-            crate::info!("boot: reserved {:#012x}..{:#012x} {:#}", r.start, r.end(), Bytes(r.size));
+            log_region("reserved", *r);
         }
     }
+}
+
+/// Log one region of the boot information, after `what`.
+fn log_region(what: &str, r: Region) {
+    let (start, end, size) = (r.start, r.end(), Bytes(r.size));
+    crate::info!("boot: {what} {start:#012x}..{end:#012x} {size:#}");
 }
 
 /// A byte count for humans: the smallest binary unit that keeps the number
@@ -112,7 +122,11 @@ impl fmt::Display for Bytes {
         }
         let shift = 10 * unit;
         let exact = self.0 & ((1usize << shift) - 1) == 0;
-        let value = if unit == 0 { self.0 } else { (self.0 + (1 << (shift - 1))) >> shift };
+        // Rounded to nearest; bytes are already exact.
+        let value = match unit {
+            0 => self.0,
+            _ => (self.0 + (1 << (shift - 1))) >> shift,
+        };
         write!(f, "{}{value} {}", if exact { "" } else { "~" }, UNITS[unit])?;
         if f.alternate() && unit > 0 {
             write!(f, " ({} bytes)", self.0)?;

@@ -99,43 +99,36 @@ impl Tcb {
     /// `at` must be valid for writes of that many bytes and not otherwise in
     /// use.
     pub unsafe fn init(at: usize) -> *mut Tcb {
-        // SAFETY: per the caller's guarantee; all-zero is a valid Tcb
-        // (Cap::Null, null links, Inactive, zeroed registers).
+        // SAFETY: `at` is valid for these writes and unused (caller's
+        // guarantee); all-zero is a valid Tcb (Cap::Null, null links,
+        // Inactive, zeroed registers).
         unsafe { core::ptr::write_bytes(at as *mut u8, 0, 1 << TCB_BITS) };
         at as *mut Tcb
     }
 }
 
-// The functions below take a raw pointer and read single fields, because
-// the syscall path holds `&mut` to the thread's registers (inside the TCB)
-// while it calls them; a `&Tcb` would alias it.
+// Threads are reached through raw pointers, a field at a time, never
+// through a reference to a whole `Tcb`: the thread's registers are inside
+// it, and a system call's handlers write them through the TCB while the
+// trap entry is still under way.
 
 /// The root of the thread's capability space.
 ///
 /// # Safety
 /// `tcb` must point at a live TCB.
 pub unsafe fn cspace(tcb: *const Tcb) -> Cap {
-    // SAFETY: per the caller's guarantee; reads one field.
+    // SAFETY: tcb is live (caller's guarantee); one field.
     unsafe { (*tcb).slots[CSPACE_SLOT].cap }
 }
 
-/// The thread's IPC buffer, if it has a valid one.
-///
-/// # Safety
-/// `tcb` must point at a live TCB.
-pub unsafe fn ipc_buffer(tcb: *const Tcb) -> Option<&'static mut IpcBuffer> {
-    // SAFETY: per the caller's guarantee; the pointer is valid (see
-    // `ipc_buffer_ptr`).
-    unsafe { ipc_buffer_ptr(tcb).map(|b| &mut *b) }
-}
-
-/// The thread's IPC buffer as a raw pointer, for copying between two
-/// threads' buffers (which userspace may have made the same memory).
+/// The thread's IPC buffer, if it has a valid one. A raw pointer, never a
+/// reference: the buffer is user memory, which another thread's buffer may
+/// share, so callers read and write it a field at a time.
 ///
 /// # Safety
 /// `tcb` must point at a live TCB.
 pub unsafe fn ipc_buffer_ptr(tcb: *const Tcb) -> Option<*mut IpcBuffer> {
-    // SAFETY: per the caller's guarantee; reads one field.
+    // SAFETY: tcb is live (caller's guarantee); one field.
     let frame = unsafe { (*tcb).slots[IPC_BUFFER_SLOT].cap };
     // SAFETY: as above.
     let va = unsafe { (*tcb).ipc_buffer };
@@ -152,16 +145,22 @@ pub unsafe fn ipc_buffer_ptr(tcb: *const Tcb) -> Option<*mut IpcBuffer> {
 /// # Safety
 /// `tcb` must point at a live TCB.
 unsafe fn cancel_blocking(tcb: *mut Tcb) -> bool {
-    // SAFETY: per the caller's guarantee; a blocked thread's object is live.
+    // SAFETY: tcb is live (caller's guarantee); one field.
+    let state = unsafe { (*tcb).state };
+
+    // SAFETY: each cancel gets a live thread in the state it handles; the
+    // object a thread is blocked on is live while it is blocked there.
     unsafe {
-        match (*tcb).state {
+        match state {
             ThreadState::BlockedOnNotification => notification::cancel(tcb),
             ThreadState::BlockedOnSend | ThreadState::BlockedOnReceive => endpoint::cancel(tcb),
             ThreadState::BlockedOnReply => endpoint::cancel_reply(tcb),
             ThreadState::Inactive | ThreadState::Running => return false,
         }
-        (*tcb).state = ThreadState::Inactive;
     }
+
+    // SAFETY: tcb is live; one field.
+    unsafe { (*tcb).state = ThreadState::Inactive };
     true
 }
 
@@ -171,17 +170,20 @@ unsafe fn cancel_blocking(tcb: *mut Tcb) -> bool {
 /// # Safety
 /// `tcb` must point at a live TCB.
 pub unsafe fn suspend(tcb: *mut Tcb) {
-    // SAFETY: per the caller's guarantee.
-    unsafe {
-        if cancel_blocking(tcb) {
-            // A thread delivering a fault isn't in a system call: drop the
-            // fault, and resuming it re-runs the faulting instruction.
-            if !(*tcb).fault.take() {
-                (*tcb).context.restart_syscall();
-            }
-        }
-        sched::make_inactive(tcb);
+    // SAFETY: tcb is live (caller's guarantee).
+    let was_blocked = unsafe { cancel_blocking(tcb) };
+
+    // A thread delivering a fault isn't in a system call: drop the fault,
+    // and resuming it re-runs the faulting instruction.
+    // SAFETY: tcb is live; one field. A blocked thread isn't the one
+    // running, so nothing else is using its registers.
+    if was_blocked && !unsafe { (*tcb).fault.take() } {
+        // SAFETY: as above.
+        unsafe { (*tcb).context.restart_syscall() };
     }
+
+    // SAFETY: tcb is live and, after cancel_blocking, runnable or inactive.
+    unsafe { sched::make_inactive(tcb) };
 }
 
 /// Make an inactive thread runnable. A thread that is runnable or blocked
@@ -190,11 +192,11 @@ pub unsafe fn suspend(tcb: *mut Tcb) {
 /// # Safety
 /// `tcb` must point at a live TCB.
 pub unsafe fn resume(tcb: *mut Tcb) {
-    // SAFETY: per the caller's guarantee.
-    unsafe {
-        if (*tcb).state == ThreadState::Inactive {
-            sched::make_runnable(tcb);
-        }
+    // SAFETY: tcb is live (caller's guarantee); one field.
+    let inactive = unsafe { (*tcb).state } == ThreadState::Inactive;
+    if inactive {
+        // SAFETY: tcb is live, and an inactive thread is blocked on nothing.
+        unsafe { sched::make_runnable(tcb) };
     }
 }
 
@@ -205,13 +207,19 @@ pub unsafe fn resume(tcb: *mut Tcb) {
 /// # Safety
 /// `tcb` must point at a live TCB.
 pub unsafe fn stop(tcb: *mut Tcb) {
-    // SAFETY: per the caller's guarantee.
+    // SAFETY: tcb is live (caller's guarantee); after cancel_blocking it is
+    // runnable or inactive, as make_inactive needs.
     unsafe {
         cancel_blocking(tcb);
         sched::make_inactive(tcb);
+    }
 
-        let bound = (*tcb).bound_notification;
-        if !bound.is_null() {
+    // SAFETY: tcb is live; one field.
+    let bound = unsafe { (*tcb).bound_notification };
+    if !bound.is_null() {
+        // SAFETY: a bound notification is live and names tcb; one field of
+        // each.
+        unsafe {
             (*bound).bound = core::ptr::null_mut();
             (*tcb).bound_notification = core::ptr::null_mut();
         }
@@ -239,9 +247,22 @@ pub(crate) mod audit {
     /// # Safety
     /// `tcb` must be a live thread.
     pub unsafe fn thread(tcb: *mut Tcb, entry: Entry, ledger: &Ledger) {
-        // SAFETY: per the caller's guarantee.
-        let t = unsafe { &*tcb };
-        let state = t.state;
+        // Fields, one at a time, so no reference covers the registers of the
+        // current thread, which the trap entry may be using.
+        // SAFETY: tcb is live (caller's guarantee); one field each.
+        let state = unsafe { (*tcb).state };
+        // SAFETY: as above.
+        let ipc_prev = unsafe { (*tcb).ipc_prev };
+        // SAFETY: as above.
+        let ipc_next = unsafe { (*tcb).ipc_next };
+        // SAFETY: as above.
+        let blocked_on = unsafe { (*tcb).blocked_on };
+        // SAFETY: as above.
+        let reply = unsafe { (*tcb).ipc_reply };
+        // SAFETY: as above.
+        let bound = unsafe { (*tcb).bound_notification };
+        // SAFETY: as above.
+        let slot_cap = |index: usize| unsafe { (*tcb).slots[index].cap };
         let at = "audit: thread";
 
         let runnable = state == ThreadState::Running;
@@ -263,8 +284,7 @@ pub(crate) mod audit {
             "{at} {tcb:p} ({state:?}) is in {waits} wait queue(s)"
         );
 
-        let linked = !t.ipc_prev.is_null() || !t.ipc_next.is_null();
-        let blocked_on = t.blocked_on;
+        let linked = !ipc_prev.is_null() || !ipc_next.is_null();
         let blocked_on_live = |object_type| {
             let identity = Identity::at(blocked_on, object_type);
             blocked_on != 0 && ledger.live(identity).is_some()
@@ -317,7 +337,6 @@ pub(crate) mod audit {
             }
         }
 
-        let reply = t.ipc_reply;
         if !reply.is_null() {
             let receiving = state == ThreadState::BlockedOnReceive;
             assert!(
@@ -339,7 +358,6 @@ pub(crate) mod audit {
             );
         }
 
-        let bound = t.bound_notification;
         if !bound.is_null() {
             let live = ledger
                 .live(Identity::at(bound as usize, object::NOTIFICATION))
@@ -353,28 +371,28 @@ pub(crate) mod audit {
             assert!(back == tcb, "{at} {tcb:p}'s notification isn't bound to it");
         }
 
-        let fault_handler = t.slots[FAULT_SLOT].cap;
+        let fault_handler = slot_cap(FAULT_SLOT);
         let kinds = [
             (
                 CSPACE_SLOT,
                 // A zombie: the thread is being deleted (a member) or its
                 // old space is (a top, when configuring was preempted).
                 matches!(
-                    t.slots[CSPACE_SLOT].cap,
+                    slot_cap(CSPACE_SLOT),
                     Cap::Null | Cap::CNode { .. } | Cap::Zombie { .. }
                 ),
             ),
             (
                 VSPACE_SLOT,
                 matches!(
-                    t.slots[VSPACE_SLOT].cap,
+                    slot_cap(VSPACE_SLOT),
                     Cap::Null | Cap::Arch(ArchCap::PageTable { .. })
                 ),
             ),
             (
                 IPC_BUFFER_SLOT,
                 matches!(
-                    t.slots[IPC_BUFFER_SLOT].cap,
+                    slot_cap(IPC_BUFFER_SLOT),
                     Cap::Null | Cap::Arch(ArchCap::Frame { .. })
                 ),
             ),

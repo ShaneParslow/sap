@@ -10,7 +10,11 @@ pub enum Level {
     Trace,
 }
 
-pub const MAX_LEVEL: Level = if cfg!(debug_assertions) { Level::Debug } else { Level::Info };
+pub const MAX_LEVEL: Level = if cfg!(debug_assertions) {
+    Level::Debug
+} else {
+    Level::Info
+};
 
 impl Level {
     pub const fn tag(self) -> &'static str {

@@ -49,8 +49,14 @@ pub fn free_regions(memory: &Regions, reserved: &Regions) -> Regions {
                 Some(r) => (align_down(r.start.max(cursor)), align_up(r.end())),
                 None => (end, end),
             };
-            if gap_end > cursor && !free.push(Region { start: cursor, size: gap_end - cursor }) {
-                crate::warn!("mm: too many free regions, ignoring {:#x}", cursor);
+            if gap_end > cursor {
+                let gap = Region {
+                    start: cursor,
+                    size: gap_end - cursor,
+                };
+                if !free.push(gap) {
+                    crate::warn!("mm: too many free regions, ignoring {cursor:#x}");
+                }
             }
             cursor = resume.max(cursor);
         }
@@ -117,7 +123,9 @@ impl BootAllocator {
 pub fn log_free(free: &Regions) {
     let total: usize = free.iter().map(|r| r.size).sum();
     for r in free.iter() {
-        crate::debug!("mm: free {:#012x}..{:#012x} {}", r.start, r.end(), Bytes(r.size));
+        let (start, end, size) = (r.start, r.end(), Bytes(r.size));
+        crate::debug!("mm: free {start:#012x}..{end:#012x} {size}");
     }
-    crate::info!("mm: {:#} free in {} region(s)", Bytes(total), free.iter().count());
+    let count = free.iter().count();
+    crate::info!("mm: {:#} free in {count} region(s)", Bytes(total));
 }

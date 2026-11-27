@@ -63,9 +63,11 @@ const ERROR: usize = 7;
 /// Set the error result of an IPC syscall on `tcb`.
 ///
 /// # Safety
-/// `tcb` must point at a live TCB.
+/// `tcb` must point at a live TCB, and no reference to its registers may be
+/// live.
 pub unsafe fn set_error(tcb: *mut Tcb, code: usize) {
-    // SAFETY: per the caller's guarantee.
+    // SAFETY: per the caller's guarantee; the reference the call makes to
+    // the registers lasts this one write.
     unsafe { (*tcb).context.set_result(ERROR, code) };
 }
 
@@ -73,14 +75,16 @@ pub unsafe fn set_error(tcb: *mut Tcb, code: usize) {
 /// (`recv_source`), with no error. The message words are the caller's.
 ///
 /// # Safety
-/// `tcb` must point at a live TCB.
+/// As for `set_error`.
 unsafe fn received(tcb: *mut Tcb, badge: usize, info: MessageInfo, source: usize) {
-    // SAFETY: per the caller's guarantee.
-    let c = unsafe { &mut (*tcb).context };
-    c.set_result(BADGE, badge);
-    c.set_result(INFO, info.0);
-    c.set_result(SOURCE, source);
-    c.set_result(ERROR, error::OK);
+    // SAFETY: per the caller's guarantee; each write makes its own
+    // short-lived reference to the registers.
+    unsafe {
+        (*tcb).context.set_result(BADGE, badge);
+        (*tcb).context.set_result(INFO, info.0);
+        (*tcb).context.set_result(SOURCE, source);
+        (*tcb).context.set_result(ERROR, error::OK);
+    }
 }
 
 /// Move `from`'s message to `to`, with `badge`, and complete `to`'s
@@ -88,115 +92,159 @@ unsafe fn received(tcb: *mut Tcb, badge: usize, info: MessageInfo, source: usize
 /// `from`'s IPC buffer to `to`'s. A message longer than the registers is cut
 /// to them if either thread lacks an IPC buffer. If `grant`, the
 /// capabilities the message names go too (`transfer_caps`).
+///
+/// # Safety
+/// `from` and `to` must be distinct live TCBs, with no reference to either's
+/// registers live.
 unsafe fn transfer(from: *mut Tcb, to: *mut Tcb, badge: usize, grant: bool) {
-    // SAFETY: both are live TCBs (callers' guarantee); their IPC buffers,
-    // if valid, are kernel-mapped frames they hold; `ptr::copy` allows the
-    // two buffers to overlap if userspace made them the same memory.
-    unsafe {
-        if (*from).fault.is_some() {
-            // A fault message comes from the recorded fault; the faulting
-            // thread's registers are left alone.
-            let (info, words) = (*from).fault.message();
-            for (i, word) in words.iter().enumerate() {
-                (*to).context.set_result(2 + i, *word);
-            }
-            received(to, badge, info, recv_source::MESSAGE);
-            return;
+    // SAFETY: `from` is live (caller's guarantee); one field.
+    let faulted = unsafe { (*from).fault.is_some() };
+    if faulted {
+        // A fault message comes from the recorded fault; the faulting
+        // thread's registers are left alone.
+        // SAFETY: as above; one field, read by value.
+        let (info, words) = unsafe { (*from).fault.message() };
+        for (i, word) in words.iter().enumerate() {
+            // SAFETY: `to` is live, its registers referred to by nothing
+            // else; one write.
+            unsafe { (*to).context.set_result(2 + i, *word) };
         }
+        // SAFETY: as above.
+        unsafe { received(to, badge, info, recv_source::MESSAGE) };
+        return;
+    }
 
-        let info = MessageInfo((*from).context.arg(INFO));
-        let mut length = info.length().min(MAX_MESSAGE_LENGTH);
-        for i in 0..length.min(MESSAGE_REGISTERS) {
+    // SAFETY: `from` is live, its registers referred to by nothing else;
+    // one read.
+    let info = MessageInfo(unsafe { (*from).context.arg(INFO) });
+    let mut length = info.length().min(MAX_MESSAGE_LENGTH);
+    for i in 0..length.min(MESSAGE_REGISTERS) {
+        // SAFETY: as above, one read of `from`'s and one write of `to`'s
+        // registers; the two threads are distinct.
+        unsafe {
             let word = (*from).context.arg(2 + i);
             (*to).context.set_result(2 + i, word);
         }
+    }
 
-        // The words beyond the registers, buffer to buffer.
-        if length > MESSAGE_REGISTERS {
-            match (thread::ipc_buffer_ptr(from), thread::ipc_buffer_ptr(to)) {
-                (Some(src), Some(dst)) => {
-                    let n = length - MESSAGE_REGISTERS;
+    // The words beyond the registers, buffer to buffer.
+    if length > MESSAGE_REGISTERS {
+        // SAFETY: both TCBs are live.
+        let buffers = unsafe { (thread::ipc_buffer_ptr(from), thread::ipc_buffer_ptr(to)) };
+        match buffers {
+            (Some(src), Some(dst)) => {
+                let count = length - MESSAGE_REGISTERS;
+                // SAFETY: valid IPC buffers are kernel-mapped frames the
+                // threads hold, `count` words fit past the registers'
+                // share, and `ptr::copy` allows the buffers to overlap, as
+                // they may if userspace made them the same memory.
+                unsafe {
                     let src_words = (&raw const (*src).msg).cast::<usize>();
                     let dst_words = (&raw mut (*dst).msg).cast::<usize>();
                     let src = src_words.add(MESSAGE_REGISTERS);
                     let dst = dst_words.add(MESSAGE_REGISTERS);
-                    ptr::copy(src, dst, n);
+                    ptr::copy(src, dst, count);
                 }
-                _ => length = MESSAGE_REGISTERS,
             }
-        }
 
-        let caps = match grant {
-            true => transfer_caps(from, to, info.extra_caps()),
-            false => 0,
-        };
-        let delivered = MessageInfo::new(info.label(), caps, length);
-        received(to, badge, delivered, recv_source::MESSAGE);
+            _ => length = MESSAGE_REGISTERS,
+        }
     }
+
+    let caps = match grant {
+        // SAFETY: both TCBs are live (caller's guarantee).
+        true => unsafe { transfer_caps(from, to, info.extra_caps()) },
+        false => 0,
+    };
+    let delivered = MessageInfo::new(info.label(), caps, length);
+    // SAFETY: `to` is live, its registers referred to by nothing else.
+    unsafe { received(to, badge, delivered, recv_source::MESSAGE) };
 }
 
 /// Move or copy up to `requested` capabilities named in `from`'s IPC buffer
 /// into the receive window of `to`'s, in order, stopping at the first that
 /// doesn't resolve or can't be copied, or the first full or out-of-range
 /// slot. Returns how many arrived; they are in the window's first slots.
+///
+/// # Safety
+/// `from` and `to` must be live TCBs.
 unsafe fn transfer_caps(from: *mut Tcb, to: *mut Tcb, requested: usize) -> usize {
-    // SAFETY: both TCBs are live; their IPC buffers are kernel-mapped
-    // frames they hold, read through raw pointers since they may coincide.
-    unsafe {
-        let Some(src) = thread::ipc_buffer_ptr(from) else {
-            return 0;
-        };
-        let Some(dst) = thread::ipc_buffer_ptr(to) else {
-            return 0;
-        };
+    // The buffers are kernel-mapped frames the threads hold, read field by
+    // field through raw pointers since they may be the same memory.
+    // SAFETY: both TCBs are live (caller's guarantee).
+    let Some(src) = (unsafe { thread::ipc_buffer_ptr(from) }) else {
+        return 0;
+    };
+    // SAFETY: as above.
+    let Some(dst) = (unsafe { thread::ipc_buffer_ptr(to) }) else {
+        return 0;
+    };
 
-        // The window: a range of slots in a CNode of the receiver's.
-        let to_root = thread::cspace(to);
-        let Ok((_, window)) = cspace::lookup_cap(to_root, (*dst).receive_cnode) else {
-            return 0;
-        };
-        if !matches!(window, Cap::CNode { .. }) {
-            return 0;
-        }
-        let first = (*dst).receive_index;
-        let room = (*dst).receive_count;
-
-        let from_root = thread::cspace(from);
-        let moves = (*src).caps_move;
-        let mut sent = 0;
-        while sent < requested.min(MAX_EXTRA_CAPS).min(room) {
-            let index = first.checked_add(sent);
-            let Some(dest) = index.and_then(|i| cspace::cnode_slot(window, i)) else {
-                break;
-            };
-            if !(*dest).cap.is_null() {
-                break;
-            }
-
-            let Ok((slot, cap)) = cspace::lookup_cap(from_root, (*src).caps[sent]) else {
-                break;
-            };
-            if cap.is_finalising() {
-                break;
-            }
-
-            if moves & (1 << sent) != 0 {
-                cspace::move_cap(slot, dest);
-            } else {
-                let Ok(copy) = crate::invocation::derive(slot, cap) else {
-                    break;
-                };
-                cspace::insert_derived(copy, slot, dest);
-            }
-            sent += 1;
-        }
-        sent
+    // The window: a range of slots in a CNode of the receiver's.
+    // SAFETY: as above; one field each.
+    let to_root = unsafe { thread::cspace(to) };
+    // SAFETY: a valid IPC buffer (above); one field each.
+    let window_cptr = unsafe { (*dst).receive_cnode };
+    // SAFETY: as above.
+    let first = unsafe { (*dst).receive_index };
+    // SAFETY: as above.
+    let room = unsafe { (*dst).receive_count };
+    let Ok((_, window)) = cspace::lookup_cap(to_root, window_cptr) else {
+        return 0;
+    };
+    if !matches!(window, Cap::CNode { .. }) {
+        return 0;
     }
+
+    // SAFETY: as above.
+    let from_root = unsafe { thread::cspace(from) };
+    // SAFETY: as above.
+    let moves = unsafe { (*src).caps_move };
+    let mut sent = 0;
+    while sent < requested.min(MAX_EXTRA_CAPS).min(room) {
+        let index = first.checked_add(sent);
+        let Some(dest) = index.and_then(|i| cspace::cnode_slot(window, i)) else {
+            break;
+        };
+        // SAFETY: a slot of a live CNode.
+        if unsafe { !(*dest).cap.is_null() } {
+            break;
+        }
+
+        // SAFETY: a valid IPC buffer; one field.
+        let cptr = unsafe { (*src).caps[sent] };
+        let Ok((slot, cap)) = cspace::lookup_cap(from_root, cptr) else {
+            break;
+        };
+        if cap.is_finalising() {
+            break;
+        }
+
+        if moves & (1 << sent) != 0 {
+            // SAFETY: both are live slots (lookups), `slot` full and `dest`
+            // empty, so they differ.
+            unsafe { cspace::move_cap(slot, dest) };
+        } else {
+            // SAFETY: `slot` is a live slot holding `cap` (lookup).
+            let Ok(copy) = (unsafe { crate::invocation::derive(slot, cap) }) else {
+                break;
+            };
+            // SAFETY: as for the move.
+            unsafe { cspace::insert_derived(copy, slot, dest) };
+        }
+        sent += 1;
+    }
+    sent
 }
 
 /// After `sender`'s message was delivered: a CALL links the sender to
 /// `reply` and blocks it there; without a reply object it can't be
 /// answered, so it continues with NO_REPLY. A plain send completes.
+///
+/// # Safety
+/// `sender` must be a live TCB, with no reference to its registers live,
+/// and the running thread if `sender_was_running` (otherwise blocked and on
+/// no queue); `reply` null or a live reply object.
 unsafe fn after_delivery(
     sender: *mut Tcb,
     call: bool,
@@ -204,36 +252,45 @@ unsafe fn after_delivery(
     reply: *mut Reply,
     sender_was_running: bool,
 ) {
-    // SAFETY: sender is live; reply is null or live (callers' guarantee).
-    unsafe {
-        if call && !reply.is_null() {
+    if call && !reply.is_null() {
+        // SAFETY: `reply` is live (caller's guarantee); two fields.
+        unsafe {
             (*reply).caller = sender;
             (*reply).grant = grant_reply;
-            if sender_was_running {
-                sched::block(sender, ThreadState::BlockedOnReply, reply as usize);
-            } else {
+        }
+        if sender_was_running {
+            // SAFETY: `sender` is the live, running thread.
+            unsafe { sched::block(sender, ThreadState::BlockedOnReply, reply as usize) };
+        } else {
+            // SAFETY: `sender` is live and on no queue; two fields.
+            unsafe {
                 (*sender).state = ThreadState::BlockedOnReply;
                 (*sender).blocked_on = reply as usize;
             }
-            return;
         }
+        return;
+    }
 
-        if (*sender).fault.is_some() {
-            // A fault the handler can't answer: the thread stays stopped.
-            (*sender).fault.take();
-            if sender_was_running {
-                sched::make_inactive(sender);
-            } else {
-                (*sender).state = ThreadState::Inactive;
-            }
-            return;
+    // SAFETY: `sender` is live; one field.
+    let faulted = unsafe { (*sender).fault.take() };
+    if faulted {
+        // A fault the handler can't answer: the thread stays stopped.
+        if sender_was_running {
+            // SAFETY: `sender` is the live, running thread.
+            unsafe { sched::make_inactive(sender) };
+        } else {
+            // SAFETY: `sender` is live and on no queue; one field.
+            unsafe { (*sender).state = ThreadState::Inactive };
         }
+        return;
+    }
 
-        let code = if call { error::NO_REPLY } else { error::OK };
-        set_error(sender, code);
-        if !sender_was_running {
-            sched::make_runnable(sender);
-        }
+    let code = if call { error::NO_REPLY } else { error::OK };
+    // SAFETY: `sender` is live, its registers referred to by nothing else.
+    unsafe { set_error(sender, code) };
+    if !sender_was_running {
+        // SAFETY: `sender` is live and on no queue.
+        unsafe { sched::make_runnable(sender) };
     }
 }
 
@@ -246,10 +303,23 @@ pub struct Rights {
     pub grant_reply: bool,
 }
 
+/// The thread first in `ep`'s queue if it is in `state`, else null.
+///
+/// # Safety
+/// `ep` must be a live endpoint.
+unsafe fn first_in(ep: *mut Endpoint, state: ThreadState) -> *mut Tcb {
+    // SAFETY: per the caller's guarantee; one field.
+    let head = unsafe { (*ep).head };
+    // SAFETY: a queued thread is live; one field.
+    let matches = !head.is_null() && unsafe { (*head).state } == state;
+    if matches { head } else { ptr::null_mut() }
+}
+
 /// SEND, NB_SEND or the sending half of CALL, by the running `sender`.
 ///
 /// # Safety
-/// `ep` must be a live endpoint and `sender` the live, running thread.
+/// `ep` must be a live endpoint, and `sender` the live, running thread with
+/// no reference to its registers live.
 pub unsafe fn send(
     ep: *mut Endpoint,
     sender: *mut Tcb,
@@ -258,91 +328,126 @@ pub unsafe fn send(
     call: bool,
     blocking: bool,
 ) {
-    // SAFETY: per the caller's guarantee; queued TCBs and lent reply
-    // objects are live.
-    unsafe {
-        let e = &mut *ep;
-        let receiver = e.head;
-        let receiving = !receiver.is_null() && (*receiver).state == ThreadState::BlockedOnReceive;
-        if receiving {
-            // Hand the message over; the receiver's lent reply object comes
-            // back for the call.
-            dequeue(e, receiver);
-            let reply = core::mem::replace(&mut (*receiver).ipc_reply, ptr::null_mut());
-            if !reply.is_null() {
-                (*reply).receiver = ptr::null_mut();
-            }
-            transfer(sender, receiver, badge, rights.grant);
-            sched::make_runnable(receiver);
-            after_delivery(sender, call, rights.grant_reply, reply, true);
-        } else if blocking || call {
-            // Wait in the queue with what the message needs.
+    // SAFETY: `ep` is live (caller's guarantee).
+    let receiver = unsafe { first_in(ep, ThreadState::BlockedOnReceive) };
+
+    if !receiver.is_null() {
+        // Hand the message over; the receiver's lent reply object comes
+        // back for the call. The receiver is blocked, so it isn't `sender`.
+        // SAFETY: `receiver` is in `ep`'s queue.
+        unsafe { dequeue(ep, receiver) };
+        // SAFETY: a queued thread is live; one field.
+        let reply = unsafe { ptr::replace(&raw mut (*receiver).ipc_reply, ptr::null_mut()) };
+        if !reply.is_null() {
+            // SAFETY: a lent reply object is live; one field.
+            unsafe { (*reply).receiver = ptr::null_mut() };
+        }
+
+        // SAFETY: distinct live TCBs; nothing refers to their registers.
+        unsafe { transfer(sender, receiver, badge, rights.grant) };
+        // SAFETY: `receiver` is live and, dequeued, on no queue.
+        unsafe { sched::make_runnable(receiver) };
+        // SAFETY: `sender` is the running thread; `reply` null or live.
+        unsafe { after_delivery(sender, call, rights.grant_reply, reply, true) };
+    } else if blocking || call {
+        // Wait in the queue with what the message needs.
+        // SAFETY: `sender` is live (caller's guarantee); four fields.
+        unsafe {
             (*sender).ipc_badge = badge;
             (*sender).ipc_call = call;
             (*sender).ipc_grant = rights.grant;
             (*sender).ipc_grant_reply = rights.grant_reply;
-            sched::block(sender, ThreadState::BlockedOnSend, ep as usize);
-            enqueue(e, sender);
-        } else {
-            // NB_SEND with nobody waiting: the message is dropped, as in seL4.
-            set_error(sender, error::OK);
         }
+        // SAFETY: `sender` is the live, running thread.
+        unsafe { sched::block(sender, ThreadState::BlockedOnSend, ep as usize) };
+        // SAFETY: `ep` is live; `sender`, just blocked, is on no queue.
+        unsafe { enqueue(ep, sender) };
+    } else {
+        // NB_SEND with nobody waiting: the message is dropped, as in seL4.
+        // SAFETY: `sender` is live, its registers referred to by nothing
+        // else.
+        unsafe { set_error(sender, error::OK) };
     }
 }
 
 /// RECV or NB_RECV by the running `receiver`, lending `reply` (or null).
 ///
 /// # Safety
-/// `ep` must be a live endpoint, `receiver` the live, running thread, and
-/// `reply` null or a live reply object.
+/// `ep` must be a live endpoint, `receiver` the live, running thread with
+/// no reference to its registers live, and `reply` null or a live reply
+/// object.
 pub unsafe fn recv(ep: *mut Endpoint, receiver: *mut Tcb, reply: *mut Reply, blocking: bool) {
-    // SAFETY: per the caller's guarantee; queued TCBs are live.
-    unsafe {
-        // Pending signals on the bound notification come first.
-        let bound = (*receiver).bound_notification;
-        if !bound.is_null() {
-            if let Some(bits) = crate::notification::poll(bound) {
-                deliver_signal(receiver, bits);
-                return;
-            }
-        }
-
-        // Lending it again would strand the caller still waiting on it, or,
-        // if another receiver waits with it, the caller of whichever message
-        // reaches that receiver second.
-        let lent = !reply.is_null() && !(*reply).receiver.is_null();
-        let answering = !reply.is_null() && !(*reply).caller.is_null();
-        if lent || answering {
-            set_error(receiver, error::ILLEGAL_OPERATION);
+    // Pending signals on the bound notification come first.
+    // SAFETY: `receiver` is live (caller's guarantee); one field.
+    let bound = unsafe { (*receiver).bound_notification };
+    if !bound.is_null() {
+        // SAFETY: a bound notification is live.
+        if let Some(bits) = unsafe { crate::notification::poll(bound) } {
+            // SAFETY: `receiver` is live and running, so on no queue.
+            unsafe { deliver_signal(receiver, bits) };
             return;
         }
+    }
 
-        let e = &mut *ep;
-        let sender = e.head;
-        let sending = !sender.is_null() && (*sender).state == ThreadState::BlockedOnSend;
-        if sending {
-            dequeue(e, sender);
-            transfer(sender, receiver, (*sender).ipc_badge, (*sender).ipc_grant);
-            let call = (*sender).ipc_call;
-            let grant_reply = (*sender).ipc_grant_reply;
-            after_delivery(sender, call, grant_reply, reply, false);
-        } else if blocking {
-            (*receiver).ipc_reply = reply;
-            if !reply.is_null() {
-                (*reply).receiver = receiver;
-            }
-            sched::block(receiver, ThreadState::BlockedOnReceive, ep as usize);
-            enqueue(e, receiver);
-        } else {
-            received(receiver, 0, MessageInfo(0), recv_source::NOTHING);
+    // Lending it again would strand the caller still waiting on it, or,
+    // if another receiver waits with it, the caller of whichever message
+    // reaches that receiver second.
+    // SAFETY: `reply`, if not null, is live (caller's guarantee); one field
+    // each.
+    let lent = !reply.is_null() && unsafe { !(*reply).receiver.is_null() };
+    // SAFETY: as above.
+    let answering = !reply.is_null() && unsafe { !(*reply).caller.is_null() };
+    if lent || answering {
+        // SAFETY: `receiver` is live, its registers referred to by nothing
+        // else.
+        unsafe { set_error(receiver, error::ILLEGAL_OPERATION) };
+        return;
+    }
+
+    // SAFETY: `ep` is live (caller's guarantee).
+    let sender = unsafe { first_in(ep, ThreadState::BlockedOnSend) };
+    if !sender.is_null() {
+        // The sender is blocked, so it isn't `receiver`.
+        // SAFETY: `sender` is in `ep`'s queue.
+        unsafe { dequeue(ep, sender) };
+        // SAFETY: a queued thread is live; four fields, read by value.
+        let (badge, grant, call, grant_reply) = unsafe {
+            (
+                (*sender).ipc_badge,
+                (*sender).ipc_grant,
+                (*sender).ipc_call,
+                (*sender).ipc_grant_reply,
+            )
+        };
+
+        // SAFETY: distinct live TCBs; nothing refers to their registers.
+        unsafe { transfer(sender, receiver, badge, grant) };
+        // SAFETY: `sender` is live, blocked and, dequeued, on no queue;
+        // `reply` null or live.
+        unsafe { after_delivery(sender, call, grant_reply, reply, false) };
+    } else if blocking {
+        // SAFETY: `receiver` is live; one field.
+        unsafe { (*receiver).ipc_reply = reply };
+        if !reply.is_null() {
+            // SAFETY: `reply` is live; one field.
+            unsafe { (*reply).receiver = receiver };
         }
+        // SAFETY: `receiver` is the live, running thread.
+        unsafe { sched::block(receiver, ThreadState::BlockedOnReceive, ep as usize) };
+        // SAFETY: `ep` is live; `receiver`, just blocked, is on no queue.
+        unsafe { enqueue(ep, receiver) };
+    } else {
+        // SAFETY: `receiver` is live, its registers referred to by nothing
+        // else.
+        unsafe { received(receiver, 0, MessageInfo(0), recv_source::NOTHING) };
     }
 }
 
 /// Complete a receive with a signal from the bound notification.
 ///
 /// # Safety
-/// `receiver` must be a live TCB, not queued anywhere.
+/// `receiver` must be a live TCB, not queued anywhere, with no reference to
+/// its registers live.
 pub unsafe fn deliver_signal(receiver: *mut Tcb, bits: usize) {
     // SAFETY: per the caller's guarantee.
     unsafe { received(receiver, bits, MessageInfo(0), recv_source::NOTIFICATION) };
@@ -352,39 +457,55 @@ pub unsafe fn deliver_signal(receiver: *mut Tcb, bits: usize) {
 /// RECV: take it out of the endpoint's queue and wake it with the bits.
 ///
 /// # Safety
-/// `receiver` must be live and blocked on receive.
+/// `receiver` must be live and blocked on receive, with no reference to its
+/// registers live.
 pub unsafe fn wake_bound(receiver: *mut Tcb, bits: usize) {
-    // SAFETY: per the caller's guarantee.
-    unsafe {
-        cancel(receiver);
-        (*receiver).state = ThreadState::Inactive;
-        deliver_signal(receiver, bits);
-        sched::make_runnable(receiver);
-    }
+    // SAFETY: `receiver` is live and blocked on receive (caller's
+    // guarantee).
+    unsafe { cancel(receiver) };
+    // SAFETY: as above; one field.
+    unsafe { (*receiver).state = ThreadState::Inactive };
+    // SAFETY: live, now on no queue, its registers referred to by nothing
+    // else.
+    unsafe { deliver_signal(receiver, bits) };
+    // SAFETY: live and on no queue.
+    unsafe { sched::make_runnable(receiver) };
 }
 
 /// REPLY by `replier` through `reply`: hand the replier's message to the
 /// waiting caller and wake it. Nothing happens if no caller waits.
 ///
 /// # Safety
-/// Both must be live.
+/// `reply` must be a live reply object and `replier` a live TCB, with no
+/// reference to its registers live.
 pub unsafe fn reply(reply: *mut Reply, replier: *mut Tcb) {
-    // SAFETY: per the caller's guarantee; a linked caller is live.
-    unsafe {
-        let caller = core::mem::replace(&mut (*reply).caller, ptr::null_mut());
-        if caller.is_null() {
-            return;
-        }
-
-        (*caller).blocked_on = 0;
-        if (*caller).fault.is_some() {
-            let label = MessageInfo((*replier).context.arg(INFO)).label();
-            crate::fault::answered(caller, label);
-            return;
-        }
-        transfer(replier, caller, 0, (*reply).grant);
-        sched::make_runnable(caller);
+    // SAFETY: `reply` is live (caller's guarantee); one field.
+    let caller = unsafe { ptr::replace(&raw mut (*reply).caller, ptr::null_mut()) };
+    if caller.is_null() {
+        return;
     }
+
+    // The caller waits for the reply, so it isn't the replier.
+    // SAFETY: a reply object's caller is live; one field.
+    unsafe { (*caller).blocked_on = 0 };
+    // SAFETY: as above.
+    let faulted = unsafe { (*caller).fault.is_some() };
+    if faulted {
+        // SAFETY: `replier` is live, its registers referred to by nothing
+        // else; one read.
+        let label = MessageInfo(unsafe { (*replier).context.arg(INFO) }).label();
+        // SAFETY: the caller is live, waiting for its fault's reply, and on
+        // no queue.
+        unsafe { crate::fault::answered(caller, label) };
+        return;
+    }
+
+    // SAFETY: `reply` is live; one field.
+    let grant = unsafe { (*reply).grant };
+    // SAFETY: distinct live TCBs; nothing refers to their registers.
+    unsafe { transfer(replier, caller, 0, grant) };
+    // SAFETY: the caller is live and on no queue.
+    unsafe { sched::make_runnable(caller) };
 }
 
 /// Take `tcb` out of the queue of the endpoint it is blocked on (sending or
@@ -393,14 +514,17 @@ pub unsafe fn reply(reply: *mut Reply, replier: *mut Tcb) {
 /// # Safety
 /// `tcb` must be live and blocked on send or receive.
 pub unsafe fn cancel(tcb: *mut Tcb) {
-    // SAFETY: per the caller's guarantee.
-    unsafe {
-        let e = &mut *((*tcb).blocked_on as *mut Endpoint);
-        dequeue(e, tcb);
-        let reply = core::mem::replace(&mut (*tcb).ipc_reply, ptr::null_mut());
-        if !reply.is_null() {
-            (*reply).receiver = ptr::null_mut();
-        }
+    // SAFETY: per the caller's guarantee; one field.
+    let ep = unsafe { (*tcb).blocked_on } as *mut Endpoint;
+    // SAFETY: a thread blocked on an endpoint is in its queue, and the
+    // endpoint is live.
+    unsafe { dequeue(ep, tcb) };
+
+    // SAFETY: `tcb` is live; one field.
+    let reply = unsafe { ptr::replace(&raw mut (*tcb).ipc_reply, ptr::null_mut()) };
+    if !reply.is_null() {
+        // SAFETY: a lent reply object is live; one field.
+        unsafe { (*reply).receiver = ptr::null_mut() };
     }
 }
 
@@ -410,12 +534,12 @@ pub unsafe fn cancel(tcb: *mut Tcb) {
 /// # Safety
 /// `tcb` must be live and blocked on reply.
 pub unsafe fn cancel_reply(tcb: *mut Tcb) {
-    // SAFETY: per the caller's guarantee.
-    unsafe {
-        let reply = (*tcb).blocked_on as *mut Reply;
-        (*reply).caller = ptr::null_mut();
-        (*tcb).blocked_on = 0;
-    }
+    // SAFETY: per the caller's guarantee; one field.
+    let reply = unsafe { (*tcb).blocked_on } as *mut Reply;
+    // SAFETY: the reply object a caller waits on is live; one field.
+    unsafe { (*reply).caller = ptr::null_mut() };
+    // SAFETY: `tcb` is live; one field.
+    unsafe { (*tcb).blocked_on = 0 };
 }
 
 /// One step of deleting the last capability to `ep` (`cspace::close`): the
@@ -426,21 +550,28 @@ pub unsafe fn cancel_reply(tcb: *mut Tcb) {
 /// # Safety
 /// `ep` must be a live endpoint.
 pub unsafe fn wake_first(ep: *mut Endpoint) -> bool {
-    // SAFETY: per the caller's guarantee; queued TCBs are live.
-    unsafe {
-        let tcb = (*ep).head;
-        if tcb.is_null() {
-            return false;
-        }
-
-        cancel(tcb);
-        (*tcb).state = ThreadState::Inactive;
-        if !(*tcb).fault.take() {
-            (*tcb).context.restart_syscall();
-        }
-        sched::make_runnable(tcb);
-        !(*ep).head.is_null()
+    // SAFETY: per the caller's guarantee; one field.
+    let tcb = unsafe { (*ep).head };
+    if tcb.is_null() {
+        return false;
     }
+
+    // A queued thread is blocked, so nothing refers to its registers.
+    // SAFETY: a queued thread is live and blocked on `ep`.
+    unsafe { cancel(tcb) };
+    // SAFETY: as above; one field.
+    unsafe { (*tcb).state = ThreadState::Inactive };
+    // SAFETY: as above; one field.
+    let faulted = unsafe { (*tcb).fault.take() };
+    if !faulted {
+        // SAFETY: as above; one write of its registers.
+        unsafe { (*tcb).context.restart_syscall() };
+    }
+    // SAFETY: live and, cancelled, on no queue.
+    unsafe { sched::make_runnable(tcb) };
+
+    // SAFETY: `ep` is live; one field.
+    unsafe { !(*ep).head.is_null() }
 }
 
 /// The last capability to `reply` is gone: a caller waiting on it gets
@@ -449,22 +580,31 @@ pub unsafe fn wake_first(ep: *mut Endpoint) -> bool {
 /// # Safety
 /// `reply` must be a live reply object.
 pub unsafe fn finalise_reply(reply: *mut Reply) {
-    // SAFETY: per the caller's guarantee; linked TCBs are live.
-    unsafe {
-        let caller = core::mem::replace(&mut (*reply).caller, ptr::null_mut());
-        if !caller.is_null() {
+    // SAFETY: per the caller's guarantee; one field.
+    let caller = unsafe { ptr::replace(&raw mut (*reply).caller, ptr::null_mut()) };
+    if !caller.is_null() {
+        // A reply object's caller is live and blocked on it, so on no queue
+        // and nothing refers to its registers.
+        // SAFETY: as above; two fields.
+        unsafe {
             (*caller).blocked_on = 0;
             (*caller).state = ThreadState::Inactive;
-            if !(*caller).fault.take() {
-                set_error(caller, error::NO_REPLY);
-                sched::make_runnable(caller);
-            }
         }
+        // SAFETY: as above; one field.
+        let faulted = unsafe { (*caller).fault.take() };
+        if !faulted {
+            // SAFETY: as above.
+            unsafe { set_error(caller, error::NO_REPLY) };
+            // SAFETY: as above.
+            unsafe { sched::make_runnable(caller) };
+        }
+    }
 
-        let receiver = core::mem::replace(&mut (*reply).receiver, ptr::null_mut());
-        if !receiver.is_null() {
-            (*receiver).ipc_reply = ptr::null_mut();
-        }
+    // SAFETY: `reply` is live; one field.
+    let receiver = unsafe { ptr::replace(&raw mut (*reply).receiver, ptr::null_mut()) };
+    if !receiver.is_null() {
+        // SAFETY: a lent reply object's receiver is live; one field.
+        unsafe { (*receiver).ipc_reply = ptr::null_mut() };
     }
 }
 
@@ -498,18 +638,18 @@ pub(crate) mod audit {
     /// # Safety
     /// `ep` must be a live endpoint.
     pub unsafe fn queue(ep: *mut Endpoint, ledger: &mut Ledger) {
-        // SAFETY: per the caller's guarantee.
-        let e = unsafe { &*ep };
-        if e.head.is_null() {
+        // SAFETY: per the caller's guarantee; two fields, read by value.
+        let (head, tail) = unsafe { ((*ep).head, (*ep).tail) };
+        if head.is_null() {
             assert!(
-                e.tail.is_null(),
+                tail.is_null(),
                 "audit: endpoint {ep:p} has a tail but no head"
             );
             return;
         }
 
         let mut previous = ptr::null_mut();
-        let mut thread = e.head;
+        let mut thread = head;
         let mut state = None;
         let mut length = 0;
         while !thread.is_null() {
@@ -517,27 +657,34 @@ pub(crate) mod audit {
             let index = live_thread(ledger, thread, "an endpoint queue");
             ledger.entries()[index].waits += 1;
 
-            // SAFETY: a live thread.
-            let t = unsafe { &*thread };
+            // SAFETY: a live thread (checked above); fields read by value.
+            let (t_state, blocked_on, prev, next) = unsafe {
+                (
+                    (*thread).state,
+                    (*thread).blocked_on,
+                    (*thread).ipc_prev,
+                    (*thread).ipc_next,
+                )
+            };
             let waiting = matches!(
-                t.state,
+                t_state,
                 ThreadState::BlockedOnSend | ThreadState::BlockedOnReceive
             );
             assert!(
                 waiting,
                 "{at} {ep:p} queues {thread:p}, which isn't sending or receiving"
             );
-            let first = *state.get_or_insert(t.state);
+            let first = *state.get_or_insert(t_state);
             assert!(
-                t.state == first,
+                t_state == first,
                 "{at} {ep:p} queues senders and receivers together"
             );
             assert!(
-                t.blocked_on == ep as usize,
+                blocked_on == ep as usize,
                 "{at} {ep:p} queues {thread:p}, blocked elsewhere"
             );
             assert!(
-                t.ipc_prev == previous,
+                prev == previous,
                 "{at} {ep:p}: {thread:p} doesn't link back"
             );
 
@@ -547,9 +694,9 @@ pub(crate) mod audit {
                 "{at} {ep:p}'s queue is a cycle or too long"
             );
             previous = thread;
-            thread = t.ipc_next;
+            thread = next;
         }
-        assert!(e.tail == previous, "audit: endpoint {ep:p}'s tail is wrong");
+        assert!(tail == previous, "audit: endpoint {ep:p}'s tail is wrong");
     }
 
     /// Check `reply`'s links: its caller waits for a reply through it, and
@@ -558,37 +705,32 @@ pub(crate) mod audit {
     /// # Safety
     /// `reply` must be a live reply object.
     pub unsafe fn reply(reply: *mut Reply, ledger: &Ledger) {
-        // SAFETY: per the caller's guarantee; the threads are checked live
-        // before they are read.
-        unsafe {
-            let r = &*reply;
+        let at = "audit: reply object";
+        // SAFETY: per the caller's guarantee; two fields, read by value.
+        let (caller, receiver) = unsafe { ((*reply).caller, (*reply).receiver) };
 
-            if !r.caller.is_null() {
-                live_thread(ledger, r.caller, "a reply object's caller");
-                let c = &*r.caller;
-                let waiting = c.state == ThreadState::BlockedOnReply;
-                let at = "audit: reply object";
-                assert!(waiting, "{at} {reply:p}'s caller isn't waiting for a reply");
-                assert!(
-                    c.blocked_on == reply as usize,
-                    "{at} {reply:p}'s caller waits elsewhere"
-                );
-            }
+        if !caller.is_null() {
+            live_thread(ledger, caller, "a reply object's caller");
+            // SAFETY: a live thread (checked above); fields read by value.
+            let (state, blocked_on) = unsafe { ((*caller).state, (*caller).blocked_on) };
+            let waiting = state == ThreadState::BlockedOnReply;
+            assert!(waiting, "{at} {reply:p}'s caller isn't waiting for a reply");
+            assert!(
+                blocked_on == reply as usize,
+                "{at} {reply:p}'s caller waits elsewhere"
+            );
+        }
 
-            if !r.receiver.is_null() {
-                live_thread(ledger, r.receiver, "a reply object's receiver");
-                let receiver = &*r.receiver;
-                let at = "audit: reply object";
-                let receiving = receiver.state == ThreadState::BlockedOnReceive;
-                assert!(
-                    receiving,
-                    "{at} {reply:p} is lent to a thread that isn't receiving"
-                );
-                assert!(
-                    receiver.ipc_reply == reply,
-                    "{at} {reply:p}'s receiver holds another"
-                );
-            }
+        if !receiver.is_null() {
+            live_thread(ledger, receiver, "a reply object's receiver");
+            // SAFETY: as above.
+            let (state, lent) = unsafe { ((*receiver).state, (*receiver).ipc_reply) };
+            let receiving = state == ThreadState::BlockedOnReceive;
+            assert!(
+                receiving,
+                "{at} {reply:p} is lent to a thread that isn't receiving"
+            );
+            assert!(lent == reply, "{at} {reply:p}'s receiver holds another");
         }
     }
 
@@ -611,34 +753,59 @@ pub(crate) mod audit {
     }
 }
 
-fn enqueue(e: &mut Endpoint, tcb: *mut Tcb) {
-    // SAFETY: tcb is live and in no queue; the tail is live.
+/// Put `tcb` last in `ep`'s queue.
+///
+/// # Safety
+/// `ep` must be a live endpoint and `tcb` a live TCB on no queue; the
+/// threads in the queue are live.
+unsafe fn enqueue(ep: *mut Endpoint, tcb: *mut Tcb) {
+    // SAFETY: per the caller's guarantee; one field.
+    let tail = unsafe { (*ep).tail };
+    // SAFETY: `tcb` is live; two fields.
     unsafe {
-        (*tcb).ipc_prev = e.tail;
+        (*tcb).ipc_prev = tail;
         (*tcb).ipc_next = ptr::null_mut();
-        if e.tail.is_null() {
-            e.head = tcb;
-        } else {
-            (*e.tail).ipc_next = tcb;
-        }
-        e.tail = tcb;
     }
+
+    if tail.is_null() {
+        // SAFETY: `ep` is live; one field.
+        unsafe { (*ep).head = tcb };
+    } else {
+        // SAFETY: a queued thread is live; one field.
+        unsafe { (*tail).ipc_next = tcb };
+    }
+    // SAFETY: as above.
+    unsafe { (*ep).tail = tcb };
 }
 
-fn dequeue(e: &mut Endpoint, tcb: *mut Tcb) {
-    // SAFETY: tcb is in e's queue; its neighbours are live.
+/// Take `tcb` out of `ep`'s queue.
+///
+/// # Safety
+/// `ep` must be a live endpoint and `tcb` in its queue; the threads in the
+/// queue are live.
+unsafe fn dequeue(ep: *mut Endpoint, tcb: *mut Tcb) {
+    // SAFETY: per the caller's guarantee; two fields.
+    let (prev, next) = unsafe { ((*tcb).ipc_prev, (*tcb).ipc_next) };
+
+    if prev.is_null() {
+        // SAFETY: `ep` is live; one field.
+        unsafe { (*ep).head = next };
+    } else {
+        // SAFETY: a queued neighbour is live; one field.
+        unsafe { (*prev).ipc_next = next };
+    }
+    if next.is_null() {
+        // SAFETY: as above.
+        unsafe { (*ep).tail = prev };
+    } else {
+        // SAFETY: as above.
+        unsafe { (*next).ipc_prev = prev };
+    }
+
+    // SAFETY: `tcb` is live; three fields.
     unsafe {
-        let t = &mut *tcb;
-        match t.ipc_prev.is_null() {
-            true => e.head = t.ipc_next,
-            false => (*t.ipc_prev).ipc_next = t.ipc_next,
-        }
-        match t.ipc_next.is_null() {
-            true => e.tail = t.ipc_prev,
-            false => (*t.ipc_next).ipc_prev = t.ipc_prev,
-        }
-        t.ipc_next = ptr::null_mut();
-        t.ipc_prev = ptr::null_mut();
-        t.blocked_on = 0;
+        (*tcb).ipc_next = ptr::null_mut();
+        (*tcb).ipc_prev = ptr::null_mut();
+        (*tcb).blocked_on = 0;
     }
 }

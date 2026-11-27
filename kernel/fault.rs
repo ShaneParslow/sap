@@ -9,12 +9,12 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use sap_abi::{fault, rights, MessageInfo};
+use sap_abi::{MessageInfo, fault, rights};
 
 use crate::cap::Cap;
 use crate::endpoint::{self, Endpoint, Rights};
 use crate::sched;
-use crate::thread::{Tcb, FAULT_SLOT};
+use crate::thread::{FAULT_SLOT, Tcb};
 
 /// A fault waiting to be delivered or answered. `kind` 0 means none.
 #[derive(Clone, Copy, Default)]
@@ -49,6 +49,7 @@ impl Fault {
 /// The root task's TCB, which has no handler to report to.
 static ROOT: AtomicUsize = AtomicUsize::new(0);
 
+/// Record the root task's thread, whose fault ends the boot.
 pub fn set_root(tcb: *mut Tcb) {
     ROOT.store(tcb as usize, Ordering::Relaxed);
 }
@@ -57,30 +58,41 @@ pub fn set_root(tcb: *mut Tcb) {
 /// it if it has none.
 ///
 /// # Safety
-/// `tcb` must be the live, running thread.
+/// `tcb` must be the live, running thread, with no reference to its
+/// registers live.
 pub unsafe fn deliver(tcb: *mut Tcb, f: Fault) {
-    // SAFETY: per the caller's guarantee; the handler capability names a
-    // live endpoint.
-    unsafe {
-        match (*tcb).slots[FAULT_SLOT].cap {
-            Cap::Endpoint { ptr, rights: r, badge } if r as usize & rights::WRITE != 0 => {
-                (*tcb).fault = f;
-                let none = Rights { grant: false, grant_reply: false };
-                endpoint::send(ptr as *mut Endpoint, tcb, badge, none, true, true);
+    // SAFETY: per the caller's guarantee; one field, read by value.
+    let handler = unsafe { (*tcb).slots[FAULT_SLOT].cap };
+    let can_send = |r: u8| r as usize & rights::WRITE != 0;
+
+    match handler {
+        Cap::Endpoint { ptr, rights, badge } if can_send(rights) => {
+            // SAFETY: `tcb` is live; one field.
+            unsafe { (*tcb).fault = f };
+            let none = Rights {
+                grant: false,
+                grant_reply: false,
+            };
+            let ep = ptr as *mut Endpoint;
+            // SAFETY: an endpoint capability names a live endpoint; `tcb` is
+            // the live, running thread with no reference to its registers.
+            unsafe { endpoint::send(ep, tcb, badge, none, true, true) };
+        }
+
+        _ => {
+            crate::warn!(
+                "fault: thread {tcb:p} has no fault handler (kind {}, pc {:#x}, address {:#x}); \
+                 suspending it",
+                f.kind,
+                f.pc,
+                f.address
+            );
+            if tcb as usize == ROOT.load(Ordering::Relaxed) {
+                crate::error!("fault: the root task faulted");
+                crate::arch::shutdown(true);
             }
-            _ => {
-                crate::warn!(
-                    "fault: thread {tcb:p} has no fault handler (kind {}, pc {:#x}, address {:#x}); suspending it",
-                    f.kind,
-                    f.pc,
-                    f.address
-                );
-                if tcb as usize == ROOT.load(Ordering::Relaxed) {
-                    crate::error!("fault: the root task faulted");
-                    crate::arch::shutdown(true);
-                }
-                sched::make_inactive(tcb);
-            }
+            // SAFETY: `tcb` is the live, running thread.
+            unsafe { sched::make_inactive(tcb) };
         }
     }
 }
@@ -91,12 +103,13 @@ pub unsafe fn deliver(tcb: *mut Tcb, f: Fault) {
 /// # Safety
 /// `caller` must be live, waiting for its fault's reply, and on no queue.
 pub unsafe fn answered(caller: *mut Tcb, label: usize) {
-    // SAFETY: per the caller's guarantee.
+    // SAFETY: per the caller's guarantee; two fields.
     unsafe {
         (*caller).fault.take();
         (*caller).state = crate::thread::ThreadState::Inactive;
-        if label == 0 {
-            sched::make_runnable(caller);
-        }
+    }
+    if label == 0 {
+        // SAFETY: live and on no queue (caller's guarantee).
+        unsafe { sched::make_runnable(caller) };
     }
 }

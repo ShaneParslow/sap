@@ -9,6 +9,10 @@
 //!
 //! The waiter queue is threaded through the waiting threads' TCBs, so a
 //! notification is a fixed 32 bytes however many threads wait on it.
+//!
+//! The state is read and written as a whole `State` value through the raw
+//! pointer, and no reference to a notification or a waiting thread is kept
+//! across a call.
 
 use core::ptr;
 
@@ -59,28 +63,42 @@ const _: () = assert!(core::mem::size_of::<Notification>() <= 1 << NOTIFICATION_
 /// # Safety
 /// `ntfn` must be a live notification.
 pub unsafe fn signal(ntfn: *mut Notification, badge: usize) {
-    // SAFETY: per the caller's guarantee; queued and bound TCBs are live.
-    unsafe {
-        let n = &mut *ntfn;
-        let pending = match n.state {
-            State::Idle => badge,
-            State::Active { bits } => bits | badge,
-            State::Waiting { head, .. } => {
-                dequeue(n, head);
+    // SAFETY: per the caller's guarantee; one field, read by value.
+    let state = unsafe { (*ntfn).state };
+    let pending = match state {
+        State::Idle => badge,
+        State::Active { bits } => bits | badge,
+
+        State::Waiting { head, .. } => {
+            // SAFETY: `head` is in the queue of the live `ntfn`.
+            unsafe { dequeue(ntfn, head) };
+            // A waiting thread is blocked, so nothing refers to its
+            // registers.
+            // SAFETY: a queued thread is live; two writes of its registers.
+            unsafe {
                 (*head).context.set_result(BITS, badge);
                 (*head).context.set_result(ERROR, sap_abi::error::OK);
-                sched::make_runnable(head);
-                return;
             }
-        };
-
-        // A bound thread waiting in RECV on an endpoint takes the signal.
-        if !n.bound.is_null() && (*n.bound).state == ThreadState::BlockedOnReceive {
-            n.state = State::Idle;
-            crate::endpoint::wake_bound(n.bound, pending);
-        } else {
-            n.state = State::Active { bits: pending };
+            // SAFETY: live and, dequeued, on no queue.
+            unsafe { sched::make_runnable(head) };
+            return;
         }
+    };
+
+    // A bound thread waiting in RECV on an endpoint takes the signal.
+    // SAFETY: `ntfn` is live; one field.
+    let bound = unsafe { (*ntfn).bound };
+    // SAFETY: a bound thread is live; one field.
+    let receiving = !bound.is_null() && unsafe { (*bound).state } == ThreadState::BlockedOnReceive;
+    if receiving {
+        // SAFETY: `ntfn` is live; one field.
+        unsafe { (*ntfn).state = State::Idle };
+        // SAFETY: the bound thread is live and blocked on receive, so
+        // nothing refers to its registers.
+        unsafe { crate::endpoint::wake_bound(bound, pending) };
+    } else {
+        // SAFETY: `ntfn` is live; one field.
+        unsafe { (*ntfn).state = State::Active { bits: pending } };
     }
 }
 
@@ -89,18 +107,19 @@ pub unsafe fn signal(ntfn: *mut Notification, badge: usize) {
 /// and the bits arrive in its registers when it is woken.
 ///
 /// # Safety
-/// Both must be live.
+/// `ntfn` must be a live notification and `tcb` the live, running thread.
 pub unsafe fn wait(ntfn: *mut Notification, tcb: *mut Tcb) -> Option<usize> {
-    // SAFETY: per the caller's guarantee.
-    unsafe {
-        if let Some(bits) = poll(ntfn) {
-            return Some(bits);
-        }
-
-        sched::block(tcb, ThreadState::BlockedOnNotification, ntfn as usize);
-        enqueue(&mut *ntfn, tcb);
-        None
+    // SAFETY: `ntfn` is live (caller's guarantee).
+    if let Some(bits) = unsafe { poll(ntfn) } {
+        return Some(bits);
     }
+
+    // SAFETY: `tcb` is the live, running thread.
+    unsafe { sched::block(tcb, ThreadState::BlockedOnNotification, ntfn as usize) };
+    // SAFETY: `ntfn` is live with no signal pending (polled above); `tcb`,
+    // just blocked, is on no queue.
+    unsafe { enqueue(ntfn, tcb) };
+    None
 }
 
 /// Take the pending bits without blocking: None if no signal is pending.
@@ -108,15 +127,13 @@ pub unsafe fn wait(ntfn: *mut Notification, tcb: *mut Tcb) -> Option<usize> {
 /// # Safety
 /// `ntfn` must be a live notification.
 pub unsafe fn poll(ntfn: *mut Notification) -> Option<usize> {
-    // SAFETY: per the caller's guarantee.
-    unsafe {
-        let n = &mut *ntfn;
-        let State::Active { bits } = n.state else {
-            return None;
-        };
-        n.state = State::Idle;
-        Some(bits)
-    }
+    // SAFETY: per the caller's guarantee; one field, read by value.
+    let State::Active { bits } = (unsafe { (*ntfn).state }) else {
+        return None;
+    };
+    // SAFETY: as above; one field.
+    unsafe { (*ntfn).state = State::Idle };
+    Some(bits)
 }
 
 /// Take `tcb` off the waiter queue of the notification it is blocked on.
@@ -124,11 +141,10 @@ pub unsafe fn poll(ntfn: *mut Notification) -> Option<usize> {
 /// # Safety
 /// `tcb` must be live and blocked on a live notification.
 pub unsafe fn cancel(tcb: *mut Tcb) {
-    // SAFETY: per the caller's guarantee.
-    unsafe {
-        let n = &mut *((*tcb).blocked_on as *mut Notification);
-        dequeue(n, tcb);
-    }
+    // SAFETY: per the caller's guarantee; one field.
+    let ntfn = unsafe { (*tcb).blocked_on } as *mut Notification;
+    // SAFETY: a thread blocked on a notification is in its queue.
+    unsafe { dequeue(ntfn, tcb) };
 }
 
 /// One step of deleting the last capability to `ntfn` (`cspace::close`):
@@ -138,18 +154,21 @@ pub unsafe fn cancel(tcb: *mut Tcb) {
 /// # Safety
 /// `ntfn` must be a live notification.
 pub unsafe fn wake_first(ntfn: *mut Notification) -> bool {
-    // SAFETY: per the caller's guarantee; queued TCBs are live.
-    unsafe {
-        let n = &mut *ntfn;
-        let State::Waiting { head, .. } = n.state else {
-            return false;
-        };
+    // SAFETY: per the caller's guarantee; one field, read by value.
+    let State::Waiting { head, .. } = (unsafe { (*ntfn).state }) else {
+        return false;
+    };
 
-        dequeue(n, head);
-        (*head).context.restart_syscall();
-        sched::make_runnable(head);
-        matches!(n.state, State::Waiting { .. })
-    }
+    // SAFETY: `head` is in the queue of the live `ntfn`.
+    unsafe { dequeue(ntfn, head) };
+    // A waiting thread is blocked, so nothing refers to its registers.
+    // SAFETY: a queued thread is live; one write of its registers.
+    unsafe { (*head).context.restart_syscall() };
+    // SAFETY: live and, dequeued, on no queue.
+    unsafe { sched::make_runnable(head) };
+
+    // SAFETY: `ntfn` is live; one field.
+    matches!(unsafe { (*ntfn).state }, State::Waiting { .. })
 }
 
 /// The last capability to `ntfn` is gone, and nothing waits on it
@@ -158,16 +177,19 @@ pub unsafe fn wake_first(ntfn: *mut Notification) -> bool {
 /// # Safety
 /// `ntfn` must be a live notification.
 pub unsafe fn finalise(ntfn: *mut Notification) {
-    // SAFETY: per the caller's guarantee; a bound TCB is live.
-    unsafe {
-        let n = &mut *ntfn;
-        debug_assert!(!matches!(n.state, State::Waiting { .. }));
-        n.state = State::Idle;
+    // SAFETY: per the caller's guarantee; one field.
+    let state = unsafe { (*ntfn).state };
+    debug_assert!(!matches!(state, State::Waiting { .. }));
+    // SAFETY: as above.
+    unsafe { (*ntfn).state = State::Idle };
 
-        if !n.bound.is_null() {
-            (*n.bound).bound_notification = ptr::null_mut();
-            n.bound = ptr::null_mut();
-        }
+    // SAFETY: as above.
+    let bound = unsafe { (*ntfn).bound };
+    if !bound.is_null() {
+        // SAFETY: a bound thread is live; one field.
+        unsafe { (*bound).bound_notification = ptr::null_mut() };
+        // SAFETY: `ntfn` is live; one field.
+        unsafe { (*ntfn).bound = ptr::null_mut() };
     }
 }
 
@@ -192,12 +214,11 @@ pub(crate) mod audit {
     /// # Safety
     /// `ntfn` must be a live notification.
     pub unsafe fn notification(ntfn: *mut Notification, ledger: &mut Ledger) {
-        // SAFETY: per the caller's guarantee.
-        let n = unsafe { &*ntfn };
+        // SAFETY: per the caller's guarantee; two fields, read by value.
+        let (state, bound) = unsafe { ((*ntfn).state, (*ntfn).bound) };
         let at = "audit: notification";
 
-        if !n.bound.is_null() {
-            let bound = n.bound;
+        if !bound.is_null() {
             let live = ledger
                 .live(Identity::at(bound as usize, object::TCB))
                 .is_some();
@@ -213,7 +234,7 @@ pub(crate) mod audit {
             );
         }
 
-        let State::Waiting { head, tail } = n.state else {
+        let State::Waiting { head, tail } = state else {
             return;
         };
         assert!(!head.is_null(), "{at} {ntfn:p} is waited on by nobody");
@@ -227,19 +248,26 @@ pub(crate) mod audit {
             };
             ledger.entries()[index].waits += 1;
 
-            // SAFETY: a live thread.
-            let t = unsafe { &*thread };
-            let waiting = t.state == ThreadState::BlockedOnNotification;
+            // SAFETY: a live thread (checked above); fields read by value.
+            let (t_state, blocked_on, prev, next) = unsafe {
+                (
+                    (*thread).state,
+                    (*thread).blocked_on,
+                    (*thread).ipc_prev,
+                    (*thread).ipc_next,
+                )
+            };
+            let waiting = t_state == ThreadState::BlockedOnNotification;
             assert!(
                 waiting,
                 "{at} {ntfn:p} queues {thread:p}, which isn't waiting"
             );
             assert!(
-                t.blocked_on == ntfn as usize,
+                blocked_on == ntfn as usize,
                 "{at} {ntfn:p} queues {thread:p}, blocked elsewhere"
             );
             assert!(
-                t.ipc_prev == previous,
+                prev == previous,
                 "{at} {ntfn:p}: {thread:p} doesn't link back"
             );
 
@@ -249,64 +277,83 @@ pub(crate) mod audit {
                 "{at} {ntfn:p}'s queue is a cycle or too long"
             );
             previous = thread;
-            thread = t.ipc_next;
+            thread = next;
         }
         assert!(tail == previous, "{at} {ntfn:p}'s tail is wrong");
     }
 }
 
-/// Put `tcb` last in `n`'s waiter queue (`n` has no pending signals).
+/// Put `tcb` last in `ntfn`'s waiter queue.
 ///
 /// # Safety
-/// `tcb` must be live and on no queue; queued TCBs are live.
-unsafe fn enqueue(n: &mut Notification, tcb: *mut Tcb) {
-    // SAFETY: per the caller's guarantee.
-    unsafe {
-        (*tcb).ipc_next = ptr::null_mut();
-        n.state = match n.state {
-            State::Waiting { head, tail } => {
+/// `ntfn` must be a live notification with no signals pending, and `tcb` a
+/// live TCB on no queue; the threads in the queue are live.
+unsafe fn enqueue(ntfn: *mut Notification, tcb: *mut Tcb) {
+    // SAFETY: `tcb` is live (caller's guarantee); one field.
+    unsafe { (*tcb).ipc_next = ptr::null_mut() };
+
+    // SAFETY: `ntfn` is live; one field, read by value.
+    let state = unsafe { (*ntfn).state };
+    let state = match state {
+        State::Waiting { head, tail } => {
+            // SAFETY: `tcb` and the queued `tail` are live; one field each.
+            unsafe {
                 (*tcb).ipc_prev = tail;
                 (*tail).ipc_next = tcb;
-                State::Waiting { head, tail: tcb }
             }
+            State::Waiting { head, tail: tcb }
+        }
 
-            _ => {
-                (*tcb).ipc_prev = ptr::null_mut();
-                State::Waiting {
-                    head: tcb,
-                    tail: tcb,
-                }
+        _ => {
+            // SAFETY: `tcb` is live; one field.
+            unsafe { (*tcb).ipc_prev = ptr::null_mut() };
+            State::Waiting {
+                head: tcb,
+                tail: tcb,
             }
-        };
-    }
+        }
+    };
+    // SAFETY: `ntfn` is live; one field.
+    unsafe { (*ntfn).state = state };
 }
 
-/// Take `tcb` out of `n`'s waiter queue.
+/// Take `tcb` out of `ntfn`'s waiter queue.
 ///
 /// # Safety
-/// `tcb` must be in `n`'s queue; queued TCBs are live.
-unsafe fn dequeue(n: &mut Notification, tcb: *mut Tcb) {
-    let State::Waiting { mut head, mut tail } = n.state else {
+/// `ntfn` must be a live notification and `tcb` in its queue; the threads
+/// in the queue are live.
+unsafe fn dequeue(ntfn: *mut Notification, tcb: *mut Tcb) {
+    // SAFETY: `ntfn` is live (caller's guarantee); one field, by value.
+    let State::Waiting { mut head, mut tail } = (unsafe { (*ntfn).state }) else {
         unreachable!("dequeue from a notification nobody waits on");
     };
-    // SAFETY: tcb is in n's queue (caller's guarantee); neighbours are live.
-    unsafe {
-        let t = &mut *tcb;
-        match t.ipc_prev.is_null() {
-            true => head = t.ipc_next,
-            false => (*t.ipc_prev).ipc_next = t.ipc_next,
-        }
-        match t.ipc_next.is_null() {
-            true => tail = t.ipc_prev,
-            false => (*t.ipc_next).ipc_prev = t.ipc_prev,
-        }
-        t.ipc_next = ptr::null_mut();
-        t.ipc_prev = ptr::null_mut();
-        t.blocked_on = 0;
+    // SAFETY: `tcb` is live; two fields, read by value.
+    let (prev, next) = unsafe { ((*tcb).ipc_prev, (*tcb).ipc_next) };
+
+    if prev.is_null() {
+        head = next;
+    } else {
+        // SAFETY: a queued neighbour is live; one field.
+        unsafe { (*prev).ipc_next = next };
+    }
+    if next.is_null() {
+        tail = prev;
+    } else {
+        // SAFETY: as above.
+        unsafe { (*next).ipc_prev = prev };
     }
 
-    n.state = match head.is_null() {
+    // SAFETY: `tcb` is live; three fields.
+    unsafe {
+        (*tcb).ipc_next = ptr::null_mut();
+        (*tcb).ipc_prev = ptr::null_mut();
+        (*tcb).blocked_on = 0;
+    }
+
+    let state = match head.is_null() {
         true => State::Idle,
         false => State::Waiting { head, tail },
     };
+    // SAFETY: `ntfn` is live; one field.
+    unsafe { (*ntfn).state = state };
 }
