@@ -522,7 +522,7 @@ unsafe fn step(z: *mut Slot, h: *mut Slot, may_absorb: bool) -> Step {
         let cap = (*current).cap;
         match cap {
             Cap::Null => {
-                set_remaining(z, index);
+                set_remaining(z, empty_run(&me, z, h, index));
                 Step::Head(h)
             }
 
@@ -565,6 +565,33 @@ unsafe fn step(z: *mut Slot, h: *mut Slot, may_absorb: bool) -> Step {
             }
         }
     }
+}
+
+/// The most empty slots one step passes: each costs little, so a run of
+/// them shares a step (and its preemption point).
+const EMPTY_RUN: usize = 32;
+
+/// Where a step that found slot `index` of `me`'s container empty leaves
+/// `remaining`: below the run of empty slots from `index` down, at most
+/// `EMPTY_RUN` long, stopping at the zombie's own slot and the deletion's
+/// head, which the next step looks at as usual.
+///
+/// # Safety
+/// `me` must be the zombie in `z`; `h` the deletion's head.
+unsafe fn empty_run(me: &Zombie, z: *mut Slot, h: *mut Slot, index: usize) -> usize {
+    let low = (z == me.container.base) as usize;
+    let stop = index.saturating_sub(EMPTY_RUN - 1).max(low);
+    let mut next = index;
+    while next > stop {
+        let below = me.container.slot(next - 1);
+        // SAFETY: a slot of a live container.
+        let empty = unsafe { (*below).cap.is_null() };
+        if below == z || below == h || !empty {
+            break;
+        }
+        next -= 1;
+    }
+    next
 }
 
 /// Absorb the paused deletion whose top is in `current` (in the container
