@@ -17,7 +17,7 @@
 # can be repeated after the tree has moved on.
 #
 # Start long runs as a tracked background task, not with `&` inside
-# another command: a sandboxed command's children die with it.
+# another command: a child started with `&` may die with its command.
 #
 # The watchdog ends the run early, so a hung run wastes minutes, not hours:
 # - idle: QEMU used under 5% of a CPU for SAP_IDLE seconds (default 30). A
