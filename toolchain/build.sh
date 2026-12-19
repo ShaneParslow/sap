@@ -7,8 +7,11 @@
 # Everything goes to toolchain/out/, which git ignores. With no arguments,
 # builds the CHERI toolchain: llvm, qemu and opensbi, in that order.
 #
-# Needs cmake, ninja, clang, lld, python and dtc from the host; xfel needs
-# a C compiler, pkg-config and libusb.
+# Needs cmake, ninja, clang, lld, python and dtc from the host; qemu needs
+# pkg-config, glib and pixman; xfel needs a C compiler, pkg-config and
+# libusb. The dev shell in flake.nix has all of them: run this from
+# `nix develop --profile .nix/dev`, so the libraries the tools link against
+# stay GC roots.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -54,6 +57,19 @@ build_qemu() {
     --target-list=riscv64y-softmmu \
     --disable-werror --disable-docs)
   make -C "$out/qemu-build" -j"$jobs" install
+
+  # Under Nix, the libraries are found only through the rpaths the dev
+  # shell gives each link (flake.nix), and QEMU's bundled meson strips
+  # them on install (nixpkgs patches its own meson not to). Put each
+  # program's rpath back from its copy in the build tree.
+  if [ -n "${IN_NIX_SHELL:-}" ]; then
+    local installed built
+    for installed in "$out"/qemu/bin/*; do
+      built=$(find "$out/qemu-build" -type f -name "$(basename "$installed")" | head -n 1)
+      [ -n "$built" ] && file -b "$built" | grep -q '^ELF' || continue
+      patchelf --set-rpath "$(patchelf --print-rpath "$built")" "$installed"
+    done
+  fi
 }
 
 build_opensbi() {

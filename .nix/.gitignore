@@ -1,0 +1,4 @@
+# The dev shell profile (flake.nix) lives here: GC roots for what the
+# shell built. Nothing but this file is tracked.
+*
+!.gitignore
