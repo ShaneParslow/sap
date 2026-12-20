@@ -1,0 +1,6 @@
+{
+    "search.exclude": {
+        "toolchain/": true,
+        "**/*.code-search": true
+    }
+}
