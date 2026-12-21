@@ -1,9 +1,15 @@
 //! Closing: deleting the last capability to an endpoint or notification
 //! while threads still wait on it, waking one waiter per step.
 
+use super::Slot;
+use super::delete::remove;
+use crate::cap::Cap;
+use crate::preempt::{self, Preempted};
+use crate::{endpoint, notification};
+
 /// Whether threads can wait on the object `cap` names: an endpoint or a
 /// notification.
-fn can_wait_on(cap: Cap) -> bool {
+pub(super) fn can_wait_on(cap: Cap) -> bool {
     matches!(cap, Cap::Endpoint { .. } | Cap::Notification { .. })
 }
 
@@ -13,7 +19,7 @@ fn can_wait_on(cap: Cap) -> bool {
 /// # Safety
 /// `slot` must hold the last capability to an endpoint or notification, or
 /// a closing capability.
-unsafe fn close(slot: *mut Slot) -> Result<(), Preempted> {
+pub(super) unsafe fn close(slot: *mut Slot) -> Result<(), Preempted> {
     loop {
         // SAFETY: per the caller's guarantee; until it is empty the slot
         // still holds that capability or a closing one.
@@ -38,7 +44,7 @@ unsafe fn close(slot: *mut Slot) -> Result<(), Preempted> {
 ///
 /// # Safety
 /// As for `close`.
-unsafe fn close_step(slot: *mut Slot) -> bool {
+pub(super) unsafe fn close_step(slot: *mut Slot) -> bool {
     // SAFETY: `slot` is live (caller's guarantee).
     let object = unsafe { (*slot).cap }.named();
     let (notification, ptr, still_waiting) = match object {

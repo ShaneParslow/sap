@@ -2,7 +2,8 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use sap_rt::abi::{BootInfo, error, object, reg, rights};
+use sap_rt::abi::root_task::BootInfo;
+use sap_rt::abi::{error, object, reg, rights};
 use sap_rt::{notification, println, sys, tcb};
 
 use crate::support::{

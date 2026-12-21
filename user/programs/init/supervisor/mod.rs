@@ -41,13 +41,14 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use capnp::message::{Builder, SingleSegmentAllocator};
-use sap_interfaces::memory_capnp::{ROOT_ACCOUNT, ROOT_CONTROL};
 use sap_interfaces::component_capnp::limits;
-use sap_interfaces::supervisor_capnp::{component, composition, route, OnEnd};
+use sap_interfaces::memory_capnp::{ROOT_ACCOUNT, ROOT_CONTROL};
+use sap_interfaces::supervisor_capnp::{OnEnd, component, composition, route};
 use sap_interfaces::words;
 use sap_loader::{self as loader, Give, Launch, Parent, Slots};
 use sap_process::parent;
-use sap_rt::abi::{fault, init_slot, object, rights, MAX_EXTRA_CAPS};
+use sap_rt::abi::message::MAX_EXTRA_CAPS;
+use sap_rt::abi::{fault, object, rights, root_task};
 use sap_rt::cnode::SlotRef;
 use sap_rt::endpoint::Give as Send;
 use sap_rt::sys::time;
@@ -84,7 +85,7 @@ pub const GROUPS: &[&str] = &["ram"];
 const CLIENT_RIGHTS: usize = rights::WRITE | rights::GRANT | rights::GRANT_REPLY;
 
 fn slot(i: usize) -> SlotRef {
-    SlotRef::new(init_slot::CNODE, i)
+    SlotRef::new(root_task::slot::CNODE, i)
 }
 
 fn new_slot() -> usize {
@@ -135,7 +136,11 @@ enum Memory {
     Untyped(usize),
     /// A memory account: its own capability and its control,
     /// and the chunk the instance is built from.
-    Account { account: usize, control: usize, chunk: usize },
+    Account {
+        account: usize,
+        control: usize,
+        chunk: usize,
+    },
 }
 
 /// How an instance ended for good: the schema's `End`.
@@ -218,7 +223,8 @@ pub struct Supervisor {
 
 impl Supervisor {
     pub fn new(endpoint: usize, pool: usize, parent: Parent) -> Self {
-        let window = slots::alloc_range(MAX_EXTRA_CAPS).expect("init: slots for the receive window");
+        let window =
+            slots::alloc_range(MAX_EXTRA_CAPS).expect("init: slots for the receive window");
         Self {
             endpoint,
             window,
@@ -244,7 +250,10 @@ impl Supervisor {
     }
 
     fn held(&self, name: &str) -> Option<usize> {
-        self.held.iter().find(|(n, _)| n == name).map(|&(_, cap)| cap)
+        self.held
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|&(_, cap)| cap)
     }
 
     /// Hold `caps` as group `name`, for routes to give together.
@@ -254,11 +263,16 @@ impl Supervisor {
     }
 
     fn group(&self, name: &str) -> Option<&[usize]> {
-        self.groups.iter().find(|(n, _)| *n == name).map(|(_, caps)| &caps[..])
+        self.groups
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, caps)| &caps[..])
     }
 
     fn export(&self, component: &str, name: &str) -> Option<usize> {
-        self.exports.iter().position(|e| e.endpoint != 0 && e.component == component && e.name == name)
+        self.exports
+            .iter()
+            .position(|e| e.endpoint != 0 && e.component == component && e.name == name)
     }
 
     fn running(&self, index: usize) -> bool {
@@ -269,8 +283,13 @@ impl Supervisor {
     pub fn fresh_reply(&mut self) -> usize {
         self.spare_replies.pop().unwrap_or_else(|| {
             let at = new_slot();
-            let root = SlotRef { root: init_slot::CNODE, index: 0, depth: 0 };
-            untyped::retype(self.parent.untyped, object::REPLY, 0, root, at, 1).expect("init: reply object");
+            let root = SlotRef {
+                root: root_task::slot::CNODE,
+                index: 0,
+                depth: 0,
+            };
+            untyped::retype(self.parent.untyped, object::REPLY, 0, root, at, 1)
+                .expect("init: reply object");
             at
         })
     }
@@ -298,15 +317,31 @@ impl Supervisor {
         let exports = component.get_exports().map_err(bad)?;
         for export in exports {
             let name = text(export.get_name())?;
-            if self.export(owner, name).is_some() || exports.iter().filter(|e| text(e.get_name()) == Ok(name)).count() > 1 {
+            if self.export(owner, name).is_some()
+                || exports
+                    .iter()
+                    .filter(|e| text(e.get_name()) == Ok(name))
+                    .count()
+                    > 1
+            {
                 return Err(StartError::BadComponent);
             }
         }
         for export in exports {
             let endpoint = new_slot();
-            let root = SlotRef { root: init_slot::CNODE, index: 0, depth: 0 };
-            untyped::retype(self.parent.untyped, object::ENDPOINT, 0, root, endpoint, 1).expect("init: an export's endpoint");
-            self.exports.push(Export { component: owner.into(), name: text(export.get_name())?.into(), endpoint, interface: export.get_interface() });
+            let root = SlotRef {
+                root: root_task::slot::CNODE,
+                index: 0,
+                depth: 0,
+            };
+            untyped::retype(self.parent.untyped, object::ENDPOINT, 0, root, endpoint, 1)
+                .expect("init: an export's endpoint");
+            self.exports.push(Export {
+                component: owner.into(),
+                name: text(export.get_name())?.into(),
+                endpoint,
+                interface: export.get_interface(),
+            });
         }
         Ok(())
     }
@@ -323,11 +358,17 @@ impl Supervisor {
         // knows its capabilities by these badges.
         if composition.has_accounts() {
             let accounts = composition.get_accounts().map_err(bad)?;
-            let export = self.export(text(accounts.get_component())?, text(accounts.get_name())?).ok_or(StartError::BadComponent)?;
+            let export = self
+                .export(text(accounts.get_component())?, text(accounts.get_name())?)
+                .ok_or(StartError::BadComponent)?;
             let (account, control) = (new_slot(), new_slot());
             let endpoint = slot(self.exports[export].endpoint);
-            slot(account).mint_from(endpoint, CLIENT_RIGHTS, ROOT_ACCOUNT as usize).expect("init: badge");
-            slot(control).mint_from(endpoint, rights::WRITE, ROOT_CONTROL as usize).expect("init: badge");
+            slot(account)
+                .mint_from(endpoint, CLIENT_RIGHTS, ROOT_ACCOUNT as usize)
+                .expect("init: badge");
+            slot(control)
+                .mint_from(endpoint, rights::WRITE, ROOT_CONTROL as usize)
+                .expect("init: badge");
             self.account = Some((account, control));
         }
         for component in components {
@@ -340,28 +381,59 @@ impl Supervisor {
     fn new_account(parent: usize, limits: limits::Reader) -> Result<Memory, StartError> {
         let terms = account_terms(limits)?;
         let caps = slots::alloc_range(2).expect("init: out of slots");
-        if account::child(parent, terms.get_reservation(), terms.get_limit(), init_slot::CNODE, caps).is_err() {
+        if account::child(
+            parent,
+            terms.get_reservation(),
+            terms.get_limit(),
+            root_task::slot::CNODE,
+            caps,
+        )
+        .is_err()
+        {
             slots::free_range(caps, 2);
             return Err(StartError::OverLimit);
         }
-        Ok(Memory::Account { account: caps, control: caps + 1, chunk: new_slot() })
+        Ok(Memory::Account {
+            account: caps,
+            control: caps + 1,
+            chunk: new_slot(),
+        })
     }
 
     /// The memory an instance with `limits` is built from: untyped, or an
     /// account of the supervisor's (whose chunk `launch` takes).
     fn memory(&self, limits: limits::Reader) -> Result<Memory, StartError> {
-        match limits.get_memory().which().map_err(|_| StartError::BadComponent)? {
+        match limits
+            .get_memory()
+            .which()
+            .map_err(|_| StartError::BadComponent)?
+        {
             limits::memory::Untyped(_) => {
                 let terms = untyped_terms(limits)?;
                 let memory = new_slot();
-                let root = SlotRef { root: init_slot::CNODE, index: 0, depth: 0 };
-                if untyped::retype(self.pool, object::UNTYPED, terms.get_bits() as usize, root, memory, 1).is_err() {
+                let root = SlotRef {
+                    root: root_task::slot::CNODE,
+                    index: 0,
+                    depth: 0,
+                };
+                if untyped::retype(
+                    self.pool,
+                    object::UNTYPED,
+                    terms.get_bits() as usize,
+                    root,
+                    memory,
+                    1,
+                )
+                .is_err()
+                {
                     slots::free(memory);
                     return Err(StartError::OverLimit);
                 }
                 Ok(Memory::Untyped(memory))
             }
-            limits::memory::Account(_) => Self::new_account(self.account.ok_or(StartError::BadComponent)?.0, limits),
+            limits::memory::Account(_) => {
+                Self::new_account(self.account.ok_or(StartError::BadComponent)?.0, limits)
+            }
         }
     }
 
@@ -369,7 +441,11 @@ impl Supervisor {
     fn end_memory(memory: &Memory) {
         match *memory {
             Memory::Untyped(memory) => drop_original(memory),
-            Memory::Account { account, control, chunk } => {
+            Memory::Account {
+                account,
+                control,
+                chunk,
+            } => {
                 if let Err(error) = sap_rt::account::destroy(control) {
                     println!("init: ending an account failed: {error:?}");
                 }
@@ -383,12 +459,25 @@ impl Supervisor {
     /// Make an instance at `index` of `component`, named `name`, in
     /// `memory`, a member of runtime composition `composed` if any, and
     /// start it.
-    fn create(&mut self, index: usize, name: String, component: component::Reader, memory: Memory, composed: Option<usize>) -> Result<(), StartError> {
-        let on_end = component.get_on_end().map_err(|_| StartError::BadComponent)?;
+    fn create(
+        &mut self,
+        index: usize,
+        name: String,
+        component: component::Reader,
+        memory: Memory,
+        composed: Option<usize>,
+    ) -> Result<(), StartError> {
+        let on_end = component
+            .get_on_end()
+            .map_err(|_| StartError::BadComponent)?;
         let (parent_cap, api) = (new_slot(), new_slot());
         let ep = slot(self.endpoint);
-        slot(parent_cap).mint_from(ep, rights::WRITE | rights::GRANT, INSTANCE_BADGE + index).expect("init: badge");
-        slot(api).mint_from(ep, CLIENT_RIGHTS, API_BADGE + index).expect("init: badge");
+        slot(parent_cap)
+            .mint_from(ep, rights::WRITE | rights::GRANT, INSTANCE_BADGE + index)
+            .expect("init: badge");
+        slot(api)
+            .mint_from(ep, CLIENT_RIGHTS, API_BADGE + index)
+            .expect("init: badge");
         let objects = slots::alloc_range(OBJECT_SLOTS).expect("init: slots for an instance");
         let kept = match keep(component) {
             Ok(kept) => kept,
@@ -401,7 +490,18 @@ impl Supervisor {
                 return Err(error);
             }
         };
-        let instance = Instance { name, component: kept, memory, objects, parent_cap, api, on_end, started: time(), rapid: 0, composed };
+        let instance = Instance {
+            name,
+            component: kept,
+            memory,
+            objects,
+            parent_cap,
+            api,
+            on_end,
+            started: time(),
+            rapid: 0,
+            composed,
+        };
         if let Err(error) = self.launch(component, &instance) {
             self.destroy(instance);
             return Err(error);
@@ -413,7 +513,11 @@ impl Supervisor {
     fn start(&mut self, component: component::Reader) -> Result<(), StartError> {
         let bad = |_| StartError::BadComponent;
         let name: String = text(component.get_name())?.into();
-        if component.get_on_end().map_err(|_| StartError::BadComponent)? == OnEnd::Restart {
+        if component
+            .get_on_end()
+            .map_err(|_| StartError::BadComponent)?
+            == OnEnd::Restart
+        {
             // A moved capability would be gone for the next instance.
             for route in component.get_imports().map_err(bad)? {
                 if let Ok(route::Held(Ok(held))) = route.which()
@@ -423,17 +527,29 @@ impl Supervisor {
                 }
             }
         }
-        let index = self.instances.iter().position(Option::is_none).ok_or(StartError::Full)?;
+        let index = self
+            .instances
+            .iter()
+            .position(Option::is_none)
+            .ok_or(StartError::Full)?;
         let memory = self.memory(component.get_limits().map_err(bad)?)?;
         self.create(index, name, component, memory, None)
     }
 
     /// Build and start a process of `component` for `instance`, from its
     /// memory, with its parent capability.
-    fn launch(&mut self, component: component::Reader, instance: &Instance) -> Result<(), StartError> {
+    fn launch(
+        &mut self,
+        component: component::Reader,
+        instance: &Instance,
+    ) -> Result<(), StartError> {
         let bad = |_| StartError::BadComponent;
         let name = &instance.name;
-        let hash: [u8; 32] = component.get_program().map_err(bad)?.try_into().map_err(|_| StartError::BadComponent)?;
+        let hash: [u8; 32] = component
+            .get_program()
+            .map_err(bad)?
+            .try_into()
+            .map_err(|_| StartError::BadComponent)?;
         let image = pack::find(&pack::Hash(hash)).ok_or(StartError::NoSuchProgram)?;
         // The kernel holds priorities to init's own maximum.
         let limits = component.get_limits().map_err(bad)?;
@@ -454,9 +570,14 @@ impl Supervisor {
                     let held = held.map_err(bad)?;
                     let name = text(held.get_name())?;
                     match self.group(name) {
-                        Some(group) if i + 1 == routes.len() as usize && !held.get_move() => Source::Group(group.to_vec()),
+                        Some(group) if i + 1 == routes.len() as usize && !held.get_move() => {
+                            Source::Group(group.to_vec())
+                        }
                         Some(_) => return Err(StartError::BadComponent),
-                        None => Source::Held(self.held(name).ok_or(StartError::BadComponent)?, held.get_move()),
+                        None => Source::Held(
+                            self.held(name).ok_or(StartError::BadComponent)?,
+                            held.get_move(),
+                        ),
                     }
                 }
                 route::Client(to) => {
@@ -467,7 +588,9 @@ impl Supervisor {
                     let export = match instance.composed {
                         Some(c) => match self.member_export(c, component, export) {
                             Some(e) => Some(e),
-                            None if self.caller_imports(c, component, export)? => self.export(component, export),
+                            None if self.caller_imports(c, component, export)? => {
+                                self.export(component, export)
+                            }
                             None => None,
                         },
                         None => self.export(component, export),
@@ -480,9 +603,17 @@ impl Supervisor {
                     }
                     Source::Client(export)
                 }
-                route::Serve(export) => Source::Copy(self.exports[self.export(name, text(export)?).ok_or(StartError::BadComponent)?].endpoint),
+                route::Serve(export) => Source::Copy(
+                    self.exports[self
+                        .export(name, text(export)?)
+                        .ok_or(StartError::BadComponent)?]
+                    .endpoint,
+                ),
                 route::Passed(i) => {
-                    let passed = instance.composed.and_then(|c| self.composed[c].as_ref()).map_or(&[][..], |c| &c.passed[..]);
+                    let passed = instance
+                        .composed
+                        .and_then(|c| self.composed[c].as_ref())
+                        .map_or(&[][..], |c| &c.passed[..]);
                     Source::Copy(*passed.get(i as usize).ok_or(StartError::BadComponent)?)
                 }
                 route::Supervisor(()) => Source::Copy(instance.api),
@@ -495,7 +626,8 @@ impl Supervisor {
             Memory::Untyped(memory) => (memory, untyped_terms(limits)?.get_spare_bits(), None),
             Memory::Account { account, chunk, .. } => {
                 let bits = account_terms(limits)?.get_process_bits();
-                sap_rt::account::allocate(account, bits, init_slot::CNODE, chunk).map_err(|_| StartError::OverLimit)?;
+                sap_rt::account::allocate(account, bits, root_task::slot::CNODE, chunk)
+                    .map_err(|_| StartError::OverLimit)?;
                 (chunk, 0, Some(account))
             }
         };
@@ -532,8 +664,14 @@ impl Supervisor {
             imports: &imports,
             bootstrap,
         };
-        let parent = Parent { untyped, ..self.parent };
-        let mut slots = Slots { next: instance.objects, end: instance.objects + OBJECT_SLOTS };
+        let parent = Parent {
+            untyped,
+            ..self.parent
+        };
+        let mut slots = Slots {
+            next: instance.objects,
+            end: instance.objects + OBJECT_SLOTS,
+        };
         let started = loader::load(image, &parent, &mut slots, &launch).and_then(|p| {
             tcb::set_fault_handler(p.tcb, Some(instance.parent_cap))?;
             Ok(p.start()?)
@@ -547,7 +685,8 @@ impl Supervisor {
         if started.is_err() {
             return Err(StartError::LoadFailed);
         }
-        self.clients.extend(clients.into_iter().map(|(_, client)| client));
+        self.clients
+            .extend(clients.into_iter().map(|(_, client)| client));
         match limits.get_memory().which() {
             Ok(limits::memory::Account(Ok(terms))) => println!(
                 "init: started {} ({} KiB image; account of {} KiB reserved, {} KiB limit)",
@@ -556,7 +695,11 @@ impl Supervisor {
                 terms.get_reservation() >> 10,
                 terms.get_limit() >> 10
             ),
-            _ => println!("init: started {} ({} KiB image, in untyped memory from the pool)", name, image.len() / 1024),
+            _ => println!(
+                "init: started {} ({} KiB image, in untyped memory from the pool)",
+                name,
+                image.len() / 1024
+            ),
         }
         Ok(())
     }
@@ -566,8 +709,17 @@ impl Supervisor {
     fn client_cap(&mut self, export: usize, component: &str) -> (usize, Client) {
         let (cap, badge) = (new_slot(), self.next_badge);
         self.next_badge += 1;
-        slot(cap).mint_from(slot(self.exports[export].endpoint), CLIENT_RIGHTS, badge).expect("init: badge");
-        (cap, Client { badge, export, component: component.into() })
+        slot(cap)
+            .mint_from(slot(self.exports[export].endpoint), CLIENT_RIGHTS, badge)
+            .expect("init: badge");
+        (
+            cap,
+            Client {
+                badge,
+                export,
+                component: component.into(),
+            },
+        )
     }
 
     /// Destroy everything instance `instance` was built from, keeping its
@@ -581,7 +733,12 @@ impl Supervisor {
             Memory::Account { control, .. } => {
                 account::revoke(control).map_err(|_| StartError::OverLimit)?;
                 let limit = with_component(&instance.component, |component| {
-                    Ok(account_terms(component.get_limits().map_err(|_| StartError::BadComponent)?)?.get_limit())
+                    Ok(account_terms(
+                        component
+                            .get_limits()
+                            .map_err(|_| StartError::BadComponent)?,
+                    )?
+                    .get_limit())
                 })?;
                 account::set_limit(control, limit).map_err(|_| StartError::OverLimit)?;
             }
@@ -604,9 +761,15 @@ impl Supervisor {
     fn restart(&mut self, index: usize, end: End) {
         // What it started goes with it: its account's children do.
         self.stop_started_by(index);
-        let mut instance = self.instances[index].take().expect("init: no such instance");
+        let mut instance = self.instances[index]
+            .take()
+            .expect("init: no such instance");
         let now = time();
-        instance.rapid = if now - instance.started < self.parent.timer_hz { instance.rapid + 1 } else { 0 };
+        instance.rapid = if now - instance.started < self.parent.timer_hz {
+            instance.rapid + 1
+        } else {
+            0
+        };
         if instance.rapid > MAX_RAPID {
             println!("init: {} keeps failing; not restarting it", instance.name);
             self.instances[index] = Some(instance);
@@ -643,12 +806,20 @@ impl Supervisor {
     /// the instance's end says so or it was the last member running.
     fn finish(&mut self, index: usize, end: End) {
         self.stop_started_by(index);
-        let Some(instance) = self.instances[index].take() else { return };
+        let Some(instance) = self.instances[index].take() else {
+            return;
+        };
         let (composed, ends_it) = (instance.composed, instance.on_end == OnEnd::EndComposition);
         self.destroy(instance);
         if let Some(c) = composed {
-            let running = self.instances.iter().flatten().any(|i| i.composed == Some(c));
-            let pending = self.composed[c].as_ref().is_some_and(|c| !c.pending.is_empty());
+            let running = self
+                .instances
+                .iter()
+                .flatten()
+                .any(|i| i.composed == Some(c));
+            let pending = self.composed[c]
+                .as_ref()
+                .is_some_and(|c| !c.pending.is_empty());
             if ends_it || (!running && !pending) {
                 self.end_composed(c, end, true);
             }
@@ -672,19 +843,41 @@ impl Supervisor {
     /// instance, and restarts it if it failed and its component says so;
     /// `CLIENT` asks about a client of its exports), on the Supervisor interface, or
     /// on a handle.
-    pub fn handle(&mut self, badge: usize, label: usize, words: &[usize], caps: usize, reply: usize) -> Option<Answer> {
+    pub fn handle(
+        &mut self,
+        badge: usize,
+        label: usize,
+        words: &[usize],
+        caps: usize,
+        reply: usize,
+    ) -> Option<Answer> {
         let index = badge & 0xff;
         if index >= MAX_INSTANCES {
             return None;
         }
         match badge & !0xff {
             INSTANCE_BADGE if self.running(index) => {}
-            API_BADGE if self.running(index) => return Some(self.serve_api(index, label, words, caps)),
-            HANDLE_BADGE if index < MAX_COMPOSED && self.composed[index].is_some() => return Some(self.serve_handle(index, label, reply)),
-            COMPOSED_BADGE if index < MAX_COMPOSED && self.composed[index].as_ref().is_some_and(|c| c.ended.is_none()) => {
-                return Some(self.serve_compositions(compose::Scope::Composed(index), label, words));
+            API_BADGE if self.running(index) => {
+                return Some(self.serve_api(index, label, words, caps));
             }
-            COMPOSITIONS_BADGE if badge == COMPOSITIONS_BADGE => return Some(self.serve_compositions(compose::Scope::Root, label, words)),
+            HANDLE_BADGE if index < MAX_COMPOSED && self.composed[index].is_some() => {
+                return Some(self.serve_handle(index, label, reply));
+            }
+            COMPOSED_BADGE
+                if index < MAX_COMPOSED
+                    && self.composed[index]
+                        .as_ref()
+                        .is_some_and(|c| c.ended.is_none()) =>
+            {
+                return Some(self.serve_compositions(
+                    compose::Scope::Composed(index),
+                    label,
+                    words,
+                ));
+            }
+            COMPOSITIONS_BADGE if badge == COMPOSITIONS_BADGE => {
+                return Some(self.serve_compositions(compose::Scope::Root, label, words));
+            }
             _ => return None,
         }
         let (success, end) = match label {
@@ -701,7 +894,12 @@ impl Supervisor {
             }
             fault::VM | fault::USER_EXCEPTION if words.len() >= fault::LENGTH => {
                 let name = &self.instances[index].as_ref().unwrap().name;
-                println!("init: {name} faulted at pc {:#x}, address {:#x}, cause {}", words[fault::PC], words[fault::ADDRESS], words[fault::CAUSE]);
+                println!(
+                    "init: {name} faulted at pc {:#x}, address {:#x}, cause {}",
+                    words[fault::PC],
+                    words[fault::ADDRESS],
+                    words[fault::CAUSE]
+                );
                 (false, End::Faulted(label as u64))
             }
             _ => {
@@ -726,8 +924,13 @@ impl Supervisor {
     /// name, if the badge is a client of one of its exports.
     fn client(&self, index: usize, badge: usize) -> Answer {
         let asker = &self.instances[index].as_ref().unwrap().name;
-        let client = self.clients.iter().find(|c| c.badge == badge && self.exports[c.export].component == *asker);
-        let Some(client) = client else { return Answer::Reply(parent::NO_SUCH_CLIENT, Vec::new(), Vec::new()) };
+        let client = self
+            .clients
+            .iter()
+            .find(|c| c.badge == badge && self.exports[c.export].component == *asker);
+        let Some(client) = client else {
+            return Answer::Reply(parent::NO_SUCH_CLIENT, Vec::new(), Vec::new());
+        };
         let name = &client.component.as_bytes()[..client.component.len().min(parent::MAX_NAME)];
         let mut words = vec![0usize; 1 + name.len().div_ceil(8)];
         words[0] = name.len();
@@ -740,17 +943,26 @@ impl Supervisor {
 
 /// The text of a field of a composition.
 fn text(field: capnp::Result<capnp::text::Reader<'_>>) -> Result<&str, StartError> {
-    field.ok().and_then(|t| t.to_str().ok()).ok_or(StartError::BadComponent)
+    field
+        .ok()
+        .and_then(|t| t.to_str().ok())
+        .ok_or(StartError::BadComponent)
 }
 
 /// A copy of `component`, as a single-segment message, for
 /// `with_component`.
 fn keep(component: component::Reader) -> Result<Vec<usize>, StartError> {
-    let size = component.total_size().map_err(|_| StartError::BadComponent)?.word_count as usize + 1;
+    let size = component
+        .total_size()
+        .map_err(|_| StartError::BadComponent)?
+        .word_count as usize
+        + 1;
     let mut space = vec![0u64; size];
     let mut allocator = SingleSegmentAllocator::new(sap_ring::as_bytes_mut(&mut space));
     let mut message = Builder::new(&mut allocator);
-    message.set_root(component).map_err(|_| StartError::BadComponent)?;
+    message
+        .set_root(component)
+        .map_err(|_| StartError::BadComponent)?;
     let mut kept = vec![0usize; size];
     let n = words::pack(&message, &mut kept).ok_or(StartError::BadComponent)?;
     kept.truncate(n);
@@ -758,20 +970,29 @@ fn keep(component: component::Reader) -> Result<Vec<usize>, StartError> {
 }
 
 /// Call `f` with the component `keep` copied into `kept`.
-fn with_component<T>(kept: &[usize], f: impl FnOnce(component::Reader) -> Result<T, StartError>) -> Result<T, StartError> {
+fn with_component<T>(
+    kept: &[usize],
+    f: impl FnOnce(component::Reader) -> Result<T, StartError>,
+) -> Result<T, StartError> {
     let segment = [words::bytes(kept)];
     let reader = words::reader(&segment);
-    f(reader.get_root::<component::Reader>().map_err(|_| StartError::BadComponent)?)
+    f(reader
+        .get_root::<component::Reader>()
+        .map_err(|_| StartError::BadComponent)?)
 }
 
-fn untyped_terms(limits: limits::Reader<'_>) -> Result<sap_interfaces::component_capnp::untyped::Reader<'_>, StartError> {
+fn untyped_terms(
+    limits: limits::Reader<'_>,
+) -> Result<sap_interfaces::component_capnp::untyped::Reader<'_>, StartError> {
     match limits.get_memory().which() {
         Ok(limits::memory::Untyped(Ok(terms))) => Ok(terms),
         _ => Err(StartError::BadComponent),
     }
 }
 
-fn account_terms(limits: limits::Reader<'_>) -> Result<sap_interfaces::component_capnp::account::Reader<'_>, StartError> {
+fn account_terms(
+    limits: limits::Reader<'_>,
+) -> Result<sap_interfaces::component_capnp::account::Reader<'_>, StartError> {
     match limits.get_memory().which() {
         Ok(limits::memory::Account(Ok(terms))) => Ok(terms),
         _ => Err(StartError::BadComponent),

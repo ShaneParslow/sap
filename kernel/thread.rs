@@ -2,19 +2,27 @@
 //! capability names.
 //!
 //! A TCB holds a thread's saved user registers, its scheduling state, and,
-//! as in seL4, slots for the capabilities that define where it runs: its
-//! capability space root, its address space root and its IPC buffer frame,
-//! and the endpoint its faults go to. Holding copies (rather than pointers)
-//! means deleting the address space or capability space also takes the
-//! thread's reference away. A TCB occupies
-//! a block of `1 << TCB_BITS` bytes, from untyped memory or, for the root
-//! task, boot memory.
+//! as in seL4, a few slots of its own for the capabilities the kernel needs
+//! to run it: the root CNode of its capability space, the root page table
+//! of its address space, the frame holding its IPC buffer, and the endpoint
+//! its faults go to. Holding copies (rather than pointers) means deleting
+//! the address space or capability space also takes the thread's reference
+//! away.
+//!
+//! These slots are not part of any capability space: no thread can name
+//! them. The thread's capability space is the tree of CNodes reachable from
+//! the root CNode in `CSPACE_ROOT_SLOT` (`crate::cspace`); a thread that
+//! wants to invoke its own CNode or address space needs a capability to
+//! them there too, as the root task gets (`sap_abi::root_task::slot`).
+//!
+//! A TCB occupies a block of `1 << TCB_BITS` bytes, from untyped memory or,
+//! for the root task, boot memory.
 
-use sap_abi::IpcBuffer;
+use sap_abi::message::IpcBuffer;
 
 use crate::arch::{self, UserContext};
 use crate::cap::Cap;
-use crate::cspace::Slot;
+use crate::slots::Slot;
 use crate::{endpoint, notification, sched};
 
 /// log2 of a TCB's size in memory, as in seL4 on RISC-V.
@@ -22,11 +30,15 @@ pub const TCB_BITS: usize = 10;
 
 pub const MAX_PRIORITY: u8 = 255;
 
-/// Indices of the TCB's own capability slots.
-pub const CSPACE_SLOT: usize = 0;
-pub const VSPACE_SLOT: usize = 1;
+// Indices of the TCB's own slots (see the module comment).
+
+/// The root CNode of the thread's capability space.
+pub const CSPACE_ROOT_SLOT: usize = 0;
+/// The root page table of its address space.
+pub const VSPACE_ROOT_SLOT: usize = 1;
+/// The frame holding its IPC buffer.
 pub const IPC_BUFFER_SLOT: usize = 2;
-/// The endpoint the thread's faults are delivered to.
+/// The endpoint its faults are delivered to.
 pub const FAULT_SLOT: usize = 3;
 pub const TCB_SLOTS: usize = 4;
 
@@ -118,7 +130,7 @@ impl Tcb {
 /// `tcb` must point at a live TCB.
 pub unsafe fn cspace(tcb: *const Tcb) -> Cap {
     // SAFETY: tcb is live (caller's guarantee); one field.
-    unsafe { (*tcb).slots[CSPACE_SLOT].cap }
+    unsafe { (*tcb).slots[CSPACE_ROOT_SLOT].cap }
 }
 
 /// The thread's IPC buffer, if it has a valid one. A raw pointer, never a
@@ -232,7 +244,9 @@ pub(crate) mod audit {
 
     use sap_abi::object;
 
-    use super::{CSPACE_SLOT, FAULT_SLOT, IPC_BUFFER_SLOT, Tcb, ThreadState, VSPACE_SLOT};
+    use super::{
+        CSPACE_ROOT_SLOT, FAULT_SLOT, IPC_BUFFER_SLOT, Tcb, ThreadState, VSPACE_ROOT_SLOT,
+    };
     use crate::arch::ArchCap;
     use crate::audit::ledger::{Entry, Identity, Ledger};
     use crate::cap::Cap;
@@ -374,18 +388,18 @@ pub(crate) mod audit {
         let fault_handler = slot_cap(FAULT_SLOT);
         let kinds = [
             (
-                CSPACE_SLOT,
+                CSPACE_ROOT_SLOT,
                 // A zombie: the thread is being deleted (a member) or its
                 // old space is (a top, when configuring was preempted).
                 matches!(
-                    slot_cap(CSPACE_SLOT),
+                    slot_cap(CSPACE_ROOT_SLOT),
                     Cap::Null | Cap::CNode { .. } | Cap::Zombie { .. }
                 ),
             ),
             (
-                VSPACE_SLOT,
+                VSPACE_ROOT_SLOT,
                 matches!(
-                    slot_cap(VSPACE_SLOT),
+                    slot_cap(VSPACE_ROOT_SLOT),
                     Cap::Null | Cap::Arch(ArchCap::PageTable { .. })
                 ),
             ),

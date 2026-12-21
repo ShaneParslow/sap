@@ -1,6 +1,10 @@
 //! System calls and the IPC buffer.
 
-use sap_abi::{syscall, IpcBuffer, MessageInfo, MAX_EXTRA_CAPS, MESSAGE_REGISTERS};
+use sap_abi::message::{IpcBuffer, MAX_EXTRA_CAPS, MESSAGE_REGISTERS, MessageInfo};
+use sap_abi::syscall;
+use sap_abi::syscall::register::{ipc, simple};
+
+use crate::arch::Registers;
 
 /// This thread's IPC buffer.
 ///
@@ -18,13 +22,14 @@ pub fn ipc_buffer() -> &'static mut IpcBuffer {
     unsafe { &mut *crate::address::mapped::<IpcBuffer>(address) }
 }
 
-/// A syscall with one argument, returning one word.
+/// A system call with one argument, returning one word.
 pub fn syscall1(number: usize, arg: usize) -> usize {
-    let mut regs = [arg, 0, 0, 0, 0, 0, 0];
+    let mut regs = Registers::default();
+    regs[simple::ARGUMENT] = arg;
     // SAFETY: the calls made this way (YIELD, the debug calls) touch no
     // memory of this program.
     unsafe { crate::arch::syscall(number, &mut regs) };
-    regs[0]
+    regs[simple::RESULT]
 }
 
 pub fn yield_now() {
@@ -36,11 +41,22 @@ pub fn time() -> u64 {
     crate::arch::time()
 }
 
+/// The message registers within a system call's registers.
+pub(crate) fn message_registers(regs: &mut Registers) -> &mut [usize] {
+    &mut regs[ipc::FIRST_MESSAGE..ipc::FIRST_MESSAGE + MESSAGE_REGISTERS]
+}
+
 /// Invoke capability `cptr` with `label`, message words `words` and extra
 /// capabilities `caps`. Returns the reply's message info and its first
 /// result words.
-pub fn call(cptr: usize, label: usize, words: &[usize], caps: &[usize]) -> (MessageInfo, [usize; MESSAGE_REGISTERS]) {
+pub fn call(
+    cptr: usize,
+    label: usize,
+    words: &[usize],
+    caps: &[usize],
+) -> (MessageInfo, [usize; MESSAGE_REGISTERS]) {
     assert!(caps.len() <= MAX_EXTRA_CAPS);
+
     // Only touch the IPC buffer when the message needs it, so threads
     // without one can still make short invocations.
     if words.len() > MESSAGE_REGISTERS || !caps.is_empty() {
@@ -50,17 +66,21 @@ pub fn call(cptr: usize, label: usize, words: &[usize], caps: &[usize]) -> (Mess
         }
         buffer.caps[..caps.len()].copy_from_slice(caps);
     }
-    // The capability, the info, then the first message words.
-    let mut regs = [cptr, MessageInfo::new(label, caps.len(), words.len()).0, 0, 0, 0, 0, 0];
-    for (r, &w) in regs[2..2 + MESSAGE_REGISTERS].iter_mut().zip(words) {
+
+    let mut regs = Registers::default();
+    regs[ipc::CAPABILITY] = cptr;
+    regs[ipc::INFO] = MessageInfo::new(label, caps.len(), words.len()).0;
+    for (r, &w) in message_registers(&mut regs).iter_mut().zip(words) {
         *r = w;
     }
+
     // SAFETY: an invocation writes only result registers and the IPC
     // buffer, which the caller reads after this returns.
     unsafe { crate::arch::syscall(syscall::CALL, &mut regs) };
+
     let mut results = [0; MESSAGE_REGISTERS];
-    results.copy_from_slice(&regs[2..2 + MESSAGE_REGISTERS]);
-    (MessageInfo(regs[1]), results)
+    results.copy_from_slice(message_registers(&mut regs));
+    (MessageInfo(regs[ipc::INFO]), results)
 }
 
 /// An invocation's error code (`sap_abi::error`).
@@ -68,7 +88,12 @@ pub fn call(cptr: usize, label: usize, words: &[usize], caps: &[usize]) -> (Mess
 pub struct Error(pub usize);
 
 /// `call`, turning a nonzero label into an error.
-pub fn invoke(cptr: usize, label: usize, words: &[usize], caps: &[usize]) -> Result<[usize; MESSAGE_REGISTERS], Error> {
+pub fn invoke(
+    cptr: usize,
+    label: usize,
+    words: &[usize],
+    caps: &[usize],
+) -> Result<[usize; MESSAGE_REGISTERS], Error> {
     let (info, results) = call(cptr, label, words, caps);
     match info.label() {
         0 => Ok(results),

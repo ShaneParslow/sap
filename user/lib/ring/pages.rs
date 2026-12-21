@@ -27,7 +27,8 @@
 //! frames in one invocation would cut the system calls per page (M5
 //! measurement, in design/ipc.md in sap-docs).
 
-use sap_sys::abi::{attr, object, rights, MAX_EXTRA_CAPS};
+use sap_sys::abi::message::MAX_EXTRA_CAPS;
+use sap_sys::abi::{attr, object, rights};
 use sap_sys::address::mapped;
 use sap_sys::cnode::SlotRef;
 use sap_sys::endpoint::{self, Give, Received};
@@ -76,7 +77,9 @@ impl Frames {
     /// Check that slot `i` holds an unmapped 4 KiB frame that no other
     /// capability names.
     fn check(&self, i: usize) -> Result<(), TransferError> {
-        let identity = SlotRef::new(self.cnode, self.first + i).identify().map_err(TransferError::Sys)?;
+        let identity = SlotRef::new(self.cnode, self.first + i)
+            .identify()
+            .map_err(TransferError::Sys)?;
         if identity.object_type != object::FRAME_4K || identity.mapped() {
             return Err(TransferError::NotAFrame);
         }
@@ -87,7 +90,13 @@ impl Frames {
     }
 
     fn map(&self, i: usize, granted: usize) -> Result<(), Error> {
-        vspace::map_frame(self.first + i, self.vspace, self.base + i * PAGE, granted, attr::EXECUTE_NEVER)
+        vspace::map_frame(
+            self.first + i,
+            self.vspace,
+            self.base + i * PAGE,
+            granted,
+            attr::EXECUTE_NEVER,
+        )
     }
 
     fn unmap(&self, pages: usize) {
@@ -114,7 +123,15 @@ impl Sender {
     /// Write a message of `len` bytes with `write`, then call `ep` with
     /// `label`, moving the frames to the receiver. Returns the reply, which
     /// must bring every frame back.
-    pub fn call(&mut self, ep: usize, label: usize, id: u64, len: usize, write: impl FnOnce(&mut [u8]), out: &mut [usize]) -> Result<Received, TransferError> {
+    pub fn call(
+        &mut self,
+        ep: usize,
+        label: usize,
+        id: u64,
+        len: usize,
+        write: impl FnOnce(&mut [u8]),
+        out: &mut [usize],
+    ) -> Result<Received, TransferError> {
         if len > MAX_LEN {
             return Err(TransferError::TooLong);
         }
@@ -139,7 +156,8 @@ impl Sender {
         for (i, give) in gives.iter_mut().enumerate().take(pages) {
             *give = Give::moved(f.first + i);
         }
-        let reply = endpoint::call(ep, label, &[len, id as usize], &gives[..pages], out).map_err(TransferError::Sys)?;
+        let reply = endpoint::call(ep, label, &[len, id as usize], &gives[..pages], out)
+            .map_err(TransferError::Sys)?;
         // The receiver could hand back something other than the frames; a
         // capability of another type would do something else when mapped.
         if reply.info.extra_caps() != pages || (0..pages).any(|i| f.check(i).is_err()) {
@@ -181,7 +199,12 @@ impl Receiver {
     /// each is exclusive, and lend the message's `len` bytes to `read`. The
     /// frames are unmapped again afterwards, whatever the outcome; return
     /// them with `give_back`.
-    pub fn read<R>(&self, count: usize, len: usize, read: impl FnOnce(&[u8]) -> R) -> Result<R, TransferError> {
+    pub fn read<R>(
+        &self,
+        count: usize,
+        len: usize,
+        read: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R, TransferError> {
         let f = self.frames;
         let pages = len.div_ceil(PAGE);
         if pages > count || count > MAX_PAGES {

@@ -30,8 +30,9 @@ use capnp::message::{Reader, ReaderOptions, SegmentArray};
 use components::log_capnp::log_bootstrap;
 use sap_interfaces::log_capnp::log::write_params;
 use sap_interfaces::{methods, words};
-use sap_process::{parent, process_slot, Startup};
-use sap_rt::abi::{object, MAX_MESSAGE_LENGTH};
+use sap_process::{Startup, parent, process_slot};
+use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
+use sap_rt::abi::object;
 use sap_rt::cnode::SlotRef;
 use sap_rt::print::Console;
 use sap_rt::{account, endpoint, startup, untyped};
@@ -57,16 +58,30 @@ impl Client {
     /// none.
     fn ask(badge: usize) -> Option<Self> {
         let mut out = [0usize; 1 + parent::MAX_NAME / 8];
-        let reply = endpoint::call(process_slot::PARENT, parent::CLIENT, &[badge], &[], &mut out).ok()?;
+        let reply = endpoint::call(
+            process_slot::PARENT,
+            parent::CLIENT,
+            &[badge],
+            &[],
+            &mut out,
+        )
+        .ok()?;
         if reply.info.label() != 0 {
             return None;
         }
-        let len = out[0].min(parent::MAX_NAME).min((reply.info.length().saturating_sub(1)) * 8);
+        let len = out[0]
+            .min(parent::MAX_NAME)
+            .min((reply.info.length().saturating_sub(1)) * 8);
         let mut name = [0; parent::MAX_NAME];
         for (i, byte) in name.iter_mut().enumerate().take(len) {
             *byte = (out[1 + i / 8] >> (8 * (i % 8))) as u8;
         }
-        Some(Self { badge, name, len, at_line_start: true })
+        Some(Self {
+            badge,
+            name,
+            len,
+            at_line_start: true,
+        })
     }
 
     fn name(&self) -> &str {
@@ -100,8 +115,13 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     let endpoint = endpoint(startup).expect("log: bootstrap message");
     // A reply object, from a page of the service's account.
     let (page, reply) = (startup.free.start, startup.free.start + 1);
-    account::allocate(process_slot::ACCOUNT, 12, process_slot::CNODE, page).expect("log: a page of its account");
-    let root = SlotRef { root: process_slot::CNODE, index: 0, depth: 0 };
+    account::allocate(process_slot::ACCOUNT, 12, process_slot::CNODE, page)
+        .expect("log: a page of its account");
+    let root = SlotRef {
+        root: process_slot::CNODE,
+        index: 0,
+        depth: 0,
+    };
     untyped::retype(page, object::REPLY, 0, root, reply, 1).expect("log: reply object");
 
     let mut clients: [Option<Client>; MAX_CLIENTS] = [const { None }; MAX_CLIENTS];
@@ -109,7 +129,11 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     loop {
         let message = endpoint::recv(endpoint, reply, &mut words).expect("log: receive");
         let words = &words[..message.info.length()];
-        let label = if message.info.label() == methods::log::WRITE { write(&mut clients, message.badge, words) } else { BAD_REQUEST };
+        let label = if message.info.label() == methods::log::WRITE {
+            write(&mut clients, message.badge, words)
+        } else {
+            BAD_REQUEST
+        };
         let _ = endpoint::reply(reply, label, &[], &[]);
     }
 }
@@ -118,7 +142,12 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
 fn write(clients: &mut [Option<Client>; MAX_CLIENTS], badge: usize, words: &[usize]) -> usize {
     let segment = [words::bytes(words)];
     let reader = words::reader(&segment);
-    let Some(text) = reader.get_root::<write_params::Reader>().and_then(|t| t.get_text()).ok().and_then(|t| t.to_str().ok()) else {
+    let Some(text) = reader
+        .get_root::<write_params::Reader>()
+        .and_then(|t| t.get_text())
+        .ok()
+        .and_then(|t| t.to_str().ok())
+    else {
         return BAD_REQUEST;
     };
     if let Some(client) = clients.iter_mut().flatten().find(|c| c.badge == badge) {

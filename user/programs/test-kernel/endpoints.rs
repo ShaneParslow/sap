@@ -2,7 +2,9 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use sap_rt::abi::{BootInfo, error, object, recv_source, rights};
+use sap_rt::abi::root_task::BootInfo;
+use sap_rt::abi::syscall::recv_source;
+use sap_rt::abi::{error, object, rights};
 use sap_rt::{endpoint, notification, println, sys, tcb};
 
 use crate::support::{fails, make, ok, slot, spawn, untyped_at_least};

@@ -18,13 +18,14 @@
 
 use core::ptr;
 
-use sap_abi::{
-    MAX_EXTRA_CAPS, MAX_MESSAGE_LENGTH, MESSAGE_REGISTERS, MessageInfo, error, recv_source,
-};
+use sap_abi::error;
+use sap_abi::message::{MAX_EXTRA_CAPS, MAX_MESSAGE_LENGTH, MESSAGE_REGISTERS, MessageInfo};
+use sap_abi::syscall::recv_source;
+use sap_abi::syscall::register::ipc::{BADGE, ERROR, FIRST_MESSAGE, INFO, SOURCE};
 
 use crate::cap::Cap;
 use crate::thread::{self, Tcb, ThreadState};
-use crate::{cspace, sched};
+use crate::{cspace, sched, slots};
 
 /// log2 of an endpoint's size in memory.
 pub const ENDPOINT_BITS: usize = 4;
@@ -52,13 +53,6 @@ pub struct Reply {
 }
 
 const _: () = assert!(core::mem::size_of::<Reply>() <= 1 << REPLY_BITS);
-
-// Result registers of IPC syscalls: a0 badge, a1 message info, a2..a5
-// message registers, a6 what woke the receiver, a7 error code.
-const BADGE: usize = 0;
-const INFO: usize = 1;
-const SOURCE: usize = 6;
-const ERROR: usize = 7;
 
 /// Set the error result of an IPC syscall on `tcb`.
 ///
@@ -107,7 +101,7 @@ unsafe fn transfer(from: *mut Tcb, to: *mut Tcb, badge: usize, grant: bool) {
         for (i, word) in words.iter().enumerate() {
             // SAFETY: `to` is live, its registers referred to by nothing
             // else; one write.
-            unsafe { (*to).context.set_result(2 + i, *word) };
+            unsafe { (*to).context.set_result(FIRST_MESSAGE + i, *word) };
         }
         // SAFETY: as above.
         unsafe { received(to, badge, info, recv_source::MESSAGE) };
@@ -122,8 +116,8 @@ unsafe fn transfer(from: *mut Tcb, to: *mut Tcb, badge: usize, grant: bool) {
         // SAFETY: as above, one read of `from`'s and one write of `to`'s
         // registers; the two threads are distinct.
         unsafe {
-            let word = (*from).context.arg(2 + i);
-            (*to).context.set_result(2 + i, word);
+            let word = (*from).context.arg(FIRST_MESSAGE + i);
+            (*to).context.set_result(FIRST_MESSAGE + i, word);
         }
     }
 
@@ -223,14 +217,14 @@ unsafe fn transfer_caps(from: *mut Tcb, to: *mut Tcb, requested: usize) -> usize
         if moves & (1 << sent) != 0 {
             // SAFETY: both are live slots (lookups), `slot` full and `dest`
             // empty, so they differ.
-            unsafe { cspace::move_cap(slot, dest) };
+            unsafe { slots::move_cap(slot, dest) };
         } else {
             // SAFETY: `slot` is a live slot holding `cap` (lookup).
-            let Ok(copy) = (unsafe { crate::invocation::derive(slot, cap) }) else {
+            let Ok(copy) = (unsafe { crate::slots::derive(slot, cap) }) else {
                 break;
             };
             // SAFETY: as for the move.
-            unsafe { cspace::insert_derived(copy, slot, dest) };
+            unsafe { slots::insert_derived(copy, slot, dest) };
         }
         sent += 1;
     }
@@ -542,7 +536,7 @@ pub unsafe fn cancel_reply(tcb: *mut Tcb) {
     unsafe { (*tcb).blocked_on = 0 };
 }
 
-/// One step of deleting the last capability to `ep` (`cspace::close`): the
+/// One step of deleting the last capability to `ep` (`slots::close`): the
 /// first queued thread's system call is restarted, so it runs again, finds
 /// the capability gone and fails. A thread delivering a fault re-runs the
 /// faulting instruction instead. Returns whether threads are still queued.

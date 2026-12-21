@@ -22,13 +22,19 @@
 
 use sap_abi::{error, object, rights};
 
-use crate::arch;
+use crate::arch::{self, MAX_UNTYPED_BITS};
 use crate::cap::Cap;
-use crate::cspace::{self, SLOT_BITS, Slot};
 use crate::endpoint::{ENDPOINT_BITS, REPLY_BITS};
 use crate::notification::NOTIFICATION_BITS;
 use crate::preempt::{self, Preempted};
+use crate::slots::{self, SLOT_BITS, Slot};
 use crate::thread::{TCB_BITS, Tcb};
+
+/// log2 of the smallest untyped region: the smallest object, an endpoint.
+/// Anything smaller could hold nothing.
+const MIN_UNTYPED_BITS: usize = ENDPOINT_BITS;
+const _: () = assert!(NOTIFICATION_BITS >= MIN_UNTYPED_BITS && REPLY_BITS >= MIN_UNTYPED_BITS);
+const _: () = assert!(TCB_BITS >= MIN_UNTYPED_BITS && SLOT_BITS >= MIN_UNTYPED_BITS);
 
 /// The largest CNode, in bits of slots (seL4 allows up to the word size; 26
 /// bits is a 4 GiB table).
@@ -52,7 +58,7 @@ pub struct Request {
 fn object_bits(object_type: usize, size_bits: usize) -> Result<usize, usize> {
     match object_type {
         object::UNTYPED => {
-            let sizes = object::MIN_UNTYPED_BITS..=object::MAX_UNTYPED_BITS;
+            let sizes = MIN_UNTYPED_BITS..=MAX_UNTYPED_BITS;
             if !sizes.contains(&size_bits) {
                 return Err(error::RANGE_ERROR);
             }
@@ -132,7 +138,7 @@ pub unsafe fn retype(slot: *mut Slot, request: &Request) -> Result<(), usize> {
     // Placement: after the waterline, or from the start if everything
     // retyped from this region is gone, once the region is reset.
     // SAFETY: slot is live (caller's guarantee).
-    let reset = unsafe { !cspace::has_children(slot) };
+    let reset = unsafe { !slots::has_children(slot) };
     let start = if reset { 0 } else { waterline };
     let aligned = start.next_multiple_of(1 << bits);
     let end = aligned + (request.count << bits);
@@ -164,7 +170,7 @@ pub unsafe fn retype(slot: *mut Slot, request: &Request) -> Result<(), usize> {
         // live destination CNode and empty (checked above, and nothing since
         // has filled it: the reset touches only the region's memory, which
         // the CNode isn't in, since then it would be a child).
-        unsafe { cspace::insert_original(cap, Some(slot), dest_slot(i)) };
+        unsafe { slots::insert_original(cap, Some(slot), dest_slot(i)) };
     }
     Ok(())
 }

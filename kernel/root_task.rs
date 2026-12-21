@@ -14,14 +14,16 @@ use elf::ElfBytes;
 use elf::abi::{EM_RISCV, ET_DYN, PF_R, PF_W, PF_X, PT_LOAD, R_RISCV_RELATIVE};
 use elf::endian::LittleEndian;
 use elf::segment::{ProgramHeader, SegmentTable};
-use sap_abi::{BootInfo, MAX_BOOT_UNTYPED, SlotRange, UntypedDesc, init_slot, rights};
+use sap_abi::root_task::{BootInfo, MAX_BOOT_UNTYPED, UntypedDesc, slot};
+use sap_abi::{SlotRange, rights};
 
-use crate::arch::{self, AddressSpace, ArchCap, FRAME_RIGHTS_ALL, PtMapping, USER_END};
+use crate::arch::USER_END;
+use crate::arch::{self, AddressSpace, ArchCap, FRAME_RIGHTS_ALL, MAX_UNTYPED_BITS, PtMapping};
 use crate::arch::{UserContext, UserMapping};
 use crate::boot::Bytes;
 use crate::cap::Cap;
-use crate::cspace::{self, SLOT_BITS, Slot};
 use crate::mm::{BootAllocator, PAGE_SIZE, Perms};
+use crate::slots::{self, SLOT_BITS, Slot};
 use crate::thread::{self, MAX_PRIORITY, Tcb};
 
 static IMAGE: &[u8] = include_bytes!(env!("ROOT_TASK_ELF"));
@@ -40,8 +42,6 @@ const BOOT_INFO_VA: usize = IPC_BUFFER_VA - 2 * PAGE_SIZE;
 const ASID: u16 = 1;
 /// log2 of the number of slots in the root CNode, as seL4's default.
 const CNODE_RADIX: usize = 12;
-/// The largest untyped region handed out, as seL4 on 64-bit RISC-V.
-const MAX_UNTYPED_BITS: u32 = 38;
 
 /// The root task's ELF file and its program headers.
 type Elf = ElfBytes<'static, LittleEndian>;
@@ -72,7 +72,7 @@ pub fn start(mut alloc: BootAllocator) {
 
     let mut caps = RootCaps {
         cnode,
-        next: init_slot::FIRST_FREE,
+        next: slot::FIRST_FREE,
     };
     fixed_caps(&mut caps, tcb, &space);
     let image_frames = image_frame_caps(&mut caps, space.root);
@@ -282,18 +282,18 @@ fn frame_cap(pa: usize, rights: u8, va: usize) -> Cap {
     })
 }
 
-/// The capabilities in the root CNode's fixed slots (`init_slot`): its
+/// The capabilities in the root CNode's fixed slots (`sap_abi::root_task::slot`): its
 /// thread, CNode, address space, IPC buffer, boot-info page and ASID pool.
 fn fixed_caps(caps: &mut RootCaps, tcb: *mut Tcb, space: &RootSpace) {
     let ipc_buffer = frame_cap(space.ipc_buffer, FRAME_RIGHTS_ALL, IPC_BUFFER_VA);
     let boot_info = frame_cap(space.boot_info, READ_ONLY, BOOT_INFO_VA);
 
-    caps.put(init_slot::TCB, Cap::Thread { ptr: tcb as usize });
-    caps.put(init_slot::CNODE, cnode_cap(caps.cnode));
-    caps.put(init_slot::VSPACE, vspace_cap(space.root));
-    caps.put(init_slot::IPC_BUFFER, ipc_buffer);
-    caps.put(init_slot::BOOT_INFO, boot_info);
-    caps.put(init_slot::ASID_POOL, Cap::Arch(ArchCap::AsidPool));
+    caps.put(slot::TCB, Cap::Thread { ptr: tcb as usize });
+    caps.put(slot::CNODE, cnode_cap(caps.cnode));
+    caps.put(slot::VSPACE, vspace_cap(space.root));
+    caps.put(slot::IPC_BUFFER, ipc_buffer);
+    caps.put(slot::BOOT_INFO, boot_info);
+    caps.put(slot::ASID_POOL, Cap::Arch(ArchCap::AsidPool));
 }
 
 /// Capabilities to every other frame mapped in the address space rooted at
@@ -363,9 +363,9 @@ fn thread_slots(tcb: *mut Tcb, caps: &RootCaps, space: &RootSpace) {
     let vspace = vspace_cap(space.root);
     let buffer = Cap::Arch(arch::unmapped_frame(space.ipc_buffer, 12, FRAME_RIGHTS_ALL));
     let copies = [
-        (cnode, init_slot::CNODE, thread::CSPACE_SLOT),
-        (vspace, init_slot::VSPACE, thread::VSPACE_SLOT),
-        (buffer, init_slot::IPC_BUFFER, thread::IPC_BUFFER_SLOT),
+        (cnode, slot::CNODE, thread::CSPACE_ROOT_SLOT),
+        (vspace, slot::VSPACE, thread::VSPACE_ROOT_SLOT),
+        (buffer, slot::IPC_BUFFER, thread::IPC_BUFFER_SLOT),
     ];
     for (copy, source, index) in copies {
         // SAFETY: tcb is the live root thread (`start`); this only takes the
@@ -374,7 +374,7 @@ fn thread_slots(tcb: *mut Tcb, caps: &RootCaps, space: &RootSpace) {
         // SAFETY: the source slot in the root CNode holds the original
         // (`fixed_caps`); the thread's slot is empty (`Tcb::init`). Both are
         // live, and no reference to either is held.
-        unsafe { cspace::insert_derived(copy, caps.slot(source), dest) };
+        unsafe { slots::insert_derived(copy, caps.slot(source), dest) };
     }
 
     // SAFETY: tcb is live; one field, no reference held.
@@ -402,7 +402,7 @@ fn untyped_caps(caps: &mut RootCaps, alloc: &BootAllocator, info: &mut BootInfo)
 
                 let aligned = start.trailing_zeros();
                 let fits = (end - start).ilog2();
-                let bits = aligned.min(fits).min(MAX_UNTYPED_BITS);
+                let bits = aligned.min(fits).min(MAX_UNTYPED_BITS as u32);
                 caps.push(Cap::Untyped {
                     base: start,
                     size_bits: bits as u8,
@@ -493,7 +493,7 @@ impl RootCaps {
         // SAFETY: the slot is inside the live root CNode (`slot` checks the
         // index) and empty: fixed slots are each put once, and `push` only
         // fills slots from `FIRST_FREE` on, one after another.
-        unsafe { cspace::insert_original(cap, None, self.slot(index)) };
+        unsafe { slots::insert_original(cap, None, self.slot(index)) };
     }
 
     fn push(&mut self, cap: Cap) {

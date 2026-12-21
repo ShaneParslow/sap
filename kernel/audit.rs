@@ -33,7 +33,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use sap_abi::object;
 
 use crate::cap::Cap;
-use crate::cspace::{SLOT_BITS, Slot};
+use crate::slots::{SLOT_BITS, Slot};
 use crate::thread::{TCB_SLOTS, Tcb};
 use ledger::{Entry, Identity, Ledger};
 
@@ -147,7 +147,7 @@ fn slots(ledger: &mut Ledger) {
 fn check_slot(ledger: &mut Ledger, slot: *mut Slot, container: Entry) {
     // SAFETY: the slot is inside a CNode or thread the ledger holds, so in
     // memory not reused since; the audit only reads it.
-    let cap = unsafe { crate::cspace::audit::slot(slot, ledger) };
+    let cap = unsafe { crate::slots::audit::slot(slot, ledger) };
     if cap.is_null() {
         return;
     }
@@ -160,7 +160,7 @@ fn check_slot(ledger: &mut Ledger, slot: *mut Slot, container: Entry) {
 
     if matches!(cap, Cap::Untyped { .. }) {
         // SAFETY: as above; `slot` checked its list's slots are live.
-        unsafe { crate::cspace::audit::untyped(slot, ledger) };
+        unsafe { crate::slots::audit::untyped(slot, ledger) };
         return;
     }
 
@@ -171,9 +171,9 @@ fn check_slot(ledger: &mut Ledger, slot: *mut Slot, container: Entry) {
         panic!("audit: {slot:p} names {identity:?}, which isn't live");
     };
 
-    // SAFETY: the slot is live (as above), and `cspace::audit::slot`
+    // SAFETY: the slot is live (as above), and `slots::audit::slot`
     // checked that its neighbours are live slots.
-    let starts_run = unsafe { crate::cspace::audit::starts_run(slot) };
+    let starts_run = unsafe { crate::slots::audit::starts_run(slot) };
     let present = crate::arch::audit::mapping_in_place(&cap);
 
     let entry = &mut ledger.entries()[index];

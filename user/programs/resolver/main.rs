@@ -48,12 +48,13 @@ use components::resolver_capnp::resolver_bootstrap;
 use sap_interfaces::component_capnp::{import, manifest};
 use sap_interfaces::methods;
 use sap_interfaces::resolver_capnp::resolver::resolve_params;
-use sap_interfaces::resolver_capnp::{catalog_entry, request, wanted, Status};
+use sap_interfaces::resolver_capnp::{Status, catalog_entry, request, wanted};
 use sap_interfaces::supervisor_capnp::compositions::add_params;
 use sap_interfaces::supervisor_capnp::{self, OnEnd};
 use sap_interfaces::words;
 use sap_process::process_slot;
-use sap_rt::abi::{object, MAX_MESSAGE_LENGTH};
+use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
+use sap_rt::abi::object;
 use sap_rt::cnode::SlotRef;
 use sap_rt::runtime::{self, Memory, Resources};
 use sap_rt::{account, endpoint, println, slots, startup, untyped};
@@ -97,11 +98,17 @@ fn text(field: capnp::Result<capnp::text::Reader<'_>>) -> Option<&str> {
 }
 
 fn manifest_of<'a>(program: catalog_entry::Reader<'a>) -> manifest::Reader<'a> {
-    program.get_manifest().expect("resolver: a program without a manifest")
+    program
+        .get_manifest()
+        .expect("resolver: a program without a manifest")
 }
 
 fn name_of<'a>(program: catalog_entry::Reader<'a>) -> &'a str {
-    manifest_of(program).get_name().ok().and_then(|t| t.to_str().ok()).expect("resolver: a program without a name")
+    manifest_of(program)
+        .get_name()
+        .ok()
+        .and_then(|t| t.to_str().ok())
+        .expect("resolver: a program without a name")
 }
 
 /// The instance of `planned` or program of `programs` that exports
@@ -111,17 +118,36 @@ enum Provider {
     Program(usize, String),
 }
 
-fn provider(planned: &[Planned], programs: &[catalog_entry::Reader], interface: u64, asker: usize) -> Result<Provider, &'static str> {
+fn provider(
+    planned: &[Planned],
+    programs: &[catalog_entry::Reader],
+    interface: u64,
+    asker: usize,
+) -> Result<Provider, &'static str> {
     let exported = |p: catalog_entry::Reader| -> Option<String> {
-        manifest_of(p).get_exports().ok()?.iter().find(|e| e.get_interface() == interface).and_then(|e| e.get_name().ok()?.to_str().ok().map(String::from))
+        manifest_of(p)
+            .get_exports()
+            .ok()?
+            .iter()
+            .find(|e| e.get_interface() == interface)
+            .and_then(|e| e.get_name().ok()?.to_str().ok().map(String::from))
     };
-    let instances: Vec<(usize, String)> = planned.iter().enumerate().filter(|&(i, _)| i != asker).filter_map(|(i, p)| exported(p.program).map(|e| (i, e))).collect();
+    let instances: Vec<(usize, String)> = planned
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != asker)
+        .filter_map(|(i, p)| exported(p.program).map(|e| (i, e)))
+        .collect();
     match instances.len() {
         1 => return Ok(Provider::Instance(instances[0].0, instances[0].1.clone())),
         0 => {}
         _ => return Err("several instances serve it"),
     }
-    let candidates: Vec<(usize, String)> = programs.iter().enumerate().filter_map(|(i, &p)| exported(p).map(|e| (i, e))).collect();
+    let candidates: Vec<(usize, String)> = programs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &p)| exported(p).map(|e| (i, e)))
+        .collect();
     match candidates.len() {
         1 => Ok(Provider::Program(candidates[0].0, candidates[0].1.clone())),
         0 => Err("nothing serves it"),
@@ -130,15 +156,32 @@ fn provider(planned: &[Planned], programs: &[catalog_entry::Reader], interface: 
 }
 
 /// The plan: the wanted components and everything they need.
-fn plan<'a>(programs: &[catalog_entry::Reader<'a>], wanted: capnp::struct_list::Reader<'a, wanted::Owned>) -> Result<Vec<Planned<'a>>, Refused> {
+fn plan<'a>(
+    programs: &[catalog_entry::Reader<'a>],
+    wanted: capnp::struct_list::Reader<'a, wanted::Owned>,
+) -> Result<Vec<Planned<'a>>, Refused> {
     let bad = |what: &str| refused(Status::BadRequest, format!("malformed: {what}"));
-    let find = |name: &str| programs.iter().copied().find(|&p| name_of(p) == name).ok_or_else(|| refused(Status::NoSuchProgram, format!("no program {name}")));
+    let find = |name: &str| {
+        programs
+            .iter()
+            .copied()
+            .find(|&p| name_of(p) == name)
+            .ok_or_else(|| refused(Status::NoSuchProgram, format!("no program {name}")))
+    };
     let mut planned = Vec::new();
     for w in wanted.iter() {
         let mut bindings = Vec::new();
         for b in w.get_routes().map_err(|_| bad("routes"))? {
-            let (field, component, export) = (text(b.get_field()), text(b.get_component()), text(b.get_export()));
-            bindings.push((field.ok_or_else(|| bad("a route"))?.into(), component.ok_or_else(|| bad("a route"))?.into(), export.ok_or_else(|| bad("a route"))?.into()));
+            let (field, component, export) = (
+                text(b.get_field()),
+                text(b.get_component()),
+                text(b.get_export()),
+            );
+            bindings.push((
+                field.ok_or_else(|| bad("a route"))?.into(),
+                component.ok_or_else(|| bad("a route"))?.into(),
+                export.ok_or_else(|| bad("a route"))?.into(),
+            ));
         }
         planned.push(Planned {
             name: text(w.get_name()).ok_or_else(|| bad("a name"))?.into(),
@@ -154,36 +197,64 @@ fn plan<'a>(programs: &[catalog_entry::Reader<'a>], wanted: capnp::struct_list::
     let mut next = 0;
     while next < planned.len() {
         let mut routes = Vec::new();
-        let imports = manifest_of(planned[next].program).get_imports().map_err(|_| bad("a manifest"))?;
+        let imports = manifest_of(planned[next].program)
+            .get_imports()
+            .map_err(|_| bad("a manifest"))?;
         for (field, ..) in &planned[next].bindings {
-            if !imports.iter().any(|i| text(i.get_field()) == Some(field) && matches!(i.which(), Ok(import::Interface(_)))) {
-                return Err(refused(Status::BadRequest, format!("{}: no import {field} to bind", planned[next].name)));
+            if !imports.iter().any(|i| {
+                text(i.get_field()) == Some(field) && matches!(i.which(), Ok(import::Interface(_)))
+            }) {
+                return Err(refused(
+                    Status::BadRequest,
+                    format!("{}: no import {field} to bind", planned[next].name),
+                ));
             }
         }
         for import in imports {
             let field = text(import.get_field()).unwrap_or("?");
-            let bound = planned[next].bindings.iter().find(|(f, ..)| f == field).map(|(_, c, e)| (c.clone(), e.clone()));
+            let bound = planned[next]
+                .bindings
+                .iter()
+                .find(|(f, ..)| f == field)
+                .map(|(_, c, e)| (c.clone(), e.clone()));
             routes.push(match import.which().map_err(|_| bad("an import"))? {
                 import::Interface(interface) => match bound {
-                    Some((component, export)) => match planned.iter().position(|p| p.name == component) {
-                        Some(i) => To::Export(i, export, interface),
-                        None => To::External(component, export, interface),
-                    },
+                    Some((component, export)) => {
+                        match planned.iter().position(|p| p.name == component) {
+                            Some(i) => To::Export(i, export, interface),
+                            None => To::External(component, export, interface),
+                        }
+                    }
                     None => match provider(&planned, programs, interface, next) {
                         Ok(Provider::Instance(i, export)) => To::Export(i, export, interface),
                         Ok(Provider::Program(p, export)) => {
                             // Services pulled in restart when they fail.
                             let program = programs[p];
                             let name = name_of(program).to_string();
-                            planned.push(Planned { name, program, settings: &[], on_end: OnEnd::Restart, bindings: Vec::new(), routes: Vec::new() });
+                            planned.push(Planned {
+                                name,
+                                program,
+                                settings: &[],
+                                on_end: OnEnd::Restart,
+                                bindings: Vec::new(),
+                                routes: Vec::new(),
+                            });
                             To::Export(planned.len() - 1, export, interface)
                         }
                         Err(why) => {
-                            return Err(refused(Status::Unresolved, format!("{}.{field}: {why} (interface {interface:#x})", planned[next].name)));
+                            return Err(refused(
+                                Status::Unresolved,
+                                format!(
+                                    "{}.{field}: {why} (interface {interface:#x})",
+                                    planned[next].name
+                                ),
+                            ));
                         }
                     },
                 },
-                import::Serves(export) => To::Serve(text(export).ok_or_else(|| bad("an export"))?.to_string()),
+                import::Serves(export) => {
+                    To::Serve(text(export).ok_or_else(|| bad("an export"))?.to_string())
+                }
                 import::Held(held) => match text(held).ok_or_else(|| bad("a held name"))? {
                     "supervisor" => To::Supervisor,
                     held => To::Held(held.to_string()),
@@ -229,8 +300,16 @@ fn moved(pointer: u64, by: usize) -> u64 {
 /// as a flat message.
 fn bootstrap(planned: &Planned, programs: &[catalog_entry::Reader]) -> Result<Vec<u8>, Refused> {
     let manifest = manifest_of(planned.program);
-    let (data, pointers) = (manifest.get_data_words() as usize, manifest.get_pointers() as usize);
-    let bad = |why: &str| refused(Status::BadRequest, format!("{}: settings {why}", planned.name));
+    let (data, pointers) = (
+        manifest.get_data_words() as usize,
+        manifest.get_pointers() as usize,
+    );
+    let bad = |why: &str| {
+        refused(
+            Status::BadRequest,
+            format!("{}: settings {why}", planned.name),
+        )
+    };
     let mut out = vec![0u64; 1];
     if planned.settings.is_empty() {
         out.resize(1 + data + pointers, 0);
@@ -239,16 +318,24 @@ fn bootstrap(planned: &Planned, programs: &[catalog_entry::Reader]) -> Result<Ve
         // everything it points to after it, in order, so the struct can grow
         // to the manifest's size in place: what follows moves by as much as
         // the struct grows.
-        let settings: Vec<u64> = planned.settings.chunks(8).map(|c| {
-            let mut word = [0u8; 8];
-            word[..c.len()].copy_from_slice(c);
-            u64::from_le_bytes(word)
-        }).collect();
+        let settings: Vec<u64> = planned
+            .settings
+            .chunks(8)
+            .map(|c| {
+                let mut word = [0u8; 8];
+                word[..c.len()].copy_from_slice(c);
+                u64::from_le_bytes(word)
+            })
+            .collect();
         let segment = [sap_ring::as_bytes(&settings)];
-        if !Reader::new(SegmentArray::new(&segment), ReaderOptions::new()).is_canonical().unwrap_or(false) {
+        if !Reader::new(SegmentArray::new(&segment), ReaderOptions::new())
+            .is_canonical()
+            .unwrap_or(false)
+        {
             return Err(bad("that aren't a canonical message"));
         }
-        let (their_data, their_pointers) = root_struct(&settings).ok_or_else(|| bad("that aren't a struct"))?;
+        let (their_data, their_pointers) =
+            root_struct(&settings).ok_or_else(|| bad("that aren't a struct"))?;
         let (d, p) = (their_data.len(), their_pointers.len());
         // An empty struct's pointer may point anywhere (canonically, at
         // itself).
@@ -257,27 +344,45 @@ fn bootstrap(planned: &Planned, programs: &[catalog_entry::Reader]) -> Result<Ve
         }
         out.extend_from_slice(&settings[their_data]);
         out.resize(1 + data, 0);
-        out.extend(settings[their_pointers.clone()].iter().map(|&pointer| moved(pointer, pointers - p)));
+        out.extend(
+            settings[their_pointers.clone()]
+                .iter()
+                .map(|&pointer| moved(pointer, pointers - p)),
+        );
         out.resize(1 + data + pointers, 0);
         if d + p > 0 {
             out.extend_from_slice(&settings[their_pointers.end..]);
         }
     }
     out[0] = ((data as u64) << 32) | ((pointers as u64) << 48);
-    for (index, import) in manifest.get_imports().map_err(|_| bad("with a malformed manifest"))?.iter().enumerate() {
+    for (index, import) in manifest
+        .get_imports()
+        .map_err(|_| bad("with a malformed manifest"))?
+        .iter()
+        .enumerate()
+    {
         let offset = import.get_offset() as usize;
         if offset / 2 >= data {
             return Err(bad("with an import outside the struct"));
         }
         let shift = 32 * (offset % 2);
-        out[1 + offset / 2] = (out[1 + offset / 2] & !(0xffff_ffff << shift)) | ((index as u64) << shift);
+        out[1 + offset / 2] =
+            (out[1 + offset / 2] & !(0xffff_ffff << shift)) | ((index as u64) << shift);
     }
     // Program hashes, each a byte list after everything else; a list
     // pointer's offset counts from the word after the pointer.
-    for hash in manifest.get_program_hashes().map_err(|_| bad("with a malformed manifest"))? {
+    for hash in manifest
+        .get_program_hashes()
+        .map_err(|_| bad("with a malformed manifest"))?
+    {
         let wanted = text(hash.get_program()).ok_or_else(|| bad("with a malformed manifest"))?;
-        let program = programs.iter().find(|&&p| name_of(p) == wanted).ok_or_else(|| refused(Status::NoSuchProgram, format!("no program {wanted}")))?;
-        let bytes = program.get_hash().map_err(|_| bad("with a malformed catalog"))?;
+        let program = programs
+            .iter()
+            .find(|&&p| name_of(p) == wanted)
+            .ok_or_else(|| refused(Status::NoSuchProgram, format!("no program {wanted}")))?;
+        let bytes = program
+            .get_hash()
+            .map_err(|_| bad("with a malformed catalog"))?;
         let at = 1 + data + hash.get_pointer() as usize;
         let start = out.len();
         out.resize(start + bytes.len().div_ceil(8), 0);
@@ -290,10 +395,20 @@ fn bootstrap(planned: &Planned, programs: &[catalog_entry::Reader]) -> Result<Ve
 }
 
 /// Add `planned[index]` to the composition `compositions`.
-fn add(compositions: usize, planned: &[Planned], index: usize, bootstrap: &[u8]) -> Result<(), Refused> {
+fn add(
+    compositions: usize,
+    planned: &[Planned],
+    index: usize,
+    bootstrap: &[u8],
+) -> Result<(), Refused> {
     let p = &planned[index];
     let manifest = manifest_of(p.program);
-    let malformed = || refused(Status::BadRequest, format!("{}: a malformed manifest", p.name));
+    let malformed = || {
+        refused(
+            Status::BadRequest,
+            format!("{}: a malformed manifest", p.name),
+        )
+    };
     let mut scratch = vec![0u8; MAX_MESSAGE_LENGTH * 8];
     let mut allocator = SingleSegmentAllocator::new(&mut scratch);
     let mut message = Builder::new(&mut allocator);
@@ -302,7 +417,9 @@ fn add(compositions: usize, planned: &[Planned], index: usize, bootstrap: &[u8])
     component.set_program(p.program.get_hash().map_err(|_| malformed())?);
     component.set_bootstrap(bootstrap);
     component.set_on_end(p.on_end);
-    component.set_limits(manifest.get_limits().map_err(|_| malformed())?).map_err(|_| malformed())?;
+    component
+        .set_limits(manifest.get_limits().map_err(|_| malformed())?)
+        .map_err(|_| malformed())?;
     let exports = manifest.get_exports().map_err(|_| malformed())?;
     let mut list = component.reborrow().init_exports(exports.len());
     for (i, e) in exports.iter().enumerate() {
@@ -332,33 +449,67 @@ fn add(compositions: usize, planned: &[Planned], index: usize, bootstrap: &[u8])
         }
     }
     let mut out = [0usize; MAX_MESSAGE_LENGTH];
-    let n = words::pack(&message, &mut out).ok_or_else(|| refused(Status::BadRequest, format!("{} is too large for one call", p.name)))?;
-    let reply = endpoint::call(compositions, methods::compositions::ADD, &out[..n], &[], &mut [])
-        .map_err(|e| refused(Status::Refused, format!("adding {}: {e:?}", p.name)))?;
+    let n = words::pack(&message, &mut out).ok_or_else(|| {
+        refused(
+            Status::BadRequest,
+            format!("{} is too large for one call", p.name),
+        )
+    })?;
+    let reply = endpoint::call(
+        compositions,
+        methods::compositions::ADD,
+        &out[..n],
+        &[],
+        &mut [],
+    )
+    .map_err(|e| refused(Status::Refused, format!("adding {}: {e:?}", p.name)))?;
     let label = reply.info.label();
     if label != supervisor_capnp::Status::Ok as usize {
-        let status = u16::try_from(label).ok().and_then(|l| supervisor_capnp::Status::try_from(l).ok());
-        return Err(refused(Status::Refused, format!("the composition refused {}: {status:?}", p.name)));
+        let status = u16::try_from(label)
+            .ok()
+            .and_then(|l| supervisor_capnp::Status::try_from(l).ok());
+        return Err(refused(
+            Status::Refused,
+            format!("the composition refused {}: {status:?}", p.name),
+        ));
     }
     Ok(())
 }
 
 /// Plan what `request` wants and add it all to `compositions`.
-fn resolve(programs: &[catalog_entry::Reader], request: request::Reader, compositions: usize) -> Result<(), Refused> {
-    let components = request.get_components().map_err(|_| refused(Status::BadRequest, "malformed: components"))?;
+fn resolve(
+    programs: &[catalog_entry::Reader],
+    request: request::Reader,
+    compositions: usize,
+) -> Result<(), Refused> {
+    let components = request
+        .get_components()
+        .map_err(|_| refused(Status::BadRequest, "malformed: components"))?;
     let planned = plan(programs, components)?;
     // Every bootstrap first: nothing is added unless all of them can be.
-    let bootstraps = planned.iter().map(|p| bootstrap(p, programs)).collect::<Result<Vec<_>, _>>()?;
+    let bootstraps = planned
+        .iter()
+        .map(|p| bootstrap(p, programs))
+        .collect::<Result<Vec<_>, _>>()?;
     for (i, p) in planned.iter().enumerate() {
         let serving: Vec<String> = planned
             .iter()
-            .filter(|q| q.routes.iter().any(|r| matches!(r, To::Export(provider, ..) if *provider == i)))
+            .filter(|q| {
+                q.routes
+                    .iter()
+                    .any(|r| matches!(r, To::Export(provider, ..) if *provider == i))
+            })
             .map(|q| q.name.clone())
             .collect();
         if serving.is_empty() {
             println!("resolver: {} ({})", p.name, name_of(p.program));
         } else {
-            println!("resolver: {} ({}), serving {}", p.name, name_of(p.program), serving.join(", "));
+            println!(
+                "resolver: {} ({}), serving {}",
+                p.name,
+                name_of(p.program),
+                serving.join(", ")
+            );
         }
         add(compositions, &planned, i, &bootstraps[i])?;
     }
@@ -367,21 +518,38 @@ fn resolve(programs: &[catalog_entry::Reader], request: request::Reader, composi
 
 /// Serve `Resolver` on `endpoint`, forever.
 fn serve(endpoint_cap: usize, programs: &[catalog_entry::Reader]) -> ! {
-    let (page, reply, window) = (slots::alloc().expect("resolver: a slot"), slots::alloc().expect("resolver: a slot"), slots::alloc().expect("resolver: a slot"));
-    account::allocate(process_slot::ACCOUNT, 12, process_slot::CNODE, page).expect("resolver: a page of its account");
-    let root = SlotRef { root: process_slot::CNODE, index: 0, depth: 0 };
+    let (page, reply, window) = (
+        slots::alloc().expect("resolver: a slot"),
+        slots::alloc().expect("resolver: a slot"),
+        slots::alloc().expect("resolver: a slot"),
+    );
+    account::allocate(process_slot::ACCOUNT, 12, process_slot::CNODE, page)
+        .expect("resolver: a page of its account");
+    let root = SlotRef {
+        root: process_slot::CNODE,
+        index: 0,
+        depth: 0,
+    };
     untyped::retype(page, object::REPLY, 0, root, reply, 1).expect("resolver: reply object");
     let mut words = [0usize; MAX_MESSAGE_LENGTH];
     loop {
         endpoint::set_receive_window(process_slot::CNODE, window, 1);
         let message = endpoint::recv(endpoint_cap, reply, &mut words).expect("resolver: receive");
         let words = &words[..message.info.length()];
-        let result = if message.info.label() != methods::resolver::RESOLVE || message.info.extra_caps() != 1 {
-            Err(refused(Status::BadRequest, "not a resolve call with one capability"))
+        let result = if message.info.label() != methods::resolver::RESOLVE
+            || message.info.extra_caps() != 1
+        {
+            Err(refused(
+                Status::BadRequest,
+                "not a resolve call with one capability",
+            ))
         } else {
             let segment = [words::bytes(words)];
             let reader = words::reader(&segment);
-            match reader.get_root::<resolve_params::Reader>().and_then(|p| p.get_request()) {
+            match reader
+                .get_root::<resolve_params::Reader>()
+                .and_then(|p| p.get_request())
+            {
                 Ok(request) => resolve(programs, request, window),
                 Err(_) => Err(refused(Status::BadRequest, "malformed: the request")),
             }
@@ -403,7 +571,13 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     // SAFETY: the loader started this process with its startup record.
     let startup = unsafe { startup::record(a0) };
     let free = startup.free;
-    runtime::start(Resources { cnode: process_slot::CNODE, slots: free.start..free.end, memory: Memory::Account(process_slot::ACCOUNT), vspace: process_slot::VSPACE, heap: HEAP });
+    runtime::start(Resources {
+        cnode: process_slot::CNODE,
+        slots: free.start..free.end,
+        memory: Memory::Account(process_slot::ACCOUNT),
+        vspace: process_slot::VSPACE,
+        heap: HEAP,
+    });
     // The bootstrap message, copied to the heap: aligned words to read.
     let bytes = startup::bootstrap(startup);
     let mut copy = vec![0u64; bytes.len().div_ceil(8)];
@@ -414,17 +588,36 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     let mut options = ReaderOptions::new();
     options.traversal_limit_in_words(Some(1 << 20));
     let reader = Reader::new(SegmentArray::new(&segment), options);
-    let imports = reader.get_root::<resolver_bootstrap::Reader>().expect("resolver: bootstrap message");
-    let compositions = startup::import(startup, imports.get_compositions()).expect("resolver: no compositions import");
-    let endpoint_cap = startup::import(startup, imports.get_endpoint()).expect("resolver: no endpoint import");
-    let programs: Vec<catalog_entry::Reader> = imports.get_programs().expect("resolver: programs").iter().collect();
+    let imports = reader
+        .get_root::<resolver_bootstrap::Reader>()
+        .expect("resolver: bootstrap message");
+    let compositions = startup::import(startup, imports.get_compositions())
+        .expect("resolver: no compositions import");
+    let endpoint_cap =
+        startup::import(startup, imports.get_endpoint()).expect("resolver: no endpoint import");
+    let programs: Vec<catalog_entry::Reader> = imports
+        .get_programs()
+        .expect("resolver: programs")
+        .iter()
+        .collect();
 
     // The boot request, into the supervisor's own composition, started.
     let request = imports.get_request().expect("resolver: request");
     if let Err(Refused(_, why)) = resolve(&programs, request, compositions) {
         panic!("resolver: the boot request: {why}");
     }
-    let reply = endpoint::call(compositions, methods::compositions::ENACT, &[], &[], &mut []).expect("resolver: enact");
-    assert_eq!(reply.info.label(), supervisor_capnp::Status::Ok as usize, "resolver: enacting failed");
+    let reply = endpoint::call(
+        compositions,
+        methods::compositions::ENACT,
+        &[],
+        &[],
+        &mut [],
+    )
+    .expect("resolver: enact");
+    assert_eq!(
+        reply.info.label(),
+        supervisor_capnp::Status::Ok as usize,
+        "resolver: enacting failed"
+    );
     serve(endpoint_cap, &programs)
 }

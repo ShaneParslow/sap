@@ -1,0 +1,134 @@
+//! Invoking a CNode capability: operations on the capabilities in the
+//! CNode's slots. Copy, mint and move put a capability into a slot; delete
+//! and revoke remove capabilities (`crate::slots` does the work); identify
+//! describes one.
+
+use sap_abi::args::{cnode_copy, cnode_slot};
+use sap_abi::{error, identify, label};
+
+use super::{Message, Result};
+use crate::cap::Cap;
+use crate::cspace;
+use crate::slots::{self, Slot};
+
+/// Invoke the CNode capability `cnode`. Every operation names a slot in it
+/// by an address and a depth, resolved from `cnode` as the root
+/// (`sap_abi::args::cnode_slot`, or `cnode_copy`'s destination).
+pub fn invoke(cnode: Cap, m: &mut Message) -> Result {
+    match m.label() {
+        label::CNODE_REVOKE => {
+            let slot = target(cnode, m, cnode_slot::INDEX, cnode_slot::DEPTH)?;
+            // SAFETY: a lookup returns a slot of a live CNode.
+            unsafe { slots::revoke(slot) }?;
+            Ok(0)
+        }
+
+        label::CNODE_DELETE => {
+            let slot = target(cnode, m, cnode_slot::INDEX, cnode_slot::DEPTH)?;
+            // SAFETY: a lookup returns a slot of a live CNode.
+            unsafe { slots::delete(slot) }?;
+            Ok(0)
+        }
+
+        label::CNODE_IDENTIFY => {
+            let slot = target(cnode, m, cnode_slot::INDEX, cnode_slot::DEPTH)?;
+            identify(slot, m)
+        }
+
+        op @ (label::CNODE_COPY | label::CNODE_MINT | label::CNODE_MOVE) => {
+            let dest = target(cnode, m, cnode_copy::DEST_INDEX, cnode_copy::DEST_DEPTH)?;
+            copy_or_move(op, dest, m)
+        }
+
+        _ => Err(error::ILLEGAL_OPERATION),
+    }
+}
+
+/// The slot that message words `index` (its address) and `depth` (how many
+/// bits of the address to resolve) name in the space rooted at `root`.
+fn target(root: Cap, m: &Message, index: usize, depth: usize) -> Result<*mut Slot> {
+    let address = m.word(index)?;
+    let depth = m.word(depth)?;
+    Ok(cspace::lookup_target(root, address, depth)?)
+}
+
+/// CNODE_IDENTIFY of the capability in `slot`: its object type; whether it
+/// is the only capability to its object, is mapped, or is device memory;
+/// and untyped memory's size and physical address.
+fn identify(slot: *mut Slot, m: &mut Message) -> Result {
+    // SAFETY: a lookup returns a slot of a live CNode.
+    let cap = unsafe { (*slot).cap };
+    let object_type = cap.object_type().ok_or(error::FAILED_LOOKUP)?;
+
+    let mut flags = 0;
+    // SAFETY: as above, the slot is live.
+    let exclusive = !matches!(cap, Cap::Untyped { .. }) && unsafe { slots::is_final(slot) };
+    if exclusive {
+        flags |= identify::EXCLUSIVE;
+    }
+    if matches!(cap, Cap::Arch(a) if a.is_mapped()) {
+        flags |= identify::MAPPED;
+    }
+
+    // Untyped memory: its size and place, and whether it is device memory.
+    let (size_bits, paddr) = match cap {
+        Cap::Untyped {
+            size_bits,
+            device,
+            base,
+            ..
+        } => {
+            if device {
+                flags |= identify::DEVICE;
+            }
+            (size_bits as usize, base)
+        }
+
+        _ => (0, 0),
+    };
+
+    m.set_result(identify::OBJECT_TYPE, object_type)?;
+    m.set_result(identify::FLAGS, flags)?;
+    m.set_result(identify::SIZE_BITS, size_bits)?;
+    m.set_result(identify::PADDR, paddr)?;
+    Ok(identify::LENGTH)
+}
+
+/// CNODE_COPY, CNODE_MINT or CNODE_MOVE (`op`) into the empty slot `dest`,
+/// from the source slot the message names (`sap_abi::args::cnode_copy`).
+fn copy_or_move(op: usize, dest: *mut Slot, m: &mut Message) -> Result {
+    use cnode_copy::{DATA, RIGHTS, SOURCE_DEPTH, SOURCE_INDEX, SOURCE_ROOT_CAP};
+
+    let (_, src_root) = m.extra_cap(SOURCE_ROOT_CAP)?;
+    let src = target(src_root, m, SOURCE_INDEX, SOURCE_DEPTH)?;
+
+    // SAFETY: lookups return slots of live CNodes.
+    let src_cap = unsafe { (*src).cap };
+    // SAFETY: as above.
+    let dest_cap = unsafe { (*dest).cap };
+    if !dest_cap.is_null() {
+        return Err(error::DELETE_FIRST);
+    }
+    if src_cap.is_null() {
+        return Err(error::FAILED_LOOKUP);
+    }
+    if src_cap.is_finalising() {
+        return Err(error::ILLEGAL_OPERATION);
+    }
+
+    if op == label::CNODE_MOVE {
+        // SAFETY: both are live slots (lookups), `dest` empty (checked).
+        unsafe { slots::move_cap(src, dest) };
+        return Ok(0);
+    }
+
+    // SAFETY: `src` is a live slot holding `src_cap`.
+    let derived = unsafe { slots::derive(src, src_cap) }?;
+    let mut new = derived.masked(m.word(RIGHTS)?);
+    if op == label::CNODE_MINT {
+        new = new.minted(m.word(DATA)?)?;
+    }
+    // SAFETY: both are live slots, `src` full and `dest` empty (checked).
+    unsafe { slots::insert_derived(new, src, dest) };
+    Ok(0)
+}

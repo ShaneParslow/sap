@@ -28,14 +28,17 @@ use capnp::message::{Builder, SingleSegmentAllocator};
 use sap_interfaces::methods;
 use sap_interfaces::supervisor_capnp::instance::wait_results;
 use sap_interfaces::supervisor_capnp::supervisor::start_params;
-use sap_interfaces::supervisor_capnp::{component, Status};
+use sap_interfaces::supervisor_capnp::{Status, component};
 use sap_interfaces::words;
 use sap_rt::abi::rights;
-use sap_rt::endpoint::{self, Give as Send};
 use sap_rt::account;
+use sap_rt::endpoint::{self, Give as Send};
 
 use super::compose::Scope;
-use super::{drop_original, drop_slot, new_slot, slot, text, Answer, End, StartError, Supervisor, CLIENT_RIGHTS, COMPOSED_BADGE, HANDLE_BADGE, MAX_COMPOSED};
+use super::{
+    Answer, CLIENT_RIGHTS, COMPOSED_BADGE, End, HANDLE_BADGE, MAX_COMPOSED, StartError, Supervisor,
+    drop_original, drop_slot, new_slot, slot, text,
+};
 
 /// A composition started at runtime for a caller.
 pub(super) struct Composed {
@@ -108,7 +111,13 @@ fn answer(reply: usize, end: End) {
 impl Supervisor {
     /// A call on the Supervisor interface from instance `caller`, with `caps`
     /// capabilities in the window.
-    pub(super) fn serve_api(&mut self, caller: usize, label: usize, words: &[usize], caps: usize) -> Answer {
+    pub(super) fn serve_api(
+        &mut self,
+        caller: usize,
+        label: usize,
+        words: &[usize],
+        caps: usize,
+    ) -> Answer {
         if caps == 0 {
             return refuse(Status::BadRequest);
         }
@@ -116,15 +125,26 @@ impl Supervisor {
             methods::supervisor::START => {
                 let segment = [words::bytes(words)];
                 let message = words::reader(&segment);
-                let Ok(component) = message.get_root::<start_params::Reader>().and_then(|p| p.get_component()) else {
+                let Ok(component) = message
+                    .get_root::<start_params::Reader>()
+                    .and_then(|p| p.get_component())
+                else {
                     return refuse(Status::BadRequest);
                 };
-                self.start_for(caller, component, caps).unwrap_or_else(|error| refuse(status(error)))
+                self.start_for(caller, component, caps)
+                    .unwrap_or_else(|error| refuse(status(error)))
             }
             methods::supervisor::COMPOSE => match self.new_composed(caller, caps, true) {
                 Ok(c) => {
                     let composed = self.composed[c].as_ref().expect("init: just made");
-                    Answer::Reply(Status::Ok as usize, Vec::new(), vec![Send::copy(composed.compositions), Send::copy(composed.handle)])
+                    Answer::Reply(
+                        Status::Ok as usize,
+                        Vec::new(),
+                        vec![
+                            Send::copy(composed.compositions),
+                            Send::copy(composed.handle),
+                        ],
+                    )
                 }
                 Err(error) => refuse(status(error)),
             },
@@ -136,23 +156,44 @@ impl Supervisor {
     /// the window's first slot, with the capabilities after it passed:
     /// they move out of the window. With `compositions`, a capability to
     /// add to it too.
-    fn new_composed(&mut self, caller: usize, caps: usize, compositions: bool) -> Result<usize, StartError> {
-        let c = self.composed.iter().position(Option::is_none).ok_or(StartError::Full)?;
+    fn new_composed(
+        &mut self,
+        caller: usize,
+        caps: usize,
+        compositions: bool,
+    ) -> Result<usize, StartError> {
+        let c = self
+            .composed
+            .iter()
+            .position(Option::is_none)
+            .ok_or(StartError::Full)?;
         let take = |i: usize| {
             let s = new_slot();
-            slot(s).move_from(slot(self.window + i)).expect("init: take a capability");
+            slot(s)
+                .move_from(slot(self.window + i))
+                .expect("init: take a capability");
             s
         };
         let payer = take(0);
         let passed = (1..caps).map(take).collect();
         let mint = |badge: usize, rights: usize| {
             let s = new_slot();
-            slot(s).mint_from(slot(self.endpoint), rights, badge).expect("init: badge");
+            slot(s)
+                .mint_from(slot(self.endpoint), rights, badge)
+                .expect("init: badge");
             s
         };
         let handle = mint(HANDLE_BADGE + c, rights::WRITE | rights::GRANT_REPLY);
-        let compositions = if compositions { mint(COMPOSED_BADGE + c, CLIENT_RIGHTS & !rights::GRANT) } else { 0 };
-        let caller_name = self.instances[caller].as_ref().expect("init: no such caller").name.clone();
+        let compositions = if compositions {
+            mint(COMPOSED_BADGE + c, CLIENT_RIGHTS & !rights::GRANT)
+        } else {
+            0
+        };
+        let caller_name = self.instances[caller]
+            .as_ref()
+            .expect("init: no such caller")
+            .name
+            .clone();
         self.composed[c] = Some(Composed {
             caller,
             caller_name,
@@ -174,25 +215,44 @@ impl Supervisor {
     /// `Supervisor.start`: a composition of `component` alone, started at
     /// once; the caller gets the handle and a capability to call each of
     /// its exports, named for the caller.
-    fn start_for(&mut self, caller: usize, component: component::Reader, caps: usize) -> Result<Answer, StartError> {
+    fn start_for(
+        &mut self,
+        caller: usize,
+        component: component::Reader,
+        caps: usize,
+    ) -> Result<Answer, StartError> {
         let c = self.new_composed(caller, caps, false)?;
-        let started = self.add(Scope::Composed(c), component).and_then(|()| self.enact_pending(Scope::Composed(c)));
+        let started = self
+            .add(Scope::Composed(c), component)
+            .and_then(|()| self.enact_pending(Scope::Composed(c)));
         if let Err(error) = started {
             self.end_composed(c, End::Stopped, false);
             return Err(error);
         }
         let composed = self.composed[c].as_ref().expect("init: just started");
-        let (name, caller_name, handle) = (composed.member(text(component.get_name())?), composed.caller_name.clone(), composed.handle);
+        let (name, caller_name, handle) = (
+            composed.member(text(component.get_name())?),
+            composed.caller_name.clone(),
+            composed.handle,
+        );
         let mut give = vec![Send::copy(handle)];
         let mut callers_caps = Vec::new();
-        for export in component.get_exports().map_err(|_| StartError::BadComponent)? {
-            let e = self.export(&name, text(export.get_name())?).ok_or(StartError::BadComponent)?;
+        for export in component
+            .get_exports()
+            .map_err(|_| StartError::BadComponent)?
+        {
+            let e = self
+                .export(&name, text(export.get_name())?)
+                .ok_or(StartError::BadComponent)?;
             let (cap, client) = self.client_cap(e, &caller_name);
             self.clients.push(client);
             give.push(Send::copy(cap));
             callers_caps.push(cap);
         }
-        self.composed[c].as_mut().expect("init: just started").callers_caps = callers_caps;
+        self.composed[c]
+            .as_mut()
+            .expect("init: just started")
+            .callers_caps = callers_caps;
         Ok(Answer::Reply(Status::Ok as usize, Vec::new(), give))
     }
 
@@ -201,7 +261,9 @@ impl Supervisor {
     /// one if `keep` (not when its caller is gone); once answered, or if
     /// not kept, its handle stops working.
     pub(super) fn end_composed(&mut self, c: usize, end: End, keep: bool) {
-        let Some(mut composed) = self.composed[c].take() else { return };
+        let Some(mut composed) = self.composed[c].take() else {
+            return;
+        };
         if composed.ended.is_some() {
             // It ended before: only its handle is left.
             if keep {
@@ -212,7 +274,10 @@ impl Supervisor {
             return;
         }
         for i in 0..self.instances.len() {
-            if self.instances[i].as_ref().is_some_and(|instance| instance.composed == Some(c)) {
+            if self.instances[i]
+                .as_ref()
+                .is_some_and(|instance| instance.composed == Some(c))
+            {
                 self.stop_started_by(i);
                 let instance = self.instances[i].take().expect("init: a member");
                 self.destroy(instance);
@@ -220,7 +285,9 @@ impl Supervisor {
         }
         // Its members' exports go: their endpoints were made from the
         // payer's chunk, and every capability to them with them.
-        let gone: Vec<usize> = (0..self.exports.len()).filter(|&e| composed.members.contains(&self.exports[e].component)).collect();
+        let gone: Vec<usize> = (0..self.exports.len())
+            .filter(|&e| composed.members.contains(&self.exports[e].component))
+            .collect();
         for &e in &gone {
             self.exports[e].endpoint = 0;
         }
@@ -229,7 +296,12 @@ impl Supervisor {
             let _ = account::release(composed.payer, id);
             drop_slot(chunk);
         }
-        for &s in composed.endpoints.iter().chain(&composed.callers_caps).chain(&composed.passed) {
+        for &s in composed
+            .endpoints
+            .iter()
+            .chain(&composed.callers_caps)
+            .chain(&composed.passed)
+        {
             drop_slot(s);
         }
         drop_slot(composed.payer);
@@ -254,7 +326,9 @@ impl Supervisor {
     pub(super) fn serve_handle(&mut self, c: usize, label: usize, reply: usize) -> Answer {
         match label {
             methods::instance::WAIT => {
-                let composed = self.composed[c].as_mut().expect("init: a handle without a composition");
+                let composed = self.composed[c]
+                    .as_mut()
+                    .expect("init: a handle without a composition");
                 if composed.waiter.is_some() {
                     return refuse(Status::BadRequest);
                 }

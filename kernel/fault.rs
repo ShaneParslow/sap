@@ -9,7 +9,8 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use sap_abi::{MessageInfo, fault, rights};
+use sap_abi::message::MessageInfo;
+use sap_abi::{fault, rights};
 
 use crate::cap::Cap;
 use crate::endpoint::{self, Endpoint, Rights};

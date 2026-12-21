@@ -41,17 +41,23 @@ use alloc::vec::Vec;
 use capnp::message::{Builder, Reader, ReaderOptions, SegmentArray, SingleSegmentAllocator};
 use components::memory_capnp::memory_bootstrap;
 use sap_interfaces::memory_capnp::account_control::set_limit_params;
-use sap_interfaces::memory_capnp::memory_account::{allocate_params, allocate_results, child_params, release_params, usage_results};
-use sap_interfaces::memory_capnp::{Status, ROOT_ACCOUNT, ROOT_CONTROL};
+use sap_interfaces::memory_capnp::memory_account::{
+    allocate_params, allocate_results, child_params, release_params, usage_results,
+};
+use sap_interfaces::memory_capnp::{ROOT_ACCOUNT, ROOT_CONTROL, Status};
 
-const _: () = assert!(ROOT_ACCOUNT == 2 && ROOT_CONTROL == 3, "the root account is index 0");
+const _: () = assert!(
+    ROOT_ACCOUNT == 2 && ROOT_CONTROL == 3,
+    "the root account is index 0"
+);
 use sap_interfaces::{methods, words};
 use sap_process::process_slot;
-use sap_rt::abi::{identify, object, rights, MAX_MESSAGE_LENGTH};
+use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
+use sap_rt::abi::{identify, object, rights};
 use sap_rt::cnode::SlotRef;
 use sap_rt::endpoint::{self, Give};
 use sap_rt::runtime::{self, Memory, Resources};
-use sap_rt::{println, startup, slots, untyped};
+use sap_rt::{println, slots, startup, untyped};
 
 /// The smallest and largest chunks.
 const MIN_BITS: u8 = 12;
@@ -71,7 +77,10 @@ enum State {
     /// Retyped into two halves.
     Split([usize; 2]),
     /// A chunk an account holds.
-    Out { account: usize, id: u64 },
+    Out {
+        account: usize,
+        id: u64,
+    },
     /// Merged back into its whole; the entry is unused.
     Gone,
 }
@@ -121,11 +130,15 @@ impl Manager {
         if account.parent.is_none() || !account.alive {
             return 0;
         }
-        account.reservation.saturating_sub(account.reserved_by_children + account.own)
+        account
+            .reservation
+            .saturating_sub(account.reserved_by_children + account.own)
     }
 
     fn set_aside(&self) -> u64 {
-        (0..self.accounts.len()).map(|a| self.unused_reservation(a)).sum()
+        (0..self.accounts.len())
+            .map(|a| self.unused_reservation(a))
+            .sum()
     }
 
     /// `a` and the accounts above it.
@@ -138,7 +151,10 @@ impl Manager {
             return Err(Status::BadRequest);
         }
         let size = 1u64 << bits;
-        if self.chain(a).any(|x| self.accounts[x].used + size > self.accounts[x].limit) {
+        if self
+            .chain(a)
+            .any(|x| self.accounts[x].used + size > self.accounts[x].limit)
+        {
             return Err(Status::OverLimit);
         }
         // Its own unused reservation, then what nobody has reserved.
@@ -147,7 +163,10 @@ impl Manager {
             return Err(Status::OutOfMemory);
         }
         let block = self.take(bits)?;
-        self.blocks[block].state = State::Out { account: a, id: self.next_id };
+        self.blocks[block].state = State::Out {
+            account: a,
+            id: self.next_id,
+        };
         self.next_id += 1;
         self.accounts[a].own += size;
         for x in self.chain(a).collect::<Vec<_>>() {
@@ -160,7 +179,10 @@ impl Manager {
     /// A free block of exactly `bits`, splitting a larger one if need be.
     fn take(&mut self, bits: u8) -> Result<usize> {
         let fits = |b: &Block| b.state == State::Free && b.bits >= bits;
-        let mut block = (0..self.blocks.len()).filter(|&i| fits(&self.blocks[i])).min_by_key(|&i| self.blocks[i].bits).ok_or(Status::OutOfMemory)?;
+        let mut block = (0..self.blocks.len())
+            .filter(|&i| fits(&self.blocks[i]))
+            .min_by_key(|&i| self.blocks[i].bits)
+            .ok_or(Status::OutOfMemory)?;
         while self.blocks[block].bits > bits {
             block = self.split(block)?;
         }
@@ -171,13 +193,32 @@ impl Manager {
     fn split(&mut self, block: usize) -> Result<usize> {
         let (bits, paddr) = (self.blocks[block].bits - 1, self.blocks[block].paddr);
         let first = slots::alloc_range(2).ok_or(Status::Full)?;
-        let root = SlotRef { root: process_slot::CNODE, index: 0, depth: 0 };
-        if untyped::retype(self.blocks[block].slot, object::UNTYPED, bits as usize, root, first, 2).is_err() {
+        let root = SlotRef {
+            root: process_slot::CNODE,
+            index: 0,
+            depth: 0,
+        };
+        if untyped::retype(
+            self.blocks[block].slot,
+            object::UNTYPED,
+            bits as usize,
+            root,
+            first,
+            2,
+        )
+        .is_err()
+        {
             slots::free_range(first, 2);
             return Err(Status::Full);
         }
         let halves = [0, 1].map(|i| {
-            let half = Block { slot: first + i, bits, paddr: paddr + ((i as u64) << bits), parent: Some(block), state: State::Free };
+            let half = Block {
+                slot: first + i,
+                bits,
+                paddr: paddr + ((i as u64) << bits),
+                parent: Some(block),
+                state: State::Free,
+            };
             match self.blocks.iter().position(|b| b.state == State::Gone) {
                 Some(unused) => {
                     self.blocks[unused] = half;
@@ -196,7 +237,9 @@ impl Manager {
     /// Take chunk `block` back: revoke its original, destroying the copy
     /// and everything made from it, and merge it with its free half.
     fn reclaim(&mut self, block: usize) {
-        let State::Out { account, .. } = self.blocks[block].state else { return };
+        let State::Out { account, .. } = self.blocks[block].state else {
+            return;
+        };
         let size = 1u64 << self.blocks[block].bits;
         let _ = slot(self.blocks[block].slot).revoke();
         self.blocks[block].state = State::Free;
@@ -207,7 +250,9 @@ impl Manager {
         self.free += size;
         let mut block = block;
         while let Some(parent) = self.blocks[block].parent {
-            let State::Split(halves) = self.blocks[parent].state else { break };
+            let State::Split(halves) = self.blocks[parent].state else {
+                break;
+            };
             if halves.iter().any(|&h| self.blocks[h].state != State::Free) {
                 break;
             }
@@ -222,7 +267,11 @@ impl Manager {
     }
 
     fn release(&mut self, a: usize, id: u64) -> Result<()> {
-        let block = self.blocks.iter().position(|b| b.state == State::Out { account: a, id }).ok_or(Status::NoSuchChunk)?;
+        let block = self
+            .blocks
+            .iter()
+            .position(|b| b.state == State::Out { account: a, id })
+            .ok_or(Status::NoSuchChunk)?;
         self.reclaim(block);
         Ok(())
     }
@@ -245,21 +294,46 @@ impl Manager {
         let index = match self.accounts.iter().position(|x| !x.alive) {
             Some(index) => index,
             None => {
-                self.accounts.push(Account { parent: None, reservation: 0, limit: 0, own: 0, used: 0, reserved_by_children: 0, account_cap: 0, control_cap: 0, alive: false });
+                self.accounts.push(Account {
+                    parent: None,
+                    reservation: 0,
+                    limit: 0,
+                    own: 0,
+                    used: 0,
+                    reserved_by_children: 0,
+                    account_cap: 0,
+                    control_cap: 0,
+                    alive: false,
+                });
                 self.accounts.len() - 1
             }
         };
         let caps = slots::alloc_range(2).ok_or(Status::Full)?;
         let badge = (index + 1) * 2;
         let endpoint = slot(self.endpoint);
-        if slot(caps).mint_from(endpoint, HOLDER_RIGHTS, badge).is_err() || slot(caps + 1).mint_from(endpoint, CONTROLLER_RIGHTS, badge + 1).is_err() {
+        if slot(caps)
+            .mint_from(endpoint, HOLDER_RIGHTS, badge)
+            .is_err()
+            || slot(caps + 1)
+                .mint_from(endpoint, CONTROLLER_RIGHTS, badge + 1)
+                .is_err()
+        {
             let _ = slot(caps).delete();
             slots::free_range(caps, 2);
             return Err(Status::Full);
         }
         self.accounts[a].reserved_by_children += reservation;
-        self.accounts[index] =
-            Account { parent: Some(a), reservation, limit, own: 0, used: 0, reserved_by_children: 0, account_cap: caps, control_cap: caps + 1, alive: true };
+        self.accounts[index] = Account {
+            parent: Some(a),
+            reservation,
+            limit,
+            own: 0,
+            used: 0,
+            reserved_by_children: 0,
+            account_cap: caps,
+            control_cap: caps + 1,
+            alive: true,
+        };
         Ok(index)
     }
 
@@ -298,7 +372,9 @@ impl Manager {
 
     fn set_limit(&mut self, a: usize, limit: u64) -> Result<()> {
         let account = &self.accounts[a];
-        let ceiling = account.parent.map_or(self.total, |p| self.accounts[p].limit);
+        let ceiling = account
+            .parent
+            .map_or(self.total, |p| self.accounts[p].limit);
         if limit < account.reservation {
             return Err(Status::BadRequest);
         }
@@ -311,17 +387,28 @@ impl Manager {
 
     /// Serve one call on account `a`'s own capability (`control` false) or
     /// its control: the reply's label, words and capability.
-    fn serve(&mut self, a: usize, control: bool, label: usize, words: &[usize], out: &mut [usize]) -> (Status, usize, Option<[usize; 2]>) {
+    fn serve(
+        &mut self,
+        a: usize,
+        control: bool,
+        label: usize,
+        words: &[usize],
+        out: &mut [usize],
+    ) -> (Status, usize, Option<[usize; 2]>) {
         let segment = [words::bytes(words)];
         let reader = words::reader(&segment);
         let refused = |status| (status, 0, None);
         match (control, label) {
             (false, methods::memory_account::ALLOCATE) => {
-                let Ok(params) = reader.get_root::<allocate_params::Reader>() else { return refused(Status::BadRequest) };
+                let Ok(params) = reader.get_root::<allocate_params::Reader>() else {
+                    return refused(Status::BadRequest);
+                };
                 match self.allocate(a, params.get_size_bits()) {
                     Ok(block) => {
                         let b = &self.blocks[block];
-                        let State::Out { id, .. } = b.state else { unreachable!("an allocated block is out") };
+                        let State::Out { id, .. } = b.state else {
+                            unreachable!("an allocated block is out")
+                        };
                         let n = encode::<allocate_results::Owned>(out, |mut r| {
                             r.set_id(id);
                             r.set_paddr(b.paddr);
@@ -332,13 +419,21 @@ impl Manager {
                 }
             }
             (false, methods::memory_account::RELEASE) => {
-                let Ok(params) = reader.get_root::<release_params::Reader>() else { return refused(Status::BadRequest) };
+                let Ok(params) = reader.get_root::<release_params::Reader>() else {
+                    return refused(Status::BadRequest);
+                };
                 refused(self.release(a, params.get_id()).err().unwrap_or(Status::Ok))
             }
             (false, methods::memory_account::CHILD) => {
-                let Ok(params) = reader.get_root::<child_params::Reader>() else { return refused(Status::BadRequest) };
+                let Ok(params) = reader.get_root::<child_params::Reader>() else {
+                    return refused(Status::BadRequest);
+                };
                 match self.child(a, params.get_reservation(), params.get_limit()) {
-                    Ok(c) => (Status::Ok, 0, Some([self.accounts[c].account_cap, self.accounts[c].control_cap])),
+                    Ok(c) => (
+                        Status::Ok,
+                        0,
+                        Some([self.accounts[c].account_cap, self.accounts[c].control_cap]),
+                    ),
                     Err(status) => refused(status),
                 }
             }
@@ -356,8 +451,14 @@ impl Manager {
                 refused(Status::Ok)
             }
             (true, methods::account_control::SET_LIMIT) => {
-                let Ok(params) = reader.get_root::<set_limit_params::Reader>() else { return refused(Status::BadRequest) };
-                refused(self.set_limit(a, params.get_limit()).err().unwrap_or(Status::Ok))
+                let Ok(params) = reader.get_root::<set_limit_params::Reader>() else {
+                    return refused(Status::BadRequest);
+                };
+                refused(
+                    self.set_limit(a, params.get_limit())
+                        .err()
+                        .unwrap_or(Status::Ok),
+                )
             }
             (true, methods::account_control::DESTROY) if a != 0 => {
                 self.end(a);
@@ -387,12 +488,38 @@ fn manager(startup: &'static sap_process::Startup) -> core::result::Result<Manag
     let mut blocks = Vec::new();
     for cap in import(imports.get_ram())..startup.imports.end {
         let region = slot(cap).identify().expect("memory: a RAM import");
-        assert!(region.object_type == object::UNTYPED && region.flags & identify::DEVICE == 0, "memory: RAM that isn't RAM");
-        blocks.push(Block { slot: cap, bits: region.size_bits as u8, paddr: region.paddr as u64, parent: None, state: State::Free });
+        assert!(
+            region.object_type == object::UNTYPED && region.flags & identify::DEVICE == 0,
+            "memory: RAM that isn't RAM"
+        );
+        blocks.push(Block {
+            slot: cap,
+            bits: region.size_bits as u8,
+            paddr: region.paddr as u64,
+            parent: None,
+            state: State::Free,
+        });
     }
     let total = blocks.iter().map(|b| 1u64 << b.bits).sum();
-    let root = Account { parent: None, reservation: total, limit: total, own: 0, used: 0, reserved_by_children: 0, account_cap: 0, control_cap: 0, alive: true };
-    Ok(Manager { endpoint: import(imports.get_endpoint()), blocks, accounts: vec![root], next_id: 1, total, free: total })
+    let root = Account {
+        parent: None,
+        reservation: total,
+        limit: total,
+        own: 0,
+        used: 0,
+        reserved_by_children: 0,
+        account_cap: 0,
+        control_cap: 0,
+        alive: true,
+    };
+    Ok(Manager {
+        endpoint: import(imports.get_endpoint()),
+        blocks,
+        accounts: vec![root],
+        next_id: 1,
+        total,
+        free: total,
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -401,11 +528,26 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     let startup = unsafe { startup::record(a0) };
     let free = startup.free;
     let reply = free.start;
-    let root = SlotRef { root: process_slot::CNODE, index: 0, depth: 0 };
-    untyped::retype(process_slot::UNTYPED, object::REPLY, 0, root, reply, 1).expect("memory: reply object");
-    runtime::start(Resources { cnode: process_slot::CNODE, slots: free.start + 1..free.end, memory: Memory::Untyped(process_slot::UNTYPED), vspace: process_slot::VSPACE, heap: HEAP });
+    let root = SlotRef {
+        root: process_slot::CNODE,
+        index: 0,
+        depth: 0,
+    };
+    untyped::retype(process_slot::UNTYPED, object::REPLY, 0, root, reply, 1)
+        .expect("memory: reply object");
+    runtime::start(Resources {
+        cnode: process_slot::CNODE,
+        slots: free.start + 1..free.end,
+        memory: Memory::Untyped(process_slot::UNTYPED),
+        vspace: process_slot::VSPACE,
+        heap: HEAP,
+    });
     let mut manager = manager(startup).expect("memory: bootstrap message");
-    println!("memory: {} MiB of RAM in {} regions", manager.total >> 20, manager.blocks.len());
+    println!(
+        "memory: {} MiB of RAM in {} regions",
+        manager.total >> 20,
+        manager.blocks.len()
+    );
 
     let mut words = [0usize; MAX_MESSAGE_LENGTH];
     let mut out = [0usize; 16];

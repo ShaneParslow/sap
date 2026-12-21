@@ -3,6 +3,15 @@
 //! (`super::zombie`); endpoints and notifications are closed in steps
 //! (`super::close`). See design/kernel.md, "Preemptible delete".
 
+use super::close::{can_wait_on, close, close_step};
+use super::derivation::{empty, has_children, is_final, move_cap, swap};
+use super::zombie::{Zombie, become_zombie, moved, set_remaining, set_top, splice, unlink, zombie};
+use super::{SLOT_BITS, Slot};
+use crate::cap::Cap;
+use crate::cspace::slot_at;
+use crate::preempt::{self, Preempted};
+use crate::{endpoint, notification};
+
 /// Delete the capability in `slot`. If it was the last capability to its
 /// object, the object is finalised: a thread stops, the threads waiting on
 /// an endpoint or notification are woken, a mapped frame is unmapped, and a
@@ -440,7 +449,7 @@ unsafe fn bury(z: *mut Slot) {
 /// # Safety
 /// `slot` must be a live slot holding `cap` (or, for a closing capability,
 /// the object it stands for); `last` whether it is the object's last.
-unsafe fn remove(slot: *mut Slot, cap: Cap, last: bool) {
+pub(super) unsafe fn remove(slot: *mut Slot, cap: Cap, last: bool) {
     #[cfg(feature = "audit")]
     if last {
         crate::audit::ledger::finalised(&cap);
@@ -464,16 +473,16 @@ fn stop_thread(cap: Cap) {
 /// A run of slots that deletion walks: a CNode's table or a thread's own
 /// slots.
 #[derive(Clone, Copy)]
-struct Container {
-    base: *mut Slot,
+pub(super) struct Container {
+    pub(super) base: *mut Slot,
     /// Bytes from one slot to the next.
-    stride: usize,
-    count: usize,
+    pub(super) stride: usize,
+    pub(super) count: usize,
 }
 
 impl Container {
     /// The slots `cap` holds, if it names a container.
-    fn of(cap: Cap) -> Option<Container> {
+    pub(super) fn of(cap: Cap) -> Option<Container> {
         match cap {
             Cap::CNode { ptr, radix, .. } => Some(Container {
                 base: slot_at(ptr, 0),
@@ -497,11 +506,11 @@ impl Container {
         }
     }
 
-    fn slot(&self, index: usize) -> *mut Slot {
+    pub(super) fn slot(&self, index: usize) -> *mut Slot {
         self.base.wrapping_byte_add(index * self.stride)
     }
 
-    fn contains(&self, slot: *mut Slot) -> bool {
+    pub(super) fn contains(&self, slot: *mut Slot) -> bool {
         let start = self.base.addr();
         let end = start + self.count * self.stride;
         (start..end).contains(&slot.addr())

@@ -20,11 +20,11 @@ use core::ptr;
 use sap_abi::object;
 
 use crate::cap::Cap;
-use crate::cspace::{SLOT_BITS, Slot};
 use crate::endpoint::{ENDPOINT_BITS, REPLY_BITS};
 use crate::global::Global;
 use crate::mm::{BootAllocator, PAGE_SIZE};
 use crate::notification::NOTIFICATION_BITS;
+use crate::slots::{SLOT_BITS, Slot};
 use crate::thread::{TCB_BITS, TCB_SLOTS, Tcb};
 
 /// How many objects the ledger holds.

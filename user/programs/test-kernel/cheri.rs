@@ -1,6 +1,6 @@
 //! CHERI capabilities in user registers, when the kernel enables them.
 
-use sap_rt::abi::BootInfo;
+use sap_rt::abi::root_task::BootInfo;
 use sap_rt::{println, sys};
 
 /// The top of user addresses, which user capabilities are bounded to.

@@ -1,7 +1,7 @@
 //! Capability spaces: how a thread names its capabilities.
 //!
 //! A thread's capability space is the tree of CNodes reachable from the
-//! CNode capability its TCB holds (`thread::CSPACE_SLOT`, set by
+//! CNode capability its TCB holds (`thread::CSPACE_ROOT_SLOT`, set by
 //! TCB_CONFIGURE). A capability address (a CPtr) is resolved through that
 //! tree like a page-table walk: each CNode consumes `guard_bits` bits that
 //! must equal its guard, then `radix` bits that index a slot. If that slot
@@ -35,7 +35,7 @@ fn mask(bits: u32) -> usize {
 }
 
 /// The slot at index `i` of the CNode at kernel address `cnode`.
-fn slot_at(cnode: usize, i: usize) -> *mut Slot {
+pub(crate) fn slot_at(cnode: usize, i: usize) -> *mut Slot {
     (cnode + (i << SLOT_BITS)) as *mut Slot
 }
 

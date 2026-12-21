@@ -16,16 +16,13 @@
 
 use core::ptr;
 
+use sap_abi::syscall::register::notification::{BITS, ERROR};
+
 use crate::sched;
 use crate::thread::{Tcb, ThreadState};
 
 /// log2 of a notification's size in memory.
 pub const NOTIFICATION_BITS: usize = 5;
-
-// Result registers of WAIT, as `syscall::notification_call` sets them: a0
-// the bits, a1 the error code.
-const BITS: usize = 0;
-const ERROR: usize = 1;
 
 #[repr(C)]
 pub struct Notification {
@@ -147,7 +144,7 @@ pub unsafe fn cancel(tcb: *mut Tcb) {
     unsafe { dequeue(ntfn, tcb) };
 }
 
-/// One step of deleting the last capability to `ntfn` (`cspace::close`):
+/// One step of deleting the last capability to `ntfn` (`slots::close`):
 /// the first waiter's `Wait` is restarted, so it runs again, finds the
 /// capability gone and fails. Returns whether threads still wait.
 ///

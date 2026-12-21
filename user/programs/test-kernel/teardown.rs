@@ -10,7 +10,9 @@
 //! untyped regions, so either side can be revoked while the other lives.
 //! Nothing here blocks the test's own thread: when it receives, it polls.
 
-use sap_rt::abi::{BootInfo, object, recv_source, rights};
+use sap_rt::abi::root_task::BootInfo;
+use sap_rt::abi::syscall::recv_source;
+use sap_rt::abi::{object, rights};
 use sap_rt::{endpoint, notification, println, sys, tcb};
 
 use crate::support::{Entry, make, make_many, ok, slot, spawn_with, try_retype, untyped_at_least};

@@ -9,12 +9,13 @@
 //! An all-zero `Cap` is `Cap::Null`, so zeroed memory is a table of empty
 //! slots.
 
-use sap_abi::object;
+use sap_abi::args::cnode_copy::GUARD_SIZE_BITS;
+use sap_abi::{error, object};
 
 use crate::arch::{self, ArchCap};
-use crate::cspace::SLOT_BITS;
 use crate::endpoint::{ENDPOINT_BITS, REPLY_BITS};
 use crate::notification::NOTIFICATION_BITS;
+use crate::slots::SLOT_BITS;
 use crate::thread::TCB_BITS;
 
 // `repr(u8)` gives a defined layout with the tag first and tag 0 = Null;
@@ -263,4 +264,48 @@ impl Cap {
             other => other,
         }
     }
+
+    /// The capability as CNODE_MINT makes it from `data`
+    /// (`sap_abi::args::cnode_copy::DATA`): a CNode capability with a new
+    /// guard, or an unbadged notification or endpoint capability with
+    /// `data` as its badge. A badge, once set, can't be changed.
+    pub fn minted(&self, data: usize) -> Result<Cap, usize> {
+        match *self {
+            Cap::CNode { ptr, radix, .. } => {
+                let guard_bits = (data & mask(GUARD_SIZE_BITS)) as u8;
+                if radix as usize + guard_bits as usize > usize::BITS as usize {
+                    return Err(error::RANGE_ERROR);
+                }
+                Ok(Cap::CNode {
+                    ptr,
+                    radix,
+                    guard_bits,
+                    guard: data >> GUARD_SIZE_BITS,
+                })
+            }
+
+            Cap::Notification { badge: 0, .. } | Cap::Endpoint { badge: 0, .. } => {
+                Ok(self.with_badge(data))
+            }
+
+            Cap::Notification { .. } | Cap::Endpoint { .. } => Err(error::ILLEGAL_OPERATION),
+
+            other => Ok(other),
+        }
+    }
+
+    /// A notification or endpoint capability with `badge` instead of its
+    /// own; any other capability unchanged.
+    pub fn with_badge(&self, badge: usize) -> Cap {
+        match *self {
+            Cap::Notification { rights, ptr, .. } => Cap::Notification { rights, ptr, badge },
+            Cap::Endpoint { rights, ptr, .. } => Cap::Endpoint { rights, ptr, badge },
+            other => other,
+        }
+    }
+}
+
+/// The low `bits` bits set.
+const fn mask(bits: usize) -> usize {
+    (1 << bits) - 1
 }

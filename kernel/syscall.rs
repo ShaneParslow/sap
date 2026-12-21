@@ -2,7 +2,7 @@
 //! calling thread; arguments and results are in its saved argument
 //! registers, numbered by `UserContext::arg` and `set_result`.
 //!
-//! `CALL` on a kernel object invokes it (`invocation.rs`); on an endpoint it
+//! `CALL` on a kernel object invokes it (`invocation`); on an endpoint it
 //! is IPC, like SEND, RECV, REPLY and REPLY_RECV (`endpoint.rs`). SIGNAL,
 //! WAIT and POLL act on notifications (`notification.rs`).
 //!
@@ -14,12 +14,14 @@
 //! TODO: make the debug calls debug-build only once a userspace log service
 //! exists (I6).
 
+use sap_abi::error;
 use sap_abi::rights::{GRANT, GRANT_REPLY, READ, WRITE};
+use sap_abi::syscall::recv_source;
+use sap_abi::syscall::register::{ipc, notification as ntfn_reg, simple};
 use sap_abi::syscall::{
     CALL, DEBUG_HALT, DEBUG_PUTCHAR, NB_RECV, NB_SEND, POLL, RECV, REPLY, REPLY_RECV, SEND, SIGNAL,
     WAIT, YIELD,
 };
-use sap_abi::{error, recv_source};
 
 use crate::cap::Cap;
 use crate::endpoint::{self, Endpoint, Reply};
@@ -86,20 +88,20 @@ pub unsafe fn handle(tcb: *mut Tcb) {
     // SAFETY: exactly this function's own guarantee.
     let caller = unsafe { Caller::new(tcb) };
     let number = caller.number();
-    let first = caller.arg(0);
+    let argument = caller.arg(simple::ARGUMENT);
 
     match number {
-        DEBUG_PUTCHAR => crate::arch::console_write(&[first as u8]),
+        DEBUG_PUTCHAR => crate::arch::console_write(&[argument as u8]),
 
         DEBUG_HALT => {
-            let failure = first != 0;
+            let failure = argument != 0;
             let outcome = if failure { "failure" } else { "success" };
             crate::info!("halted by user ({outcome})");
             crate::arch::shutdown(failure)
         }
 
         YIELD => sched::yield_current(),
-        CALL if is_endpoint(caller, first) => ipc(CALL, caller),
+        CALL if is_endpoint(caller, caller.arg(ipc::CAPABILITY)) => ipc(CALL, caller),
 
         CALL => {
             // SAFETY: the caller is the live current thread and nothing
@@ -112,7 +114,7 @@ pub unsafe fn handle(tcb: *mut Tcb) {
 
         unknown => {
             crate::warn!("syscall: unknown or unimplemented call {unknown:#x}");
-            caller.set_result(0, ERROR_UNKNOWN);
+            caller.set_result(simple::RESULT, ERROR_UNKNOWN);
         }
     }
 }
@@ -120,7 +122,7 @@ pub unsafe fn handle(tcb: *mut Tcb) {
 /// SIGNAL, WAIT and POLL. Results: `a0` = badge bits, `a1` = error code;
 /// for POLL, `a2` = whether a signal was pending.
 fn notification_call(number: usize, caller: Caller) {
-    let cptr = caller.arg(0);
+    let cptr = caller.arg(ntfn_reg::CAPABILITY);
     let Ok((_, cap)) = cspace::lookup_cap(caller.cspace(), cptr) else {
         return fail(caller, error::FAILED_LOOKUP);
     };
@@ -143,7 +145,7 @@ fn notification_call(number: usize, caller: Caller) {
         SIGNAL => {
             // SAFETY: a notification capability names a live notification.
             unsafe { notification::signal(ntfn, badge) };
-            caller.set_result(0, 0);
+            caller.set_result(ntfn_reg::BITS, 0);
         }
 
         WAIT => {
@@ -151,7 +153,7 @@ fn notification_call(number: usize, caller: Caller) {
             // live, running thread (`Caller`).
             let pending = unsafe { notification::wait(ntfn, caller.tcb()) };
             match pending {
-                Some(bits) => caller.set_result(0, bits),
+                Some(bits) => caller.set_result(ntfn_reg::BITS, bits),
                 // Blocked: the results arrive when a signal wakes it.
                 None => return,
             }
@@ -160,17 +162,17 @@ fn notification_call(number: usize, caller: Caller) {
         _ => {
             // SAFETY: the notification is live (as above).
             let pending = unsafe { notification::poll(ntfn) };
-            caller.set_result(0, pending.unwrap_or(0));
-            caller.set_result(2, pending.is_some() as usize);
+            caller.set_result(ntfn_reg::BITS, pending.unwrap_or(0));
+            caller.set_result(ntfn_reg::PENDING, pending.is_some() as usize);
         }
     }
-    caller.set_result(1, error::OK);
+    caller.set_result(ntfn_reg::ERROR, error::OK);
 }
 
 /// End a notification call with error `code`.
 fn fail(caller: Caller, code: usize) {
-    caller.set_result(0, 0);
-    caller.set_result(1, code);
+    caller.set_result(ntfn_reg::BITS, 0);
+    caller.set_result(ntfn_reg::ERROR, code);
 }
 
 /// Whether `cptr` names an endpoint in the caller's space.
@@ -181,7 +183,7 @@ fn is_endpoint(caller: Caller, cptr: usize) -> bool {
 
 /// End an IPC call with error `code`: nothing received.
 fn ipc_fail(caller: Caller, code: usize) {
-    caller.set_result(6, recv_source::NOTHING);
+    caller.set_result(ipc::SOURCE, recv_source::NOTHING);
     // SAFETY: the caller's TCB is live and nothing refers to its registers
     // (`Caller`).
     unsafe { endpoint::set_error(caller.tcb(), code) };
@@ -191,8 +193,8 @@ fn ipc_fail(caller: Caller, code: usize) {
 /// REPLY_RECV. `a0` = endpoint, `a6` = reply object (0 for none); results,
 /// including the `a7` error code, are written by `endpoint.rs`.
 fn ipc(number: usize, caller: Caller) {
-    let ep_cptr = caller.arg(0);
-    let reply_cptr = caller.arg(6);
+    let ep_cptr = caller.arg(ipc::CAPABILITY);
+    let reply_cptr = caller.arg(ipc::REPLY);
     let root = caller.cspace();
     let tcb = caller.tcb();
 

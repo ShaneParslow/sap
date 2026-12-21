@@ -2,11 +2,12 @@
 //! (index, depth) pair within it; for a single-level CNode, the depth is
 //! the full word, and the index is the slot number.
 
+use sap_abi::args::{cnode_copy, cnode_slot};
 use sap_abi::{identify, label};
 
-use crate::sys::{invoke, Error};
+use crate::sys::{Error, invoke};
 
-/// The depth that names a slot of the root task's CNode by its number.
+/// The depth that names a slot of a single-level CNode by its number.
 pub const WORD: usize = usize::BITS as usize;
 
 /// What a capability is, without invoking it (`SlotRef::identify`).
@@ -46,39 +47,69 @@ impl SlotRef {
     /// Slot `index` of the CNode capability at `root` in this thread's own
     /// capability space, named at full depth.
     pub const fn new(root: usize, index: usize) -> Self {
-        Self { root, index, depth: WORD }
+        Self {
+            root,
+            index,
+            depth: WORD,
+        }
     }
 
     pub fn copy_from(self, src: SlotRef, rights: usize) -> Result<(), Error> {
-        invoke(self.root, label::CNODE_COPY, &[self.index, self.depth, src.index, src.depth, rights], &[src.root]).map(drop)
+        let mut words = [0; cnode_copy::COPY_LENGTH];
+        self.fill_copy(&mut words, src);
+        words[cnode_copy::RIGHTS] = rights;
+        invoke(self.root, label::CNODE_COPY, &words, &[src.root]).map(drop)
     }
 
     pub fn mint_from(self, src: SlotRef, rights: usize, data: usize) -> Result<(), Error> {
-        let words = [self.index, self.depth, src.index, src.depth, rights, data];
+        let mut words = [0; cnode_copy::MINT_LENGTH];
+        self.fill_copy(&mut words, src);
+        words[cnode_copy::RIGHTS] = rights;
+        words[cnode_copy::DATA] = data;
         invoke(self.root, label::CNODE_MINT, &words, &[src.root]).map(drop)
     }
 
     pub fn move_from(self, src: SlotRef) -> Result<(), Error> {
-        invoke(self.root, label::CNODE_MOVE, &[self.index, self.depth, src.index, src.depth], &[src.root]).map(drop)
+        let mut words = [0; cnode_copy::MOVE_LENGTH];
+        self.fill_copy(&mut words, src);
+        invoke(self.root, label::CNODE_MOVE, &words, &[src.root]).map(drop)
     }
 
     pub fn delete(self) -> Result<(), Error> {
-        invoke(self.root, label::CNODE_DELETE, &[self.index, self.depth], &[]).map(drop)
+        invoke(self.root, label::CNODE_DELETE, &self.slot_words(), &[]).map(drop)
     }
 
     pub fn revoke(self) -> Result<(), Error> {
-        invoke(self.root, label::CNODE_REVOKE, &[self.index, self.depth], &[]).map(drop)
+        invoke(self.root, label::CNODE_REVOKE, &self.slot_words(), &[]).map(drop)
     }
 
     /// Describe the capability in the slot without invoking it. Use this
     /// before invoking a capability someone else sent: invoking one of
     /// unexpected type does what that type does (on an endpoint, it calls).
     pub fn identify(self) -> Result<Identity, Error> {
-        invoke(self.root, label::CNODE_IDENTIFY, &[self.index, self.depth], &[]).map(|r| Identity {
+        let r = invoke(self.root, label::CNODE_IDENTIFY, &self.slot_words(), &[])?;
+        Ok(Identity {
             object_type: r[identify::OBJECT_TYPE],
             flags: r[identify::FLAGS],
             size_bits: r[identify::SIZE_BITS],
             paddr: r[identify::PADDR],
         })
+    }
+
+    /// The message words naming this slot (`sap_abi::args::cnode_slot`).
+    fn slot_words(self) -> [usize; cnode_slot::LENGTH] {
+        let mut words = [0; cnode_slot::LENGTH];
+        words[cnode_slot::INDEX] = self.index;
+        words[cnode_slot::DEPTH] = self.depth;
+        words
+    }
+
+    /// Fill in the destination (this slot) and source words of a copy,
+    /// mint or move (`sap_abi::args::cnode_copy`).
+    fn fill_copy(self, words: &mut [usize], src: SlotRef) {
+        words[cnode_copy::DEST_INDEX] = self.index;
+        words[cnode_copy::DEST_DEPTH] = self.depth;
+        words[cnode_copy::SOURCE_INDEX] = src.index;
+        words[cnode_copy::SOURCE_DEPTH] = src.depth;
     }
 }

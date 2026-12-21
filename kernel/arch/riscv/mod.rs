@@ -12,7 +12,7 @@ mod vspace;
 pub use caps::{
     ArchCap, FRAME_RIGHTS_ALL, PtMapping, create_object, is_frame_type, object_bits, unmapped_frame,
 };
-pub use paging::{AddressSpace, USER_END, UserMapping, phys_to_virt, walk_user};
+pub use paging::{AddressSpace, MAX_UNTYPED_BITS, USER_END, UserMapping, phys_to_virt, walk_user};
 pub use trap::UserContext;
 pub use vspace::assign_asid;
 #[cfg(feature = "audit")]
@@ -66,7 +66,7 @@ pub fn activate_vspace(cap: crate::cap::Cap) -> bool {
 /// # Safety
 /// `slot` must be the live slot holding `cap`.
 pub unsafe fn invoke(
-    slot: *mut crate::cspace::Slot,
+    slot: *mut crate::slots::Slot,
     cap: ArchCap,
     message: &mut crate::invocation::Message,
 ) -> Result<usize, usize> {
@@ -94,7 +94,7 @@ pub fn kernel_to_phys(ptr: usize) -> usize {
 /// `frame` is a frame capability and a whole, aligned IPC buffer at `va`
 /// fits inside that frame.
 pub fn frame_kernel_address(frame: crate::cap::Cap, va: usize) -> Option<usize> {
-    const SIZE: usize = core::mem::size_of::<sap_abi::IpcBuffer>();
+    const SIZE: usize = core::mem::size_of::<sap_abi::message::IpcBuffer>();
     let crate::cap::Cap::Arch(ArchCap::Frame { pa, size_bits, .. }) = frame else {
         return None;
     };

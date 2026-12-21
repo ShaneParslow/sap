@@ -19,6 +19,7 @@ mod notification;
 mod preempt;
 mod root_task;
 mod sched;
+mod slots;
 mod syscall;
 mod thread;
 mod untyped;

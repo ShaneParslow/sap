@@ -18,7 +18,9 @@
 //! Endpoints are never invoked, and blocking system calls never made: both
 //! would wait forever.
 
-use sap_rt::abi::{BootInfo, MessageInfo, init_slot, label, object, reg, rights, syscall};
+use sap_rt::abi::message::MessageInfo;
+use sap_rt::abi::root_task::BootInfo;
+use sap_rt::abi::{label, object, reg, rights, root_task, syscall};
 use sap_rt::cnode::SlotRef;
 use sap_rt::{println, sys, vspace};
 
@@ -64,12 +66,12 @@ const EXTREMES: [usize; 29] = [
 /// addresses past the end of its CNode.
 const CPTRS: [usize; 12] = [
     0,
-    init_slot::TCB,
-    init_slot::CNODE,
-    init_slot::VSPACE,
-    init_slot::IPC_BUFFER,
-    init_slot::BOOT_INFO,
-    init_slot::ASID_POOL,
+    root_task::slot::TCB,
+    root_task::slot::CNODE,
+    root_task::slot::VSPACE,
+    root_task::slot::IPC_BUFFER,
+    root_task::slot::BOOT_INFO,
+    root_task::slot::ASID_POOL,
     4095,
     4096,
     1 << 20,
@@ -208,7 +210,7 @@ impl Scratch {
         // An address space with tables at VA, for mapping into.
         ok(
             "scratch ASID",
-            vspace::assign_asid(init_slot::ASID_POOL, self.space),
+            vspace::assign_asid(root_task::slot::ASID_POOL, self.space),
         );
         for table in [self.space_tables, self.space_tables + 1] {
             ok(
@@ -391,12 +393,17 @@ fn invocations(s: &Scratch) -> [Invocation; 24] {
         ),
         Invocation::new(s.thread, label::TCB_UNBIND_NOTIFICATION, &[], &[]),
         Invocation::new(s.thread, label::TCB_SET_FAULT_HANDLER, &[], &[s.endpoint]),
-        Invocation::new(s.thread, label::TCB_SET_PRIORITY, &[0], &[init_slot::TCB]),
+        Invocation::new(
+            s.thread,
+            label::TCB_SET_PRIORITY,
+            &[0],
+            &[root_task::slot::TCB],
+        ),
         Invocation::new(
             s.thread,
             label::TCB_SET_MC_PRIORITY,
             &[0],
-            &[init_slot::TCB],
+            &[root_task::slot::TCB],
         ),
         // Address spaces.
         Invocation::new(s.table, label::PAGE_TABLE_MAP, &[VA, 0], &[s.space]),
@@ -405,7 +412,7 @@ fn invocations(s: &Scratch) -> [Invocation; 24] {
         Invocation::new(s.frame, label::FRAME_UNMAP, &[], &[]),
         Invocation::new(s.frame, label::FRAME_GET_ADDRESS, &[], &[]),
         Invocation::new(
-            init_slot::ASID_POOL,
+            root_task::slot::ASID_POOL,
             label::ASID_POOL_ASSIGN,
             &[],
             &[s.spare_table],

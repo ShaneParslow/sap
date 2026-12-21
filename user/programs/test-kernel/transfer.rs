@@ -2,7 +2,8 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use sap_rt::abi::{BootInfo, object, rights};
+use sap_rt::abi::root_task::BootInfo;
+use sap_rt::abi::{object, rights};
 use sap_rt::endpoint::Give;
 use sap_rt::{endpoint, notification, println, sys};
 

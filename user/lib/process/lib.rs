@@ -1,6 +1,6 @@
 //! The process ABI: what a parent gives a process it starts, other than
 //! the root task, which the kernel starts with its boot information
-//! (`sap_abi::BootInfo`). A startup record and the bootstrap message, in
+//! (`sap_abi::root_task::BootInfo`). A startup record and the bootstrap message, in
 //! read-only pages whose address arrives in `a0`; fixed slots for the
 //! process's own objects, then its imports; and the calls a process makes
 //! on its parent. The kernel knows none of it: parents and the runtime
@@ -12,7 +12,7 @@
 use sap_abi::SlotRange;
 
 /// Slots of every process's CNode that its parent fills, other than the
-/// root task's (`sap_abi::init_slot`). The process's imports follow, in
+/// root task's (`sap_abi::root_task::slot`). The process's imports follow, in
 /// `Startup::imports`.
 pub mod process_slot {
     pub const NULL: usize = 0;

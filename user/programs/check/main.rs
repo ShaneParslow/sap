@@ -20,10 +20,10 @@
 extern crate alloc;
 
 mod accounts;
-mod processes;
-mod rt;
 mod channels;
 mod cheri;
+mod processes;
+mod rt;
 
 /// Generated from the component schemas of `check`, `peer`
 /// (`user/programs/<name>/<name>.capnp`).
@@ -42,19 +42,20 @@ mod components {
     }
 }
 
-use sap_process::{process_slot, startup_flags, Startup};
-use sap_rt::abi::{SlotRange, UntypedDesc, MAX_BOOT_UNTYPED};
-use sap_rt::cnode::SlotRef;
-use sap_rt::sys::Error;
-use sap_rt::runtime::{self, Memory, Resources};
-use sap_rt::{account, println, startup};
-use capnp::message::{Reader, ReaderOptions, SegmentArray};
-use components::check_capnp::check_bootstrap;
 use accounts::check_accounts;
+use capnp::message::{Reader, ReaderOptions, SegmentArray};
 use channels::{check_capnp, check_echo_service, check_ring, measure_transfer};
 use cheri::check_cheri;
+use components::check_capnp::check_bootstrap;
 use processes::{check_compose, check_instances, check_log, check_process, check_restart};
 use rt::check_heap;
+use sap_process::{Startup, process_slot, startup_flags};
+use sap_rt::abi::SlotRange;
+use sap_rt::abi::root_task::{MAX_BOOT_UNTYPED, UntypedDesc};
+use sap_rt::cnode::SlotRef;
+use sap_rt::runtime::{self, Memory, Resources};
+use sap_rt::sys::Error;
+use sap_rt::{account, println, startup};
 
 /// Slot `i` of this process's CNode.
 fn slot(i: usize) -> SlotRef {
@@ -102,20 +103,43 @@ fn env(startup: &'static Startup) -> Result<Env, capnp::Error> {
     let imports = reader.get_root::<check_bootstrap::Reader>()?;
     let import = |index: u32| startup::import(startup, index).expect("check: no such import");
     let first = startup.free.start;
-    let mut untyped_list = [UntypedDesc { paddr: 0, size_bits: 0, is_device: 0, _pad: [0; 6] }; MAX_BOOT_UNTYPED];
+    let mut untyped_list = [UntypedDesc {
+        paddr: 0,
+        size_bits: 0,
+        is_device: 0,
+        _pad: [0; 6],
+    }; MAX_BOOT_UNTYPED];
     for (i, &bits) in CHUNKS.iter().enumerate() {
-        let chunk = account::allocate(process_slot::ACCOUNT, bits, process_slot::CNODE, first + i).expect("check: a chunk of the account");
-        untyped_list[i] = UntypedDesc { paddr: chunk.paddr as usize, size_bits: bits, is_device: 0, _pad: [0; 6] };
+        let chunk = account::allocate(process_slot::ACCOUNT, bits, process_slot::CNODE, first + i)
+            .expect("check: a chunk of the account");
+        untyped_list[i] = UntypedDesc {
+            paddr: chunk.paddr as usize,
+            size_bits: bits,
+            is_device: 0,
+            _pad: [0; 6],
+        };
     }
-    let untyped = SlotRange { start: first, end: first + CHUNKS.len() };
+    let untyped = SlotRange {
+        start: first,
+        end: first + CHUNKS.len(),
+    };
     Ok(Env {
         timer_hz: startup.timer_hz,
         flags: startup.flags,
-        empty: SlotRange { start: untyped.end, end: startup.free.end },
+        empty: SlotRange {
+            start: untyped.end,
+            end: startup.free.end,
+        },
         asid_pool: import(imports.get_asid_pool()),
         supervisor: import(imports.get_supervisor()),
-        peer_hash: imports.get_peer_hash()?.try_into().expect("check: the peer's hash is 32 bytes"),
-        counter_hash: imports.get_counter_hash()?.try_into().expect("check: the counter's hash is 32 bytes"),
+        peer_hash: imports
+            .get_peer_hash()?
+            .try_into()
+            .expect("check: the peer's hash is 32 bytes"),
+        counter_hash: imports
+            .get_counter_hash()?
+            .try_into()
+            .expect("check: the counter's hash is 32 bytes"),
         cheri: startup.flags & startup_flags::CHERI != 0,
         log: import(imports.get_log()),
         restartable: import(imports.get_restartable()),

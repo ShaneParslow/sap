@@ -36,12 +36,14 @@ use capnp::message::{Builder, SingleSegmentAllocator};
 use components::memory_capnp::memory_bootstrap;
 use components::resolver_capnp::resolver_bootstrap;
 use sap_interfaces::component_capnp::manifest;
+use sap_interfaces::supervisor_capnp::{OnEnd, Status, composition};
 use sap_interfaces::words;
-use sap_interfaces::supervisor_capnp::{composition, OnEnd, Status};
 use sap_loader::Parent;
 use sap_process::startup_flags;
 use sap_ring::as_bytes_mut;
-use sap_rt::abi::{init_slot, object, BootInfo, UntypedDesc, MAX_EXTRA_CAPS, MAX_MESSAGE_LENGTH};
+use sap_rt::abi::message::{MAX_EXTRA_CAPS, MAX_MESSAGE_LENGTH};
+use sap_rt::abi::root_task::{BootInfo, UntypedDesc};
+use sap_rt::abi::{object, root_task};
 use sap_rt::address::mapped;
 use sap_rt::cnode::SlotRef;
 use sap_rt::runtime::{self, Memory, Resources};
@@ -59,30 +61,48 @@ fn sap_main(boot_info: usize, _: usize, _: usize) -> ! {
     report(info);
     let own = own_untyped(info);
     let pool = pool_untyped(info, own);
-    runtime::start(Resources { cnode: init_slot::CNODE, slots: info.empty.start..info.empty.end, memory: Memory::Untyped(own), vspace: init_slot::VSPACE, heap: HEAP });
+    runtime::start(Resources {
+        cnode: root_task::slot::CNODE,
+        slots: info.empty.start..info.empty.end,
+        memory: Memory::Untyped(own),
+        vspace: root_task::slot::VSPACE,
+        heap: HEAP,
+    });
 
     // One endpoint for everything: the supervisor's instances report their
     // exits and faults here, and call the Supervisor interface and their handles,
     // each through a capability with its own badge.
     let parent = Parent {
-        cnode: init_slot::CNODE,
-        vspace: init_slot::VSPACE,
-        asid_pool: init_slot::ASID_POOL,
-        authority: init_slot::TCB,
+        cnode: root_task::slot::CNODE,
+        vspace: root_task::slot::VSPACE,
+        asid_pool: root_task::slot::ASID_POOL,
+        authority: root_task::slot::TCB,
         untyped: own,
         scratch: SCRATCH,
         timer_hz: info.timer_hz,
-        flags: if info.cheri != 0 { startup_flags::CHERI } else { 0 },
+        flags: if info.cheri != 0 {
+            startup_flags::CHERI
+        } else {
+            0
+        },
     };
-    let (ep, mut reply) = (new_object(own, object::ENDPOINT), new_object(own, object::REPLY));
+    let (ep, mut reply) = (
+        new_object(own, object::ENDPOINT),
+        new_object(own, object::REPLY),
+    );
     let mut supervisor = Supervisor::new(ep, pool, parent);
-    supervisor.hold("asidPool", init_slot::ASID_POOL);
-    supervisor.hold_group("ram", spare_untyped(info, own, pool).map(|(cptr, _)| cptr).collect());
+    supervisor.hold("asidPool", root_task::slot::ASID_POOL);
+    supervisor.hold_group(
+        "ram",
+        spare_untyped(info, own, pool)
+            .map(|(cptr, _)| cptr)
+            .collect(),
+    );
     boot(&mut supervisor);
 
     let mut words = [0usize; MAX_MESSAGE_LENGTH];
     loop {
-        endpoint::set_receive_window(init_slot::CNODE, supervisor.window, MAX_EXTRA_CAPS);
+        endpoint::set_receive_window(root_task::slot::CNODE, supervisor.window, MAX_EXTRA_CAPS);
         let message = endpoint::recv(ep, reply, &mut words).expect("init: receive");
         let (badge, label) = (message.badge, message.info.label());
         let words = &words[..message.info.length()];
@@ -105,9 +125,17 @@ fn report(info: &BootInfo) {
     for program in pack::PROGRAMS {
         let segment = [words::bytes(program.manifest_words())];
         let message = words::reader(&segment);
-        let manifest = message.get_root::<manifest::Reader>().expect("init: a manifest");
-        let (imports, exports) = (manifest.get_imports().map_or(0, |l| l.len()), manifest.get_exports().map_or(0, |l| l.len()));
-        println!("init: boot pack: {} {} ({imports} imports, {exports} exports declared)", program.name, program.hash);
+        let manifest = message
+            .get_root::<manifest::Reader>()
+            .expect("init: a manifest");
+        let (imports, exports) = (
+            manifest.get_imports().map_or(0, |l| l.len()),
+            manifest.get_exports().map_or(0, |l| l.len()),
+        );
+        println!(
+            "init: boot pack: {} {} ({imports} imports, {exports} exports declared)",
+            program.name, program.hash
+        );
     }
     let untyped = &info.untyped_list[..info.untyped.len()];
     let bytes: usize = untyped.iter().map(|u| 1usize << u.size_bits).sum();
@@ -149,8 +177,14 @@ fn pool_untyped(info: &BootInfo, own: usize) -> usize {
 
 /// The untyped regions init doesn't keep, in boot order: the memory
 /// manager's RAM.
-fn spare_untyped(info: &BootInfo, own: usize, pool: usize) -> impl Iterator<Item = (usize, &UntypedDesc)> {
-    (info.untyped.start..info.untyped.end).zip(&info.untyped_list).filter(move |&(cptr, u)| u.is_device == 0 && cptr != own && cptr != pool)
+fn spare_untyped(
+    info: &BootInfo,
+    own: usize,
+    pool: usize,
+) -> impl Iterator<Item = (usize, &UntypedDesc)> {
+    (info.untyped.start..info.untyped.end)
+        .zip(&info.untyped_list)
+        .filter(move |&(cptr, u)| u.is_device == 0 && cptr != own && cptr != pool)
 }
 
 fn slot() -> usize {
@@ -159,7 +193,19 @@ fn slot() -> usize {
 
 fn new_object(from: usize, object_type: usize) -> usize {
     let at = slot();
-    untyped::retype(from, object_type, 0, SlotRef { root: init_slot::CNODE, index: 0, depth: 0 }, at, 1).expect("init: retype");
+    untyped::retype(
+        from,
+        object_type,
+        0,
+        SlotRef {
+            root: root_task::slot::CNODE,
+            index: 0,
+            depth: 0,
+        },
+        at,
+        1,
+    )
+    .expect("init: retype");
     at
 }
 
@@ -171,7 +217,11 @@ fn bootstrap<T: capnp::traits::Owned>(build: impl FnOnce(T::Builder<'_>)) -> Vec
     let mut message = Builder::new(&mut allocator);
     build(message.init_root::<T::Builder<'_>>());
     let segments = message.get_segments_for_output();
-    assert_eq!(segments.len(), 1, "init: a bootstrap message is one segment");
+    assert_eq!(
+        segments.len(),
+        1,
+        "init: a bootstrap message is one segment"
+    );
     // Copied out: the allocator zeroes its buffer when the message goes.
     segments[0].to_vec()
 }
@@ -190,11 +240,26 @@ fn boot(supervisor: &mut Supervisor) {
     let resolver = sap_ring::as_bytes(&pack::RESOLVER_BOOTSTRAP);
     {
         let segment = [resolver];
-        let message = capnp::message::Reader::new(capnp::message::SegmentArray::new(&segment), capnp::message::ReaderOptions::new());
-        let request = message.get_root::<resolver_bootstrap::Reader>().and_then(|r| r.get_request()).expect("init: the boot request");
-        for grant in request.get_grants().expect("init: the boot request's grants") {
-            let (component, held) = (grant.get_component().ok().and_then(|t| t.to_str().ok()), grant.get_held().ok().and_then(|t| t.to_str().ok()));
-            supervisor.grant(component.expect("init: a grant"), held.expect("init: a grant"));
+        let message = capnp::message::Reader::new(
+            capnp::message::SegmentArray::new(&segment),
+            capnp::message::ReaderOptions::new(),
+        );
+        let request = message
+            .get_root::<resolver_bootstrap::Reader>()
+            .and_then(|r| r.get_request())
+            .expect("init: the boot request");
+        for grant in request
+            .get_grants()
+            .expect("init: the boot request's grants")
+        {
+            let (component, held) = (
+                grant.get_component().ok().and_then(|t| t.to_str().ok()),
+                grant.get_held().ok().and_then(|t| t.to_str().ok()),
+            );
+            supervisor.grant(
+                component.expect("init: a grant"),
+                held.expect("init: a grant"),
+            );
         }
     }
     let compositions = supervisor.compositions();
@@ -210,19 +275,30 @@ fn boot(supervisor: &mut Supervisor) {
     accounts.set_component("memory");
     accounts.set_name("account");
     let mut components = root.init_components(2);
-    for (i, (name, program, bootstrap, on_end)) in
-        [("memory", &pack::MEMORY, &memory[..], OnEnd::EndComposition), ("resolver", &pack::RESOLVER, resolver, OnEnd::Forget)].into_iter().enumerate()
+    for (i, (name, program, bootstrap, on_end)) in [
+        ("memory", &pack::MEMORY, &memory[..], OnEnd::EndComposition),
+        ("resolver", &pack::RESOLVER, resolver, OnEnd::Forget),
+    ]
+    .into_iter()
+    .enumerate()
     {
-        let entry = pack::PROGRAMS.iter().find(|p| p.hash == *program).expect("init: a base program");
+        let entry = pack::PROGRAMS
+            .iter()
+            .find(|p| p.hash == *program)
+            .expect("init: a base program");
         let segment = [words::bytes(entry.manifest_words())];
         let declared = words::reader(&segment);
-        let declared = declared.get_root::<manifest::Reader>().expect("init: a manifest");
+        let declared = declared
+            .get_root::<manifest::Reader>()
+            .expect("init: a manifest");
         let mut component = components.reborrow().get(i as u32);
         component.set_name(name);
         component.set_program(&program.0);
         component.set_bootstrap(bootstrap);
         component.set_on_end(on_end);
-        component.set_limits(declared.get_limits().expect("init: limits")).expect("init: limits");
+        component
+            .set_limits(declared.get_limits().expect("init: limits"))
+            .expect("init: limits");
         let exports = declared.get_exports().expect("init: exports");
         let mut list = component.reborrow().init_exports(exports.len());
         for (j, e) in exports.iter().enumerate() {
@@ -238,10 +314,18 @@ fn boot(supervisor: &mut Supervisor) {
             // them.
             imports.get(1).init_held().set_name("ram");
         } else {
-            imports.reborrow().get(0).init_held().set_name("compositions");
+            imports
+                .reborrow()
+                .get(0)
+                .init_held()
+                .set_name("compositions");
             imports.get(1).set_serve("resolver");
         }
     }
-    let composition = message.get_root_as_reader::<composition::Reader>().expect("init: the base composition");
-    supervisor.enact(composition).expect("init: enact the base composition");
+    let composition = message
+        .get_root_as_reader::<composition::Reader>()
+        .expect("init: the base composition");
+    supervisor
+        .enact(composition)
+        .expect("init: enact the base composition");
 }

@@ -1,17 +1,36 @@
 //! Thread (TCB) invocations.
 
+use sap_abi::args::{tcb_configure, tcb_read_registers, tcb_write_registers};
 use sap_abi::{label, reg};
 
-use crate::sys::{invoke, Error};
+use crate::sys::{Error, invoke};
 
 /// Give the thread at `tcb` a capability space, an address space and
-/// optionally an IPC buffer frame mapped at `buffer_va`.
-pub fn configure(tcb: usize, cspace: usize, vspace: usize, buffer: Option<(usize, usize)>) -> Result<(), Error> {
-    match buffer {
-        Some((frame, va)) => invoke(tcb, label::TCB_CONFIGURE, &[va], &[cspace, vspace, frame]),
-        None => invoke(tcb, label::TCB_CONFIGURE, &[0], &[cspace, vspace]),
-    }
-    .map(drop)
+/// optionally an IPC buffer: `buffer` is the frame and the address it is
+/// mapped at in that address space.
+pub fn configure(
+    tcb: usize,
+    cspace: usize,
+    vspace: usize,
+    buffer: Option<(usize, usize)>,
+) -> Result<(), Error> {
+    use tcb_configure::{CSPACE_CAP, IPC_BUFFER, IPC_BUFFER_CAP, LENGTH, VSPACE_CAP};
+
+    let mut words = [0; LENGTH];
+    let mut caps = [0; IPC_BUFFER_CAP + 1];
+    caps[CSPACE_CAP] = cspace;
+    caps[VSPACE_CAP] = vspace;
+
+    // The buffer's capability is the last one, and optional.
+    let count = match buffer {
+        Some((frame, va)) => {
+            words[IPC_BUFFER] = va;
+            caps[IPC_BUFFER_CAP] = frame;
+            IPC_BUFFER_CAP + 1
+        }
+        None => IPC_BUFFER_CAP,
+    };
+    invoke(tcb, label::TCB_CONFIGURE, &words, &caps[..count]).map(drop)
 }
 
 /// Registers in `sap_abi::reg` order.
@@ -19,15 +38,22 @@ pub type Registers = [usize; reg::COUNT];
 
 /// Set the thread's registers, and start it if `resume`.
 pub fn write_registers(tcb: usize, resume: bool, regs: &Registers) -> Result<(), Error> {
-    let mut words = [0; 2 + reg::COUNT];
-    words[0] = resume as usize;
-    words[1] = reg::COUNT;
-    words[2..].copy_from_slice(regs);
+    use tcb_write_registers::{COUNT, FIRST_REGISTER, FLAGS, RESUME};
+
+    let mut words = [0; FIRST_REGISTER + reg::COUNT];
+    words[FLAGS] = if resume { RESUME } else { 0 };
+    words[COUNT] = reg::COUNT;
+    words[FIRST_REGISTER..].copy_from_slice(regs);
     invoke(tcb, label::TCB_WRITE_REGISTERS, &words, &[]).map(drop)
 }
 
+/// The thread's registers. The first few come back in registers, the rest
+/// in the IPC buffer.
 pub fn read_registers(tcb: usize) -> Result<Registers, Error> {
-    let first = invoke(tcb, label::TCB_READ_REGISTERS, &[reg::COUNT], &[])?;
+    let mut words = [0; tcb_read_registers::LENGTH];
+    words[tcb_read_registers::COUNT] = reg::COUNT;
+    let first = invoke(tcb, label::TCB_READ_REGISTERS, &words, &[])?;
+
     let mut regs = [0; reg::COUNT];
     regs[..first.len()].copy_from_slice(&first);
     let buffer = crate::sys::ipc_buffer();
@@ -44,11 +70,13 @@ pub fn suspend(tcb: usize) -> Result<(), Error> {
 }
 
 /// Set the thread's priority, with `authority`'s maximum controlled
-/// priority as the limit.
+/// priority as the limit (`sap_abi::args::tcb_set_priority`: one word, one
+/// capability).
 pub fn set_priority(tcb: usize, authority: usize, priority: usize) -> Result<(), Error> {
     invoke(tcb, label::TCB_SET_PRIORITY, &[priority], &[authority]).map(drop)
 }
 
+/// Set the thread's maximum controlled priority, the same way.
 pub fn set_mc_priority(tcb: usize, authority: usize, mcp: usize) -> Result<(), Error> {
     invoke(tcb, label::TCB_SET_MC_PRIORITY, &[mcp], &[authority]).map(drop)
 }

@@ -9,15 +9,16 @@
 //! Deleting an address space frees its ASID, so a capability still
 //! recording a mapping in it can't reach page tables that were reused.
 
+use sap_abi::args::{asid_pool_assign, frame_get_address, frame_map, page_table_map};
 use sap_abi::{attr, error, label, rights};
 
 use super::caps::{ArchCap, PtMapping};
 use super::paging::{self, Entry, MapError, USER_END};
 use crate::cap::Cap;
-use crate::cspace::Slot;
 use crate::global::Global;
 use crate::invocation::{Message, Result};
 use crate::mm::Perms;
+use crate::slots::Slot;
 
 /// ASIDs the kernel can hand out. ASID 0 is the kernel's own.
 ///
@@ -145,8 +146,8 @@ pub unsafe fn invoke(slot: *mut Slot, cap: ArchCap, m: &mut Message) -> Result {
                     Ok(0)
                 }
                 label::FRAME_GET_ADDRESS => {
-                    m.set_result(0, frame.pa)?;
-                    Ok(1)
+                    m.set_result(frame_get_address::ADDRESS, frame.pa)?;
+                    Ok(frame_get_address::LENGTH)
                 }
                 _ => Err(error::ILLEGAL_OPERATION),
             }
@@ -174,15 +175,15 @@ pub unsafe fn invoke(slot: *mut Slot, cap: ArchCap, m: &mut Message) -> Result {
     }
 }
 
-/// PAGE_TABLE_MAP of the unmapped table at `pa` (in `slot`) at word 0's
-/// address in the address space extra capability 0 names: into the first
-/// level that lacks a table there.
+/// PAGE_TABLE_MAP of the unmapped table at `pa` (in `slot`): install it in
+/// the address space the message names, at the address it gives, in the
+/// first level that lacks a table there (`sap_abi::args::page_table_map`).
 ///
 /// # Safety
 /// `slot` must be the live slot holding the table's capability.
 unsafe fn map_table(slot: *mut Slot, pa: usize, m: &mut Message) -> Result {
-    let va = m.word(0)?;
-    let space = vspace_of(m.extra_cap(0)?.1);
+    let va = m.word(page_table_map::VADDR)?;
+    let space = vspace_of(m.extra_cap(page_table_map::VSPACE_CAP)?.1);
     let (root, asid) = space.ok_or(error::INVALID_CAPABILITY)?;
     if va >= USER_END {
         return Err(error::INVALID_ARGUMENT);
@@ -211,7 +212,7 @@ unsafe fn map_table(slot: *mut Slot, pa: usize, m: &mut Message) -> Result {
 /// As for `map_table`.
 unsafe fn unmap_table(slot: *mut Slot, pa: usize, asid: u16, level: u8, va: usize) -> Result {
     // SAFETY: slot is the live slot the capability was found in.
-    let last = unsafe { crate::cspace::is_final(slot) };
+    let last = unsafe { crate::slots::is_final(slot) };
     if !last {
         return Err(error::REVOKE_FIRST);
     }
@@ -227,8 +228,9 @@ unsafe fn unmap_table(slot: *mut Slot, pa: usize, asid: u16, level: u8, va: usiz
     Ok(0)
 }
 
-/// FRAME_MAP of `frame` (in `slot`): words 0, 1 and 2 are the address, the
-/// rights wanted and the attributes; extra capability 0 the address space.
+/// FRAME_MAP of `frame` (in `slot`): map it in the address space the message
+/// names, at the address, with the rights and attributes it gives
+/// (`sap_abi::args::frame_map`).
 ///
 /// # Safety
 /// `slot` must be the live slot holding the frame's capability.
@@ -237,10 +239,10 @@ unsafe fn map_frame(slot: *mut Slot, frame: FrameCap, m: &mut Message) -> Result
         // Each frame capability maps once; copy it to map again.
         return Err(error::INVALID_CAPABILITY);
     }
-    let va = m.word(0)?;
-    let wanted = m.word(1)?;
-    let attributes = m.word(2)?;
-    let space = vspace_of(m.extra_cap(0)?.1);
+    let va = m.word(frame_map::VADDR)?;
+    let wanted = m.word(frame_map::RIGHTS)?;
+    let attributes = m.word(frame_map::ATTRIBUTES)?;
+    let space = vspace_of(m.extra_cap(frame_map::VSPACE_CAP)?.1);
     let (root, asid) = space.ok_or(error::INVALID_CAPABILITY)?;
 
     let size = 1usize << frame.size_bits;
@@ -291,10 +293,10 @@ unsafe fn unmap_frame(slot: *mut Slot, frame: FrameCap) {
     unsafe { set_cap(slot, unmapped.cap()) };
 }
 
-/// ASID_POOL_ASSIGN: make the unmapped page table that extra capability 0
-/// names the root of a new address space, with a free ASID.
+/// ASID_POOL_ASSIGN: make the unmapped page table the message names the
+/// root of a new address space, with a free ASID.
 fn assign_from_pool(m: &mut Message) -> Result {
-    let (target, cap) = m.extra_cap(0)?;
+    let (target, cap) = m.extra_cap(asid_pool_assign::PAGE_TABLE_CAP)?;
     let Cap::Arch(ArchCap::PageTable { pa, mapping }) = cap else {
         return Err(error::INVALID_CAPABILITY);
     };

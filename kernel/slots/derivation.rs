@@ -1,6 +1,12 @@
 //! The derivation tree: inserting, moving and swapping capabilities while
 //! keeping each capability's descendants right after it, and asking a
-//! slot about its relatives (see the module above).
+//! slot about its relatives (see `super` for the tree's shape).
+
+use sap_abi::error;
+
+use super::Slot;
+use crate::arch::{ArchCap, PtMapping};
+use crate::cap::Cap;
 
 /// Put an original capability (a boot capability or a newly created
 /// object) into empty slot `dest`. If `parent` is given, the new
@@ -105,7 +111,7 @@ pub unsafe fn move_cap(src: *mut Slot, dest: *mut Slot) {
 ///
 /// # Safety
 /// Both must be live slots.
-unsafe fn swap(a: *mut Slot, b: *mut Slot) {
+pub(super) unsafe fn swap(a: *mut Slot, b: *mut Slot) {
     if a == b {
         return;
     }
@@ -192,7 +198,7 @@ unsafe fn link_after(prev: *mut Slot, slot: *mut Slot) {
 ///
 /// # Safety
 /// `slot` must be a live slot.
-unsafe fn empty(slot: *mut Slot) {
+pub(super) unsafe fn empty(slot: *mut Slot) {
     // SAFETY: `slot` is live (caller's guarantee).
     let prev = unsafe { (*slot).prev };
     // SAFETY: as above.
@@ -213,7 +219,7 @@ unsafe fn empty(slot: *mut Slot) {
 
 /// Whether the capability in `b` is a child of the one in `a` (seL4's
 /// `isMDBParentOf`).
-fn is_parent_of(a: &Slot, b: &Slot) -> bool {
+pub(super) fn is_parent_of(a: &Slot, b: &Slot) -> bool {
     if !a.revocable || !a.cap.same_region_as(&b.cap) {
         return false;
     }
@@ -256,4 +262,42 @@ pub unsafe fn has_children(slot: *mut Slot) -> bool {
     // SAFETY: linked slots are live; a copy.
     let next = unsafe { s.next.read() };
     is_parent_of(&s, &next)
+}
+
+/// The capability a copy of `cap` (in `slot`) gets, following seL4's
+/// `deriveCap`: an untyped capability can only be copied while nothing has
+/// been retyped from it, a copied frame capability starts unmapped, and an
+/// unmapped page table can't be copied. Copies of a page table share its
+/// mapping, so if one were mapped (or made a root) while another still said
+/// unmapped, deleting them would leave the table mapped, or its ASID taken,
+/// after it is gone. Returns an error code (`sap_abi::error`) if `cap` can't
+/// be copied.
+///
+/// # Safety
+/// `slot` must be a live slot holding `cap`.
+pub unsafe fn derive(slot: *mut Slot, cap: Cap) -> Result<Cap, usize> {
+    // SAFETY: `slot` is live (caller's guarantee).
+    let has_children = || unsafe { has_children(slot) };
+    match cap {
+        // An object being finalised: only delete and revoke may touch it.
+        Cap::Zombie { .. } | Cap::Closing { .. } => Err(error::ILLEGAL_OPERATION),
+
+        Cap::Untyped { .. } if has_children() => Err(error::REVOKE_FIRST),
+
+        Cap::Arch(ArchCap::PageTable { mapping, .. }) if mapping == PtMapping::Unmapped => {
+            Err(error::ILLEGAL_OPERATION)
+        }
+
+        Cap::Arch(ArchCap::Frame {
+            pa,
+            size_bits,
+            rights,
+            ..
+        }) => {
+            let unmapped = crate::arch::unmapped_frame(pa, size_bits, rights);
+            Ok(Cap::Arch(unmapped))
+        }
+
+        other => Ok(other),
+    }
 }

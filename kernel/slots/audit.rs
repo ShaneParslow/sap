@@ -4,8 +4,11 @@
 //! of control), so the slots it checks are read as copies. Pointers it
 //! follows are checked against the ledger (`Ledger::is_slot`) first.
 
-use super::{Cap, Slot, is_parent_of, zombie};
+use super::Slot;
+use super::derivation::is_parent_of;
+use super::zombie::zombie;
 use crate::audit::ledger::{Identity, Ledger};
+use crate::cap::Cap;
 
 /// Check the zombie in `slot`: its container is live; a member is in
 /// its own container's slot 0; its circle links both ways through live

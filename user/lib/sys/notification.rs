@@ -1,17 +1,22 @@
 //! Notifications: signal, wait, poll.
 
-use sap_abi::syscall;
+use sap_abi::syscall::{self, register::notification};
 
+use crate::arch::Registers;
 use crate::sys::Error;
 
-/// A notification syscall: `a0` = capability; returns (a0, a2) or the
-/// error code in a1.
+/// A notification system call on the capability at `cptr`. Returns the
+/// pending bits and, for POLL, whether a signal was pending.
 fn call(number: usize, cptr: usize) -> Result<(usize, usize), Error> {
-    let mut regs = [cptr, 0, 0, 0, 0, 0, 0];
+    let mut regs = Registers::default();
+    regs[notification::CAPABILITY] = cptr;
     // SAFETY: notification calls touch no memory of this program.
     unsafe { crate::arch::syscall(number, &mut regs) };
-    let (bits, code, pending) = (regs[0], regs[1], regs[2]);
-    if code == 0 { Ok((bits, pending)) } else { Err(Error(code)) }
+
+    match regs[notification::ERROR] {
+        0 => Ok((regs[notification::BITS], regs[notification::PENDING])),
+        code => Err(Error(code)),
+    }
 }
 
 /// Hand this capability's badge to a waiter, or leave it pending.

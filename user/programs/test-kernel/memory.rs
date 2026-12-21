@@ -1,7 +1,8 @@
 //! Address spaces: mapping frames and page tables; memory reused after a
 //! revoke starts out zero.
 
-use sap_rt::abi::{BootInfo, attr, error, identify, init_slot, object, rights};
+use sap_rt::abi::root_task::BootInfo;
+use sap_rt::abi::{attr, error, identify, object, rights, root_task};
 use sap_rt::address::mapped;
 use sap_rt::{println, vspace};
 
@@ -97,9 +98,9 @@ pub fn mapping(info: &BootInfo) {
     let non_root = vspace::map_page_table(new_l1, root, va);
     fails("map into non-root", non_root, error::INVALID_CAPABILITY);
 
-    let assigned = vspace::assign_asid(init_slot::ASID_POOL, root);
+    let assigned = vspace::assign_asid(root_task::slot::ASID_POOL, root);
     ok("assign asid", assigned);
-    let twice = vspace::assign_asid(init_slot::ASID_POOL, root);
+    let twice = vspace::assign_asid(root_task::slot::ASID_POOL, root);
     fails("assign twice", twice, error::INVALID_CAPABILITY);
 
     for table in [new_l1, new_l0] {
@@ -158,7 +159,7 @@ fn identifying(parent: usize, big: usize, l0: usize, f1: usize, copy: usize) {
     ok("delete the copy", slot(copy).delete());
     assert_eq!(identified(f1), only, "exclusive again");
 
-    let buffer = identified(init_slot::IPC_BUFFER);
+    let buffer = identified(root_task::slot::IPC_BUFFER);
     assert_eq!(
         buffer,
         Ok((frame, is_mapped)),
@@ -170,7 +171,7 @@ fn identifying(parent: usize, big: usize, l0: usize, f1: usize, copy: usize) {
     let unmapped = Ok((object::FRAME_2M, exclusive));
     assert_eq!(identified(big), unmapped, "an unmapped 2 MiB frame");
 
-    let pool = identified(init_slot::ASID_POOL).map(|i| i.0);
+    let pool = identified(root_task::slot::ASID_POOL).map(|i| i.0);
     assert_eq!(pool, Ok(object::ASID_POOL), "the ASID pool");
     let region = Ok((object::UNTYPED, 0));
     assert_eq!(

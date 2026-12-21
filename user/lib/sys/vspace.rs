@@ -1,13 +1,16 @@
 //! Address-space invocations (RISC-V): page tables, frames, ASIDs.
 
+use sap_abi::args::{frame_get_address, frame_map, page_table_map};
 use sap_abi::{error, label};
 
-use crate::sys::{invoke, Error};
+use crate::sys::{Error, invoke};
 
 /// Install the page table at `page_table` in address space `vspace`, at the
 /// first level below the root that has no table covering `va`.
 pub fn map_page_table(page_table: usize, vspace: usize, va: usize) -> Result<(), Error> {
-    invoke(page_table, label::PAGE_TABLE_MAP, &[va, 0], &[vspace]).map(drop)
+    let mut words = [0; page_table_map::LENGTH];
+    words[page_table_map::VADDR] = va;
+    invoke(page_table, label::PAGE_TABLE_MAP, &words, &[vspace]).map(drop)
 }
 
 pub fn unmap_page_table(page_table: usize) -> Result<(), Error> {
@@ -16,8 +19,18 @@ pub fn unmap_page_table(page_table: usize) -> Result<(), Error> {
 
 /// Map the frame at `frame` at `va` in `vspace` with `rights`
 /// (`sap_abi::rights`) and `attributes` (`sap_abi::attr`).
-pub fn map_frame(frame: usize, vspace: usize, va: usize, rights: usize, attributes: usize) -> Result<(), Error> {
-    invoke(frame, label::FRAME_MAP, &[va, rights, attributes], &[vspace]).map(drop)
+pub fn map_frame(
+    frame: usize,
+    vspace: usize,
+    va: usize,
+    rights: usize,
+    attributes: usize,
+) -> Result<(), Error> {
+    let mut words = [0; frame_map::LENGTH];
+    words[frame_map::VADDR] = va;
+    words[frame_map::RIGHTS] = rights;
+    words[frame_map::ATTRIBUTES] = attributes;
+    invoke(frame, label::FRAME_MAP, &words, &[vspace]).map(drop)
 }
 
 /// `map_frame`, adding page tables when the address has none: a table from
@@ -45,7 +58,7 @@ pub fn unmap_frame(frame: usize) -> Result<(), Error> {
 
 /// The frame's physical address.
 pub fn frame_address(frame: usize) -> Result<usize, Error> {
-    invoke(frame, label::FRAME_GET_ADDRESS, &[], &[]).map(|r| r[0])
+    invoke(frame, label::FRAME_GET_ADDRESS, &[], &[]).map(|r| r[frame_get_address::ADDRESS])
 }
 
 /// Make the unmapped page table at `page_table` the root of a new address

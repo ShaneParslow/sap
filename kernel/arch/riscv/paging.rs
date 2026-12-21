@@ -27,6 +27,12 @@ pub const KERNEL_VBASE: usize = 0xFFFF_FFFF_8000_0000;
 /// would need Sv48. The boot page table maps the whole window (entry.rs).
 const PHYSMAP_SIZE: usize = 254 << 30;
 
+/// log2 of the largest untyped region: the smallest power of two that holds
+/// the direct map, so any RAM the kernel can reach fits in one region (2^38
+/// bytes on Sv39, seL4's bound on 64-bit RISC-V too). Larger memory is
+/// handed out as several regions.
+pub const MAX_UNTYPED_BITS: usize = PHYSMAP_SIZE.next_power_of_two().ilog2() as usize;
+
 const ENTRIES: usize = 512;
 const LEVELS: usize = 3;
 

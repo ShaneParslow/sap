@@ -2,7 +2,8 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use sap_rt::abi::{BootInfo, fault, object, reg, rights};
+use sap_rt::abi::root_task::BootInfo;
+use sap_rt::abi::{fault, object, reg, rights};
 use sap_rt::address::mapped;
 use sap_rt::{endpoint, println, sys, tcb};
 

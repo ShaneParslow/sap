@@ -28,7 +28,8 @@
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use sap_rt::abi::{BootInfo, init_slot, object, rights};
+use sap_rt::abi::root_task::BootInfo;
+use sap_rt::abi::{object, rights, root_task};
 use sap_rt::cnode::SlotRef;
 use sap_rt::endpoint::Give;
 use sap_rt::{endpoint, notification, println, sys, tcb, vspace};
@@ -440,7 +441,7 @@ fn tables(rng: &mut Rng, table: usize, space: usize) {
     let _ = match rng.below(3) {
         0 => vspace::map_page_table(table, space, rng.pick(VAS)),
         1 => vspace::unmap_page_table(table),
-        _ => vspace::assign_asid(init_slot::ASID_POOL, table),
+        _ => vspace::assign_asid(root_task::slot::ASID_POOL, table),
     };
 }
 
@@ -460,7 +461,7 @@ fn threads(rng: &mut Rng, kinds: &Kinds) {
             // Only a page table with an ASID is an address space.
             let cspace = kinds.of_type(rng, object::CNODE);
             let vspace = kinds.of_type(rng, object::PAGE_TABLE);
-            let _ = vspace::assign_asid(init_slot::ASID_POOL, vspace);
+            let _ = vspace::assign_asid(root_task::slot::ASID_POOL, vspace);
             tcb::configure(thread, cspace, vspace, None)
         }
 
@@ -622,7 +623,7 @@ fn launch(rng: &mut Rng, pool: &Pool, kinds: &Kinds) {
 
     ok(
         "launch: ASID",
-        vspace::assign_asid(init_slot::ASID_POOL, vspace),
+        vspace::assign_asid(root_task::slot::ASID_POOL, vspace),
     );
     ok(
         "launch: configure",

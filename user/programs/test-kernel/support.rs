@@ -3,19 +3,20 @@
 
 use core::fmt::Debug;
 
-use sap_rt::abi::{BootInfo, attr, init_slot, object, reg, rights};
+use sap_rt::abi::root_task::BootInfo;
+use sap_rt::abi::{attr, object, reg, rights, root_task};
 use sap_rt::cnode::SlotRef;
 use sap_rt::sys::Error;
 use sap_rt::{tcb, untyped, vspace};
 
 /// This address space.
-pub const VSPACE: usize = init_slot::VSPACE;
+pub const VSPACE: usize = root_task::slot::VSPACE;
 
 /// This thread.
-pub const TCB: usize = init_slot::TCB;
+pub const TCB: usize = root_task::slot::TCB;
 
 /// The root CNode.
-pub const CNODE: usize = init_slot::CNODE;
+pub const CNODE: usize = root_task::slot::CNODE;
 
 /// Whether the kernel runs the audit (`cargo run --features audit`), whose
 /// ledger holds 2^15 objects and which checks the whole kernel at every

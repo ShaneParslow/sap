@@ -1,6 +1,7 @@
 //! Capability spaces: CNode operations and retyping untyped memory.
 
-use sap_rt::abi::{BootInfo, error, object, rights};
+use sap_rt::abi::root_task::BootInfo;
+use sap_rt::abi::{error, object, rights};
 use sap_rt::cnode::SlotRef;
 use sap_rt::println;
 

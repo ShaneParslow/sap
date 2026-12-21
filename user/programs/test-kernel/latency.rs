@@ -16,7 +16,8 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use sap_rt::abi::{BootInfo, UntypedDesc, object, rights};
+use sap_rt::abi::root_task::{BootInfo, UntypedDesc};
+use sap_rt::abi::{object, rights};
 use sap_rt::cnode::SlotRef;
 use sap_rt::{println, sys, tcb};
 
