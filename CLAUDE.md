@@ -27,6 +27,19 @@ Design notes, decisions, the code map and session journals live in `~/src/sap-do
 - Commits are feature-sized: one feature per commit, each one building and booting. Split mixed work before committing.
 - When a change alters behavior that `~/src/sap-docs/code-map.md` describes, update that entry (and commit sap-docs separately).
 - Name deliberately: one name per concept, meaning the same thing in code, schemas, comments and sap-docs (`glossary.md`), and never a word already used for something else. When a better name appears, or a name has drifted from what the thing does, rename it everywhere (code, schemas, comments, docs) instead of living with it; the same goes for structure that no longer fits. Renames and refactors are cheap now and only get dearer.
+- Write for a reader arriving cold: someone who opens one file or function without knowing the
+  codebase or seL4, and didn't write it.
+  - A function's full path and the first sentence of its doc comment say what it does in
+    terms that reader recognises, without relying on where it sits or what surrounds it:
+    `invocation::untyped::invoke`, "Invoke an untyped memory capability: retype, its only
+    operation, carves new kernel objects out of it", not a bare `untyped` documented as
+    "UNTYPED_RETYPE on the untyped capability".
+  - Every module starts with what it is for and where it sits: what calls into it, what it
+    calls, and the terms it relies on. Define a term before using it, or point to where it is
+    defined; name seL4 as a reference ("as seL4's `deriveCap`"), never as the explanation.
+  - Use the module tree for hierarchy (directories, `mod`), so each file holds one concept.
+    When a file grows past a few hundred lines or mixes concepts, split it.
+  - Fix this in every file you touch, along with formatting.
 - Write code to be read and referenced by a person, not to be compact:
   - Keep lines within 100 columns, in code and comments.
   - Separate the logical steps of a function with blank lines; a run of more than about eight lines with no break usually needs one. Put a blank line before a comment that introduces a new step.
