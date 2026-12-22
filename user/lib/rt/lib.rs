@@ -6,7 +6,7 @@
 //! slots, locks or the heap.
 //!
 //! The system-call wrappers are `sap-sys`, re-exported here. Rings and the
-//! loader are crates of their own (`sap-ring`, `sap-loader`).
+//! loader are crates of their own (`sap-channel`, `sap-loader`).
 //!
 //! Every thread starts with `sp` at the top of its stack, `tp` pointing at
 //! its IPC buffer, and up to three arguments in `a0`..`a2`. For the root

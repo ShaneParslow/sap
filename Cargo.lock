@@ -74,6 +74,7 @@ version = "0.1.0"
 dependencies = [
  "capnp 0.27.2",
  "capnpc",
+ "sap-channel",
  "sap-interfaces",
  "sap-loader",
  "sap-process",
@@ -201,6 +202,7 @@ version = "0.1.0"
 dependencies = [
  "capnp 0.27.2",
  "capnpc",
+ "sap-channel",
  "sap-interfaces",
  "sap-process",
  "sap-ring",
@@ -264,6 +266,14 @@ dependencies = [
 [[package]]
 name = "sap-abi"
 version = "0.1.0"
+
+[[package]]
+name = "sap-channel"
+version = "0.1.0"
+dependencies = [
+ "sap-ring",
+ "sap-sys",
+]
 
 [[package]]
 name = "sap-interfaces"

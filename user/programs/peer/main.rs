@@ -2,12 +2,8 @@
 //! IPC between address spaces. Its bootstrap message (`PeerBootstrap` in
 //! `peer.capnp`) picks what it does:
 //! - `call`: a call over an endpoint and an isolation check;
-//! - `echoWords`: echo word records over a channel of two rings;
-//! - `serveEcho`: serve the echo interface (`interfaces/test/echo.capnp`) over a
-//!   channel;
-//! - `misbehave`: answer one request, then break the channel's rules;
-//! - `sumBytes`: sum the bytes of each record or page transfer (for
-//!   measuring);
+//! - `echoWords`, `serveEcho`, `misbehave`, `sumBytes`, `echoMessages`,
+//!   `exchange`, `answerThenCrash`: the other end of a channel (`channels`);
 //! - `exit` and `crash`: exit with a code, or fault, for checking how a
 //!   process manager hears of either;
 //! - `restartable`: serve an export until asked to fault, for checking that
@@ -30,33 +26,23 @@ mod components {
     }
 }
 
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicUsize, Ordering};
+mod channels;
 
 use capnp::message::{Builder, Reader, ReaderOptions, SegmentArray, SingleSegmentAllocator};
 use components::peer_capnp::peer_bootstrap;
 use components::peer_capnp::peer_bootstrap::mode::Which as Mode;
-use sap_interfaces::echo::{BYTES, ERROR, REPLY, REQUEST, STOP, SUM, TRANSFER, WORDS};
-use sap_interfaces::echo_capnp::{echo_reply as reply, echo_request as request};
 use sap_interfaces::methods::restartable;
 use sap_interfaces::restartable_capnp::restartable::count_results;
 use sap_interfaces::words;
 use sap_process::{Startup, process_slot};
-use sap_ring::pages::{Frames, Receiver, TransferError};
-use sap_ring::{Consumer, Layout, PAGE, Producer, RingError, as_bytes, as_bytes_mut};
+use sap_ring::as_bytes_mut;
 use sap_rt::abi::object;
 use sap_rt::address::mapped;
 use sap_rt::cnode::SlotRef;
-use sap_rt::{account, endpoint, notification, println, startup, tcb, untyped};
+use sap_rt::{account, endpoint, println, startup, tcb, untyped};
 
 /// An address mapped only in the root task's address space.
 const PARENT_ONLY: usize = 0x38_0000_0000;
-
-/// Where the parent maps the channel in this process (check uses
-/// the same address), and where frames received by page transfer are
-/// mapped (the parent adds the page tables).
-const RING_BASE: usize = 0x20_0000_0000;
-const TRANSFER_BASE: usize = RING_BASE + 0x10_0000;
 
 /// What the bootstrap message gives: capabilities as slots of this
 /// process's CNode.
@@ -67,7 +53,7 @@ struct Peer {
     notification: usize,
     doorbell: usize,
     reply: usize,
-    /// The first of the empty slots, where page transfers arrive.
+    /// The first of the empty slots.
     free: usize,
 }
 
@@ -117,16 +103,20 @@ fn bootstrap(startup: &'static Startup) -> Result<(Mode, Peer), BadBootstrap> {
             free: startup.free.start,
             ..nothing
         },
-        Mode::EchoWords(()) | Mode::ServeEcho(()) | Mode::Misbehave(()) | Mode::SumBytes(()) => {
-            Peer {
-                endpoint: import(bootstrap.get_endpoint())?,
-                data_pages: channel.get_data_pages() as usize,
-                notification: import(channel.get_notification())?,
-                doorbell: import(channel.get_doorbell())?,
-                reply: import(channel.get_reply())?,
-                free: startup.free.start,
-            }
-        }
+        Mode::EchoWords(())
+        | Mode::ServeEcho(())
+        | Mode::Misbehave(())
+        | Mode::SumBytes(())
+        | Mode::EchoMessages(())
+        | Mode::Exchange(())
+        | Mode::AnswerThenCrash(()) => Peer {
+            endpoint: import(bootstrap.get_endpoint())?,
+            data_pages: channel.get_data_pages() as usize,
+            notification: import(channel.get_notification())?,
+            doorbell: import(channel.get_doorbell())?,
+            reply: import(channel.get_reply())?,
+            free: startup.free.start,
+        },
     };
     Ok((mode, peer))
 }
@@ -138,10 +128,16 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     let (mode, peer) = bootstrap(startup).expect("peer: bootstrap message");
     match mode {
         Mode::Call(()) => call_parent(peer.endpoint),
-        Mode::EchoWords(()) => echo_words(channel(peer)),
-        Mode::ServeEcho(()) => serve_echo(peer, channel(peer)),
-        Mode::Misbehave(()) => misbehave(peer, channel(peer)),
-        Mode::SumBytes(()) => sum_bytes(peer, channel(peer)),
+        Mode::EchoWords(()) => channels::echo_words(peer),
+        Mode::ServeEcho(()) => channels::serve_echo(peer),
+        Mode::Misbehave(()) => channels::misbehave(peer),
+        Mode::SumBytes(()) => channels::sum_bytes(peer),
+        Mode::EchoMessages(()) => channels::echo_messages(peer),
+        Mode::Exchange(()) => channels::exchange(peer),
+        Mode::AnswerThenCrash(()) => {
+            channels::answer_once(peer);
+            crash();
+        }
         Mode::Exit(code) => sap_rt::exit(code as usize),
         Mode::Crash(()) => crash(),
         Mode::Restartable(()) => restartable(peer),
@@ -204,226 +200,4 @@ fn call_parent(ep: usize) {
     // SAFETY: deliberately touches an address this process can't reach.
     let _ = unsafe { core::ptr::read_volatile(mapped::<usize>(PARENT_ONLY)) };
     println!("peer: read the parent's memory (isolation broken)");
-}
-
-/// The channel's two rings: inbound from the parent, then outbound.
-fn channel(peer: Peer) -> (Consumer, Producer) {
-    let inbound = Layout::new(RING_BASE, peer.data_pages);
-    let outbound = Layout::new(RING_BASE + inbound.pages() * PAGE, peer.data_pages);
-    // SAFETY: the parent mapped both rings this way before starting us.
-    unsafe {
-        (
-            Consumer::new(inbound, peer.doorbell, peer.notification),
-            Producer::new(outbound, peer.doorbell, peer.notification),
-        )
-    }
-}
-
-/// Echo word records with every word incremented, until a stop record.
-fn echo_words((mut inbound, mut outbound): (Consumer, Producer)) {
-    let mut words = [0u64; 8];
-    loop {
-        let record = inbound.recv(&mut words).expect("peer: ring");
-        if record.kind == STOP {
-            outbound.send(STOP, record.id, &[]);
-            break;
-        }
-        let n = record.len / 8;
-        for w in &mut words[..n] {
-            *w += 1;
-        }
-        outbound.send(WORDS, record.id, &as_bytes(&words)[..record.len]);
-    }
-    println!(
-        "peer: word echo done, slept {} time(s) waiting for records",
-        inbound.sleeps
-    );
-}
-
-/// The receiving side of page transfers, armed to receive.
-fn transfer_receiver(peer: Peer) -> Receiver {
-    let frames = Frames {
-        cnode: process_slot::CNODE,
-        first: peer.free,
-        vspace: process_slot::VSPACE,
-        base: TRANSFER_BASE,
-    };
-    // SAFETY: the startup record says those slots are empty, and the parent
-    // leaves that range unused, with page tables in place.
-    let receiver = unsafe { Receiver::new(frames) };
-    receiver.arm();
-    receiver
-}
-
-/// Take the page transfer that a `TRANSFER` record with `id` announced, lend
-/// its message to `read`, and give the frames back.
-fn take_transfer<R>(
-    peer: Peer,
-    receiver: &Receiver,
-    id: u64,
-    read: impl FnOnce(&[u8]) -> R,
-) -> Result<R, TransferError> {
-    let mut words = [0usize; 2];
-    let call = endpoint::recv(peer.endpoint, peer.reply, &mut words).map_err(TransferError::Sys)?;
-    let (len, sent_id) = Receiver::header(&words);
-    let count = call.info.extra_caps();
-    let result = if call.info.length() == 2 && sent_id == id {
-        receiver.read(count, len, read)
-    } else {
-        Err(TransferError::BadHeader)
-    };
-    let _ = receiver.give_back(peer.reply, count);
-    if result.is_err() {
-        // Anything the caller couldn't take back.
-        receiver.clear();
-    }
-    result
-}
-
-/// Answer each request with a reply that summarises it, or an error record
-/// if it can't be read, until a stop record. Requests too large for the
-/// ring arrive by page transfer and are read in place.
-fn serve_echo(peer: Peer, (mut inbound, mut outbound): (Consumer, Producer)) {
-    let mut request_words = [0u64; 256];
-    let mut scratch = [0u64; 256];
-    let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
-    let receiver = transfer_receiver(peer);
-    loop {
-        let record = match inbound.recv(&mut request_words) {
-            Ok(record) => record,
-            Err(RingError::TooLong(record)) => {
-                outbound.send(ERROR, record.id, &[]);
-                continue;
-            }
-            Err(RingError::Corrupt) => panic!("peer: the parent broke the ring"),
-        };
-        match record.kind {
-            STOP => {
-                outbound.send(STOP, record.id, &[]);
-                break;
-            }
-            REQUEST => {
-                let mut message = Builder::new(&mut allocator);
-                match answer(&as_bytes(&request_words)[..record.len], &mut message) {
-                    Ok(()) => outbound.send(REPLY, record.id, message.get_segments_for_output()[0]),
-                    Err(()) => outbound.send(ERROR, record.id, &[]),
-                }
-            }
-            TRANSFER => {
-                let mut message = Builder::new(&mut allocator);
-                match take_transfer(peer, &receiver, record.id, |body| {
-                    answer(body, &mut message)
-                }) {
-                    Ok(Ok(())) => {
-                        outbound.send(REPLY, record.id, message.get_segments_for_output()[0])
-                    }
-                    _ => outbound.send(ERROR, record.id, &[]),
-                }
-            }
-            _ => outbound.send(ERROR, record.id, &[]),
-        }
-    }
-    println!(
-        "peer: echo service done, slept {} time(s) waiting for requests",
-        inbound.sleeps
-    );
-}
-
-/// A buffer for `sum_bytes`, too large for the stack.
-struct Buffer(UnsafeCell<[u64; 8192]>);
-// SAFETY: used by `sum_bytes` only, on this process's only thread.
-unsafe impl Sync for Buffer {}
-static SUM_BUFFER: Buffer = Buffer(UnsafeCell::new([0; 8192]));
-
-/// The sum of `bytes` taken as little-endian words (the tail as bytes).
-fn checksum(bytes: &[u8]) -> u64 {
-    let (words, tail) = bytes.as_chunks::<8>();
-    let tail = tail
-        .iter()
-        .map(|&b| u64::from(b))
-        .fold(0, u64::wrapping_add);
-    words
-        .iter()
-        .map(|&w| u64::from_le_bytes(w))
-        .fold(tail, u64::wrapping_add)
-}
-
-/// Answer each `BYTES` record, copied out of the ring, and each page
-/// transfer, read in place, with the checksum of its bytes, until a stop
-/// record. The parent times the two.
-fn sum_bytes(peer: Peer, (mut inbound, mut outbound): (Consumer, Producer)) {
-    // SAFETY: this function runs once, on this process's only thread.
-    let buffer = unsafe { &mut *SUM_BUFFER.0.get() };
-    let receiver = transfer_receiver(peer);
-    loop {
-        let record = inbound.recv(buffer).expect("peer: ring");
-        let sum = match record.kind {
-            STOP => {
-                outbound.send(STOP, record.id, &[]);
-                break;
-            }
-            BYTES => checksum(&as_bytes(buffer)[..record.len]),
-            TRANSFER => {
-                take_transfer(peer, &receiver, record.id, checksum).expect("peer: transfer")
-            }
-            _ => panic!("peer: unexpected record"),
-        };
-        outbound.send(SUM, record.id, &sum.to_le_bytes());
-    }
-}
-
-/// Read a request from `body` and build its reply in `message`.
-fn answer(body: &[u8], message: &mut Builder<&mut SingleSegmentAllocator>) -> Result<(), ()> {
-    let segments = [body];
-    let reader = Reader::new(SegmentArray::new(&segments), ReaderOptions::new());
-    let request = reader.get_root::<request::Reader>().map_err(drop)?;
-    let text = request.get_text().map_err(drop)?.to_str().map_err(drop)?;
-    let mut reversed = [0u8; 512];
-    if text.len() > reversed.len() {
-        return Err(());
-    }
-    let mut n = 0;
-    for c in text.chars().rev() {
-        n += c.encode_utf8(&mut reversed[n..]).len();
-    }
-    let sum = request
-        .get_numbers()
-        .map_err(drop)?
-        .iter()
-        .map(u64::from)
-        .sum();
-    let blob = request.get_blob().map_err(drop)?;
-    let mut reply = message.init_root::<reply::Builder>();
-    reply.set_id(request.get_id());
-    reply.set_text(core::str::from_utf8(&reversed[..n]).map_err(drop)?);
-    reply.set_sum(sum);
-    reply.set_blob_length(blob.len() as u32);
-    reply.set_blob_sum(blob.iter().map(|&b| u64::from(b)).sum());
-    Ok(())
-}
-
-/// Answer the first request with a reply that isn't Cap'n Proto, then
-/// publish a record that claims to be longer than what was published.
-fn misbehave(peer: Peer, (mut inbound, mut outbound): (Consumer, Producer)) {
-    let data_pages = peer.data_pages;
-    let mut words = [0u64; 256];
-    let record = inbound.recv(&mut words).expect("peer: ring");
-    outbound.send(REPLY, record.id, &[0xff; 64]);
-    // The outbound ring's producer page and data, written by hand.
-    let layout = Layout::new(
-        RING_BASE + Layout::new(RING_BASE, data_pages).pages() * PAGE,
-        data_pages,
-    );
-    // SAFETY: this process's own producer page of the outbound ring.
-    let produced = unsafe { &*mapped::<AtomicUsize>(layout.base) };
-    let at = produced.load(Ordering::Relaxed);
-    let capacity = data_pages * PAGE / 8;
-    // A header claiming a 1 KiB body, but only the header is published.
-    // SAFETY: inside the outbound ring's data pages, which this side writes.
-    unsafe {
-        mapped::<u64>(layout.base + PAGE + (at % capacity) * 8)
-            .write_volatile((u64::from(REPLY) << 32) | 1024)
-    };
-    produced.store(at + 2, Ordering::Release);
-    let _ = notification::signal(peer.doorbell);
 }

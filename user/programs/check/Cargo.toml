@@ -15,6 +15,7 @@ sap-interfaces = { path = "../../lib/interfaces" }
 sap-rt = { path = "../../lib/rt" }
 sap-process = { path = "../../lib/process" }
 sap-loader = { path = "../../lib/loader" }
+sap-channel = { path = "../../lib/channel" }
 sap-ring = { path = "../../lib/ring" }
 
 [build-dependencies]

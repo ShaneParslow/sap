@@ -18,8 +18,8 @@ pub mod methods {
     include!(concat!(env!("OUT_DIR"), "/methods.rs"));
 }
 
-/// Record kinds on an echo channel (`sap-ring`); the record id matches a
-/// reply to its request.
+/// The kinds of messages on a channel (`sap-channel`) to `peer`; a reply has
+/// the id of its request.
 pub mod echo {
     /// Raw words, echoed with each one incremented.
     pub const WORDS: u32 = 1;
@@ -27,18 +27,29 @@ pub mod echo {
     pub const REQUEST: u32 = 2;
     /// An `echo_capnp::EchoReply`.
     pub const REPLY: u32 = 3;
-    /// The request couldn't be read; no body.
+    /// The request couldn't be read, or was too long; no body.
     pub const ERROR: u32 = 4;
     /// End of the conversation; echoed, then the peer stops.
     pub const STOP: u32 = 5;
-    /// An `echo_capnp::EchoRequest` too large for the ring follows by page
+    /// An `echo_capnp::EchoRequest`, or bytes to sum, follows by page
     /// transfer, as a call on the peer's endpoint with this label (the
-    /// `sap_ring::pages` protocol); no body. Its reply comes as a record.
+    /// `sap_ring::pages` protocol); no body. Its reply is a message.
     pub const TRANSFER: u32 = 6;
-    /// Bytes to sum (the measurement peer); a `SUM` record answers.
+    /// Bytes to sum, or to echo as they are; a `SUM` message or the same
+    /// `BYTES` answers.
     pub const BYTES: u32 = 7;
     /// The sum of the bytes received, as one little-endian `u64`.
     pub const SUM: u32 = 8;
+
+    /// The length of the messages both sides of an exchange send at once, in
+    /// words: many times what the rings hold.
+    pub const EXCHANGE_WORDS: usize = 8192;
+
+    /// Word `index` of a test message made from `seed`: different everywhere,
+    /// so a piece lost, repeated or moved shows.
+    pub fn pattern(seed: u64, index: usize) -> u64 {
+        (seed << 32 ^ index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    }
 }
 
 #[allow(clippy::all)]

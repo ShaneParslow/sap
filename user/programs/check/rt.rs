@@ -11,10 +11,13 @@ use sap_rt::abi::{attr, object, reg, rights};
 use sap_rt::cnode::SlotRef;
 use sap_rt::{account, heap, notification, println, slots, sync, sys, tcb, untyped, vspace};
 
+/// How many slots `spawn` uses.
+pub const SPAWN_SLOTS: usize = 5;
+
 /// Start a thread in this address space at `entry(args)`, with a 4 KiB
 /// stack and an IPC buffer in a fresh 1 GiB-aligned region at `va`. Uses
-/// six slots from `slots` and memory from `untyped`.
-fn spawn(
+/// `SPAWN_SLOTS` slots from `slots` and memory from `untyped`.
+pub fn spawn(
     untyped: usize,
     slots: usize,
     va: usize,
@@ -187,7 +190,7 @@ pub fn check_heap(info: &Env) {
             slot(badged).mint_from(slot(done), rights::WRITE, 1 << which),
             Ok(()),
         );
-        let thread_slots = slots::alloc_range(6).expect("slots");
+        let thread_slots = slots::alloc_range(SPAWN_SLOTS).expect("slots");
         spawn(
             parent,
             thread_slots,
@@ -227,7 +230,7 @@ pub fn check_heap(info: &Env) {
     HANDOFF.set_notification(lock_ntfn);
     let held = HANDOFF.lock();
     let before = sync::sleeps();
-    let thread_slots = slots::alloc_range(6).expect("slots");
+    let thread_slots = slots::alloc_range(SPAWN_SLOTS).expect("slots");
     spawn(
         parent,
         thread_slots,

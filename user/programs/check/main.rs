@@ -44,7 +44,10 @@ mod components {
 
 use accounts::check_accounts;
 use capnp::message::{Reader, ReaderOptions, SegmentArray};
-use channels::{check_capnp, check_echo_service, check_ring, measure_transfer};
+use channels::{
+    check_capnp, check_echo_service, check_hostile, check_messages, check_word_echo,
+    measure_transfer,
+};
 use cheri::check_cheri;
 use components::check_capnp::check_bootstrap;
 use processes::{check_compose, check_instances, check_log, check_process, check_restart};
@@ -184,8 +187,10 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     // Before anything else allocates: it checks that the heap starts empty.
     check_heap(info);
     check_process(info);
-    check_ring(info);
+    check_word_echo(info);
     check_echo_service(info);
+    check_messages(info);
+    check_hostile();
     measure_transfer(info);
     check_capnp();
     check_instances(info);
