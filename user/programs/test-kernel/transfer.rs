@@ -10,6 +10,7 @@ use sap_rt::{endpoint, notification, println, sys};
 use crate::support::{CNODE, fails, make, ok, slot, spawn, untyped_at_least};
 
 /// The keeper's receive window and what it last received.
+static KEEP_CNODE: AtomicUsize = AtomicUsize::new(CNODE);
 static KEEP_INDEX: AtomicUsize = AtomicUsize::new(0);
 static KEEP_COUNT: AtomicUsize = AtomicUsize::new(0);
 static KEPT: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -21,13 +22,14 @@ const WINDOW_SLOTS: usize = 10;
 /// received back to the caller.
 const RETURN_IT: usize = 2;
 
-/// Receive on `ep` into the window in KEEP_INDEX/KEEP_COUNT and record how
+/// Receive on `ep` into the window in the KEEP_ statics and record how
 /// many capabilities arrived.
 extern "C" fn keeper(ep: usize, reply: usize, _: usize) -> ! {
     loop {
         let index = KEEP_INDEX.load(Ordering::Relaxed);
         let count = KEEP_COUNT.load(Ordering::Relaxed);
-        endpoint::set_receive_window(CNODE, index, count);
+        let cnode = KEEP_CNODE.load(Ordering::Relaxed);
+        endpoint::set_receive_window(cnode, index, count);
 
         let Ok(m) = endpoint::recv(ep, reply, &mut []) else {
             continue;
@@ -153,6 +155,17 @@ pub fn capabilities(info: &BootInfo) {
     sys::yield_now();
     assert_eq!(kept(), 0, "transfer should stop at an occupied slot");
     clear(window);
+
+    // Nor is there a window in a CNode the receiver may only put into.
+    ok("weaken", slot(spare).copy_from(slot(CNODE), rights::WRITE));
+    KEEP_CNODE.store(spare, Ordering::Relaxed);
+    set_window(WINDOW_SLOTS);
+    ok("send", endpoint::send(granting, 1, &[], &one));
+    sys::yield_now();
+    assert_eq!(kept(), 0, "capabilities went into a put-only window");
+    KEEP_CNODE.store(CNODE, Ordering::Relaxed);
+    set_window(WINDOW_SLOTS);
+    ok("delete", slot(spare).delete());
 
     // A reply can carry capabilities back if the caller's capability has
     // GRANT_REPLY: the keeper moves what it received back into this

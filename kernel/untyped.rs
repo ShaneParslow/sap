@@ -116,6 +116,9 @@ pub unsafe fn retype(slot: *mut Slot, request: &Request) -> Result<(), usize> {
     }
 
     // Destination slots: a range of empty slots in a CNode.
+    if !request.dest.is_space() {
+        return Err(error::INVALID_CAPABILITY);
+    }
     let Cap::CNode {
         ptr: dest, radix, ..
     } = request.dest
@@ -277,6 +280,7 @@ fn create(object_type: usize, size_bits: usize, pa: usize, device: bool) -> Cap 
         },
 
         object::CNODE => Cap::CNode {
+            rights: rights::ALL as u8,
             radix: size_bits as u8,
             guard_bits: 0,
             ptr,

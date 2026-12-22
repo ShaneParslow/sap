@@ -149,7 +149,7 @@ unsafe fn transfer_caps(from: *mut Tcb, to: *mut Tcb, requested: usize) -> usize
     let Ok((_, window)) = cspace::lookup_cap(to_root, window_cptr) else {
         return 0;
     };
-    if !matches!(window, Cap::CNode { .. }) {
+    if !window.is_space() {
         return 0;
     }
 

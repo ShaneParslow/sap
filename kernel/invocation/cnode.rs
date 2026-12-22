@@ -14,7 +14,19 @@ use crate::slots::{self, Slot};
 /// Invoke the CNode capability `cnode`. Every operation names a slot in it
 /// by an address and a depth, resolved from `cnode` as the root
 /// (`sap_abi::args::cnode_slot`, or `cnode_copy`'s destination).
+///
+/// A capability without every right may at most put capabilities into empty
+/// slots (`sap_abi::rights`), so whoever holds it can hand capabilities to
+/// the CNode's owner and do nothing else there.
 pub fn invoke(cnode: Cap, m: &mut Message) -> Result {
+    let puts = matches!(
+        m.label(),
+        label::CNODE_COPY | label::CNODE_MINT | label::CNODE_MOVE
+    );
+    if !(cnode.is_space() || puts && cnode.may_put()) {
+        return Err(error::ILLEGAL_OPERATION);
+    }
+
     match m.label() {
         label::CNODE_REVOKE => {
             let slot = target(cnode, m, cnode_slot::INDEX, cnode_slot::DEPTH)?;
@@ -41,7 +53,9 @@ pub fn invoke(cnode: Cap, m: &mut Message) -> Result {
         }
 
         op @ (label::CNODE_COPY | label::CNODE_MINT | label::CNODE_MOVE) => {
-            let dest = target(cnode, m, cnode_copy::DEST_INDEX, cnode_copy::DEST_DEPTH)?;
+            let index = m.word(cnode_copy::DEST_INDEX)?;
+            let depth = m.word(cnode_copy::DEST_DEPTH)?;
+            let dest = cspace::lookup_destination(cnode, index, depth)?;
             copy_or_move(op, dest, m)
         }
 

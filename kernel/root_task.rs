@@ -255,6 +255,7 @@ fn root_cnode(alloc: &mut BootAllocator) -> usize {
 /// full-width address resolves in it.
 fn cnode_cap(cnode: usize) -> Cap {
     Cap::CNode {
+        rights: rights::ALL as u8,
         ptr: cnode,
         radix: CNODE_RADIX as u8,
         guard_bits: (usize::BITS as usize - CNODE_RADIX) as u8,

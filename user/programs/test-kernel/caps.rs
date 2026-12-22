@@ -3,9 +3,9 @@
 use sap_rt::abi::root_task::BootInfo;
 use sap_rt::abi::{error, object, rights};
 use sap_rt::cnode::SlotRef;
-use sap_rt::println;
+use sap_rt::{notification, println, tcb, untyped};
 
-use crate::support::{TCB, fails, ok, slot, try_retype, untyped_at_least};
+use crate::support::{TCB, VSPACE, fails, make, ok, slot, try_retype, untyped_at_least};
 
 /// Copy, move, delete and revoke capabilities, and check the errors for
 /// misuse.
@@ -48,6 +48,116 @@ pub fn cnode_operations(info: &BootInfo) {
     fails("wrong depth", wrong_depth, error::FAILED_LOOKUP);
 
     println!("CNode copy, move, delete and revoke behave");
+}
+
+/// A CNode capability with only WRITE puts capabilities into the CNode's
+/// empty slots, and does nothing else: what is in there can't be seen, used,
+/// taken, replaced or removed through it.
+pub fn put_only(info: &BootInfo) {
+    const RADIX: usize = 2;
+    let base = info.empty.start + 160;
+    let parent = untyped_at_least(info, 16);
+    let cnode = base;
+    let put = base + 1;
+    let ntfn = base + 2;
+    let moved = base + 3;
+    let taken = base + 4;
+    let useless = base + 5;
+    let again = base + 6;
+    let thread = base + 7;
+    let guarded = base + 8;
+    let ep = base + 9;
+
+    ok(
+        "make the CNode",
+        try_retype(parent, object::CNODE, RADIX, cnode, 1),
+    );
+    make(parent, object::NOTIFICATION, ntfn);
+    make(parent, object::TCB, thread);
+    make(parent, object::ENDPOINT, ep);
+    let write = slot(put).copy_from(slot(cnode), rights::WRITE);
+    ok("a put-only capability", write);
+    let read = slot(useless).copy_from(slot(cnode), rights::READ);
+    ok("a READ-only capability", read);
+
+    let through = |root: usize, index: usize| SlotRef {
+        root,
+        index,
+        depth: RADIX,
+    };
+    let inside = |index: usize| through(cnode, index);
+    let into = |index: usize| through(put, index);
+
+    // What it allows: copy, mint and move into empty slots, in range.
+    ok("put a copy", into(0).copy_from(slot(ntfn), rights::ALL));
+    let mint = into(1).mint_from(slot(ntfn), rights::WRITE, 4);
+    ok("put a badged copy", mint);
+    ok("copy", slot(moved).copy_from(slot(ntfn), rights::ALL));
+    ok("put by moving", into(2).move_from(slot(moved)));
+    fails("it moved", slot(moved).identify(), error::FAILED_LOOKUP);
+    let occupied = into(0).copy_from(slot(ntfn), rights::ALL);
+    fails("put into a full slot", occupied, error::DELETE_FIRST);
+    let too_deep = SlotRef {
+        depth: RADIX + 1,
+        ..into(3)
+    };
+    let too_deep = too_deep.copy_from(slot(ntfn), rights::ALL);
+    fails("put further in", too_deep, error::FAILED_LOOKUP);
+
+    // What it doesn't.
+    let refused = error::ILLEGAL_OPERATION;
+    fails("see", into(0).identify().map(drop), refused);
+    fails("read a badge", into(0).badge_on(ep).map(drop), refused);
+    fails("remove", into(0).delete(), refused);
+    fails("revoke", into(0).revoke(), refused);
+    let take = slot(taken).move_from(into(0));
+    fails("take out", take, error::FAILED_LOOKUP);
+    let copy = slot(taken).copy_from(into(0), rights::ALL);
+    fails("copy out", copy, error::FAILED_LOOKUP);
+    let node = slot(put);
+    let objects = untyped::retype(parent, object::NOTIFICATION, 0, node, 3, 1);
+    fails("retype into it", objects, error::INVALID_CAPABILITY);
+    for weak in [put, useless] {
+        let configured = tcb::configure(thread, weak, VSPACE, None);
+        fails("run a thread in it", configured, error::INVALID_CAPABILITY);
+    }
+    let nothing = through(useless, 3).copy_from(slot(ntfn), rights::ALL);
+    fails("put with READ alone", nothing, refused);
+
+    // Rights never come back, by copying or by a new guard.
+    ok("copy it", slot(again).copy_from(slot(put), rights::ALL));
+    fails("a copy", through(again, 0).delete(), refused);
+    ok(
+        "guard it",
+        slot(guarded).mint_from(slot(put), rights::ALL, 62),
+    );
+    let full_width = |index: usize| SlotRef {
+        root: guarded,
+        ..slot(index)
+    };
+    fails("a guarded copy", full_width(0).delete(), refused);
+    let put_guarded = full_width(3).copy_from(slot(ntfn), rights::ALL);
+    ok("put through a guard", put_guarded);
+    let wrong_guard = full_width(4).copy_from(slot(ntfn), rights::ALL);
+    fails("a wrong guard", wrong_guard, error::FAILED_LOOKUP);
+
+    // The owner finds what was put there, and taking it frees the slot.
+    ok("the owner takes it", slot(taken).move_from(inside(1)));
+    ok("and uses it", notification::signal(taken));
+    assert_eq!(ok("poll", notification::poll(ntfn)), Some(4), "its badge");
+    let reused = into(1).copy_from(slot(ntfn), rights::ALL);
+    ok("put into the freed slot", reused);
+
+    // It keeps the CNode alive when the owner's capability goes, still gives
+    // no way in, and is the last to go.
+    ok("the owner lets go", slot(cnode).delete());
+    fails("still no way in", into(0).delete(), refused);
+    for weak in [useless, again, guarded, put] {
+        ok("let go", slot(weak).delete());
+    }
+
+    ok("revoke", slot(parent).revoke());
+    println!("a put-only CNode capability puts, and does nothing else");
 }
 
 /// Retype untyped memory into objects, run it out, and get it back by

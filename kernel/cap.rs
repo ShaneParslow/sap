@@ -10,7 +10,7 @@
 //! slots.
 
 use sap_abi::args::cnode_copy::GUARD_SIZE_BITS;
-use sap_abi::{error, object};
+use sap_abi::{error, object, rights};
 
 use crate::arch::{self, ArchCap};
 use crate::endpoint::{ENDPOINT_BITS, REPLY_BITS};
@@ -38,7 +38,10 @@ pub enum Cap {
 
     /// A table of `1 << radix` slots at kernel address `ptr`. Resolving an
     /// address through it first matches `guard_bits` bits against `guard`.
+    /// `rights` (abi `rights` bits) say whether it may be used in every way
+    /// (`is_space`) or only to put capabilities into empty slots (`may_put`).
     CNode {
+        rights: u8,
         radix: u8,
         guard_bits: u8,
         ptr: usize,
@@ -127,6 +130,7 @@ impl Cap {
             } => Cap::Thread { ptr },
 
             Cap::Zombie { radix, ptr, .. } => Cap::CNode {
+                rights: 0,
                 radix,
                 guard_bits: 0,
                 ptr,
@@ -150,6 +154,19 @@ impl Cap {
 
             other => other,
         }
+    }
+
+    /// Whether this is a CNode capability that may be used in every way:
+    /// addresses resolve through it, and its slots can be read and emptied.
+    pub fn is_space(&self) -> bool {
+        let all = rights::READ | rights::WRITE;
+        matches!(*self, Cap::CNode { rights, .. } if rights as usize & all == all)
+    }
+
+    /// Whether this is a CNode capability that may put capabilities into the
+    /// CNode's empty slots.
+    pub fn may_put(&self) -> bool {
+        matches!(*self, Cap::CNode { rights, .. } if rights as usize & rights::WRITE != 0)
     }
 
     /// The physical memory the object occupies, if it has a fixed extent:
@@ -243,11 +260,25 @@ impl Cap {
     }
 
     /// The capability with its rights reduced to `rights` (abi `rights`
-    /// bits). Only frames, notifications and endpoints carry rights.
+    /// bits). Only CNodes, frames, notifications and endpoints carry rights.
     pub fn masked(&self, rights: usize) -> Cap {
         let mask = rights as u8;
         match *self {
             Cap::Arch(a) => Cap::Arch(a.masked(rights)),
+
+            Cap::CNode {
+                rights,
+                radix,
+                guard_bits,
+                ptr,
+                guard,
+            } => Cap::CNode {
+                rights: rights & mask,
+                radix,
+                guard_bits,
+                ptr,
+                guard,
+            },
 
             Cap::Notification { rights, ptr, badge } => Cap::Notification {
                 rights: rights & mask,
@@ -271,12 +302,15 @@ impl Cap {
     /// `data` as its badge. A badge, once set, can't be changed.
     pub fn minted(&self, data: usize) -> Result<Cap, usize> {
         match *self {
-            Cap::CNode { ptr, radix, .. } => {
+            Cap::CNode {
+                rights, ptr, radix, ..
+            } => {
                 let guard_bits = (data & mask(GUARD_SIZE_BITS)) as u8;
                 if radix as usize + guard_bits as usize > usize::BITS as usize {
                     return Err(error::RANGE_ERROR);
                 }
                 Ok(Cap::CNode {
+                    rights,
                     ptr,
                     radix,
                     guard_bits,

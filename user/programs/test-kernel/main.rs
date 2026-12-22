@@ -39,6 +39,7 @@ fn sap_main(boot_info: usize, _: usize, _: usize) -> ! {
     let info = unsafe { &*mapped::<BootInfo>(boot_info) };
 
     caps::cnode_operations(info);
+    caps::put_only(info);
     caps::retype(info);
     caps::deep_delete(info);
     memory::mapping(info);

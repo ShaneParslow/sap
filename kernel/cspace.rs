@@ -8,6 +8,11 @@
 //! holds another CNode and bits remain, the walk continues there. As in
 //! seL4.
 //!
+//! A CNode capability that may only put (`Cap::may_put` without
+//! `Cap::is_space`) is no part of any space: a walk never goes through it,
+//! so nothing in the CNode can be named by it, except an empty slot to put a
+//! capability into (`lookup_destination`).
+//!
 //! This module only finds slots. What a slot holds, and how capabilities
 //! are copied, moved and deleted, is `crate::slots`.
 
@@ -16,7 +21,7 @@ use crate::slots::{SLOT_BITS, Slot};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LookupError {
-    /// The walk reached a slot that isn't a CNode, or the root isn't one.
+    /// The root isn't a CNode, or its capability doesn't allow this.
     InvalidRoot,
     /// A CNode's guard didn't match the address bits.
     GuardMismatch,
@@ -39,22 +44,28 @@ pub(crate) fn slot_at(cnode: usize, i: usize) -> *mut Slot {
     (cnode + (i << SLOT_BITS)) as *mut Slot
 }
 
-/// Slot `index` of the CNode capability `cnode`, if it is one and the index
-/// is in range.
+/// Slot `index` of the CNode capability `cnode`, if it is one that allows
+/// every use and the index is in range.
 pub fn cnode_slot(cnode: Cap, index: usize) -> Option<*mut Slot> {
     match cnode {
-        Cap::CNode { ptr, radix, .. } if index < 1 << radix => Some(slot_at(ptr, index)),
+        Cap::CNode { ptr, radix, .. } if cnode.is_space() && index < 1 << radix => {
+            Some(slot_at(ptr, index))
+        }
         _ => None,
     }
 }
 
 /// Resolve `depth` bits of `cptr` starting at CNode capability `root`.
 /// Returns the slot reached and the number of bits left unresolved, which
-/// is nonzero when the walk stopped at a capability that isn't a CNode.
-/// A depth beyond the word size resolves nothing, as in seL4.
+/// is nonzero when the walk stopped at a capability that isn't a CNode, or
+/// is one that doesn't allow it. A depth beyond the word size resolves
+/// nothing, as in seL4.
 pub fn resolve(root: Cap, cptr: usize, depth: usize) -> Result<(*mut Slot, usize), LookupError> {
     if depth > usize::BITS as usize {
         return Err(LookupError::DepthMismatch);
+    }
+    if !root.is_space() {
+        return Err(LookupError::InvalidRoot);
     }
 
     let mut node = root;
@@ -65,6 +76,7 @@ pub fn resolve(root: Cap, cptr: usize, depth: usize) -> Result<(*mut Slot, usize
             radix,
             guard_bits,
             guard,
+            ..
         } = node
         else {
             return Err(LookupError::InvalidRoot);
@@ -89,7 +101,7 @@ pub fn resolve(root: Cap, cptr: usize, depth: usize) -> Result<(*mut Slot, usize
         // SAFETY: `slot` is in the table of the CNode `node` names, and
         // containers are live.
         let next = unsafe { (*slot).cap };
-        if !matches!(next, Cap::CNode { .. }) {
+        if !next.is_space() {
             return Ok((slot, left));
         }
         node = next;
@@ -103,6 +115,35 @@ pub fn lookup_target(root: Cap, cptr: usize, depth: usize) -> Result<*mut Slot, 
         (slot, 0) => Ok(slot),
         _ => Err(LookupError::DepthMismatch),
     }
+}
+
+/// As `lookup_target`, for a slot a capability is to be put into: `root` may
+/// also be a CNode capability that only allows that, and then names a slot of
+/// that CNode itself, none further in.
+pub fn lookup_destination(root: Cap, cptr: usize, depth: usize) -> Result<*mut Slot, LookupError> {
+    if root.is_space() || !root.may_put() {
+        return lookup_target(root, cptr, depth);
+    }
+
+    let Cap::CNode {
+        ptr,
+        radix,
+        guard_bits,
+        guard,
+        ..
+    } = root
+    else {
+        return Err(LookupError::InvalidRoot);
+    };
+    let (radix, guard_bits) = (radix as usize, guard_bits as usize);
+    if depth == 0 || depth != radix + guard_bits {
+        return Err(LookupError::DepthMismatch);
+    }
+    let bits = cptr & mask(depth as u32);
+    if guard_bits > 0 && bits >> radix != guard & mask(guard_bits as u32) {
+        return Err(LookupError::GuardMismatch);
+    }
+    Ok(slot_at(ptr, bits & mask(radix as u32)))
 }
 
 /// The capability a full-width address names in the space rooted at `root`.
