@@ -113,8 +113,14 @@ fn time_transfer(info: &Env, data: &[u8]) -> [u64; SIZES.len()] {
 /// Print what the system calls each side makes for each page cost, with the
 /// frame in slot `first`.
 fn print_page_costs(info: &Env, first: usize) {
-    // What one page costs: the system calls each side makes per page.
+    // The peer has only just started: let it get to where it waits, or the
+    // first yield below would be charged for that.
+    for _ in 0..4 {
+        sys::yield_now();
+    }
+
     let micro = |f: &mut dyn FnMut()| {
+        f();
         let start = sys::time();
         for _ in 0..ROUNDS {
             f();
