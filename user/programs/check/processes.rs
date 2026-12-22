@@ -2,26 +2,26 @@
 //! the Supervisor interface; the supervisor's exports as the log shows them; and
 //! restart.
 
-use sap_interfaces::methods::{compositions, instance, log, restartable, supervisor};
-use sap_interfaces::restartable_capnp::restartable::count_results;
-use sap_interfaces::supervisor_capnp::instance::wait_results;
-use sap_interfaces::supervisor_capnp::supervisor::start_params;
-use sap_interfaces::supervisor_capnp::compositions::add_params;
-use sap_interfaces::supervisor_capnp::{component, end, OnEnd, Status};
-use sap_interfaces::words;
+use crate::components::counter_capnp::counter_bootstrap;
+use crate::components::peer_capnp::peer_bootstrap;
+use crate::{Env, expect, slot, untyped_at_least};
 use alloc::vec;
 use alloc::vec::Vec;
-use sap_process::{parent, process_slot, MAX_BOOTSTRAP};
+use capnp::message::{Builder, SingleSegmentAllocator};
+use sap_interfaces::methods::{compositions, instance, log, restartable, supervisor};
+use sap_interfaces::restartable_capnp::restartable::count_results;
+use sap_interfaces::supervisor_capnp::compositions::add_params;
+use sap_interfaces::supervisor_capnp::instance::wait_results;
+use sap_interfaces::supervisor_capnp::supervisor::start_params;
+use sap_interfaces::supervisor_capnp::{OnEnd, Status, component, end};
+use sap_interfaces::words;
+use sap_loader::{self as loader, Give, LAUNCH, Launch, LoadError, Parent, Slots};
+use sap_process::{MAX_BOOTSTRAP, parent, process_slot};
+use sap_ring::as_bytes_mut;
 use sap_rt::abi::{attr, error, fault, object, rights};
 use sap_rt::cnode::SlotRef;
 use sap_rt::sys::Error;
 use sap_rt::{account, endpoint, println, slots, tcb, untyped, vspace};
-use capnp::message::{Builder, SingleSegmentAllocator};
-use crate::components::counter_capnp::counter_bootstrap;
-use crate::components::peer_capnp::peer_bootstrap;
-use sap_loader::{self as loader, Give, Launch, LoadError, Parent, Slots, LAUNCH};
-use sap_ring::as_bytes_mut;
-use crate::{Env, expect, slot, untyped_at_least};
 
 /// The second program, built by this crate's build script.
 pub static PEER: &[u8] = include_bytes!(env!("PEER_ELF"));
@@ -78,11 +78,27 @@ pub fn peer_bootstrap(mode: Mode, data_pages: usize) -> ([u8; 256], usize) {
 pub fn check_process(info: &Env) {
     let base = info.empty.start + 300;
     let parent_untyped = untyped_at_least(info, 20);
-    let in_root = SlotRef { root: process_slot::CNODE, index: 0, depth: 0 };
+    let in_root = SlotRef {
+        root: process_slot::CNODE,
+        index: 0,
+        depth: 0,
+    };
     let (ep, reply, badged) = (base, base + 1, base + 2);
-    expect("retype endpoint", untyped::retype(parent_untyped, object::ENDPOINT, 0, in_root, ep, 1), Ok(()));
-    expect("retype reply", untyped::retype(parent_untyped, object::REPLY, 0, in_root, reply, 1), Ok(()));
-    expect("badge", slot(badged).mint_from(slot(ep), rights::WRITE | rights::GRANT, 0x9ee), Ok(()));
+    expect(
+        "retype endpoint",
+        untyped::retype(parent_untyped, object::ENDPOINT, 0, in_root, ep, 1),
+        Ok(()),
+    );
+    expect(
+        "retype reply",
+        untyped::retype(parent_untyped, object::REPLY, 0, in_root, reply, 1),
+        Ok(()),
+    );
+    expect(
+        "badge",
+        slot(badged).mint_from(slot(ep), rights::WRITE | rights::GRANT, 0x9ee),
+        Ok(()),
+    );
 
     // The scratch region is where this process fills pages; the peer will
     // try to read it.
@@ -97,29 +113,63 @@ pub fn check_process(info: &Env) {
         timer_hz: info.timer_hz,
         flags: info.flags,
     };
-    let mut slots = Slots { next: base + 3, end: base + 200 };
+    let mut slots = Slots {
+        next: base + 3,
+        end: base + 200,
+    };
     let (bootstrap, len) = peer_bootstrap(Mode::Call, 0);
     let imports = [(badged, Give::Copy(rights::WRITE | rights::GRANT))];
-    let launch = Launch { priority: 255, spare_bits: Some(16), imports: &imports, bootstrap: &bootstrap[..len], ..LAUNCH };
+    let launch = Launch {
+        priority: 255,
+        spare_bits: Some(16),
+        imports: &imports,
+        bootstrap: &bootstrap[..len],
+        ..LAUNCH
+    };
 
     // Refused loads: errors, not panics, since a process manager loads on
     // others' behalf.
     let refused = |result: Result<loader::Process, LoadError>| result.err();
-    assert_eq!(refused(loader::load(&[0x7f; 64], &parent, &mut slots, &launch)), Some(LoadError::BadImage("not an ELF file")));
+    assert_eq!(
+        refused(loader::load(&[0x7f; 64], &parent, &mut slots, &launch)),
+        Some(LoadError::BadImage("not an ELF file"))
+    );
     let too_many = [(badged, Give::Copy(rights::READ)); 64];
-    let crowded = Launch { imports: &too_many, ..LAUNCH };
-    assert_eq!(refused(loader::load(PEER, &parent, &mut slots, &crowded)), Some(LoadError::BadLaunch("too many imports")));
+    let crowded = Launch {
+        imports: &too_many,
+        ..LAUNCH
+    };
+    assert_eq!(
+        refused(loader::load(PEER, &parent, &mut slots, &crowded)),
+        Some(LoadError::BadLaunch("too many imports"))
+    );
     let small = slots.next;
     slots.next += 1;
-    expect("small untyped", untyped::retype(parent_untyped, object::UNTYPED, 14, in_root, small, 1), Ok(()));
-    let starved = Parent { untyped: small, ..parent };
+    expect(
+        "small untyped",
+        untyped::retype(parent_untyped, object::UNTYPED, 14, in_root, small, 1),
+        Ok(()),
+    );
+    let starved = Parent {
+        untyped: small,
+        ..parent
+    };
     let result = refused(loader::load(PEER, &starved, &mut slots, &launch));
-    assert_eq!(result, Some(LoadError::Sys(Error(error::NOT_ENOUGH_MEMORY))), "a load from 16 KiB of untyped memory");
+    assert_eq!(
+        result,
+        Some(LoadError::Sys(Error(error::NOT_ENOUGH_MEMORY))),
+        "a load from 16 KiB of untyped memory"
+    );
     expect("clean up the partial process", slot(small).revoke(), Ok(()));
 
     let peer = loader::load(PEER, &parent, &mut slots, &launch).expect("load the peer");
     // The process ABI's slots: its own objects, its spare untyped, its import.
-    let theirs = |index| peer.slot(index).identify().map(|id| id.object_type).map_err(|e| e.0);
+    let theirs = |index| {
+        peer.slot(index)
+            .identify()
+            .map(|id| id.object_type)
+            .map_err(|e| e.0)
+    };
     for (index, wanted) in [
         (process_slot::TCB, object::TCB),
         (process_slot::CNODE, object::CNODE),
@@ -129,26 +179,66 @@ pub fn check_process(info: &Env) {
     ] {
         assert_eq!(theirs(index), Ok(wanted), "the peer's slot {index}");
     }
-    assert_eq!(theirs(process_slot::FIRST_IMPORT + 1), Err(error::FAILED_LOOKUP), "the peer has one import");
-    expect("fault handler", tcb::set_fault_handler(peer.tcb, Some(badged)), Ok(()));
+    assert_eq!(
+        theirs(process_slot::FIRST_IMPORT + 1),
+        Err(error::FAILED_LOOKUP),
+        "the peer has one import"
+    );
+    expect(
+        "fault handler",
+        tcb::set_fault_handler(peer.tcb, Some(badged)),
+        Ok(()),
+    );
     // Something mapped at the scratch address, so the peer's read would
     // succeed if it could see this address space.
-    expect("scratch page", untyped::retype(parent_untyped, object::FRAME_4K, 0, in_root, slots.next, 1), Ok(()));
+    expect(
+        "scratch page",
+        untyped::retype(parent_untyped, object::FRAME_4K, 0, in_root, slots.next, 1),
+        Ok(()),
+    );
     let marker = slots.next;
     slots.next += 1;
-    expect("map scratch", vspace::map_frame(marker, process_slot::VSPACE, scratch, rights::READ | rights::WRITE, attr::EXECUTE_NEVER), Ok(()));
+    expect(
+        "map scratch",
+        vspace::map_frame(
+            marker,
+            process_slot::VSPACE,
+            scratch,
+            rights::READ | rights::WRITE,
+            attr::EXECUTE_NEVER,
+        ),
+        Ok(()),
+    );
     peer.start().expect("start the peer");
 
     let mut words = [0usize; 8];
     let first = endpoint::recv(ep, reply, &mut words).expect("receive the peer's call");
-    assert_eq!((first.badge, first.info.label(), first.info.length()), (0x9ee, 1, 6), "the peer's call");
+    assert_eq!(
+        (first.badge, first.info.label(), first.info.length()),
+        (0x9ee, 1, 6),
+        "the peer's call"
+    );
     assert_eq!(words[..6], [1, 2, 3, 4, 5, 6], "the peer's words");
     let doubled = [2, 4, 6, 8, 10, 12];
-    let second = endpoint::reply_recv(ep, reply, 0, &doubled, &[], &mut words).expect("receive the peer's report");
-    assert_eq!((second.info.label(), words[0]), (2, 42), "the peer should report the sum of the reply");
-    let fault_msg = endpoint::reply_recv(ep, reply, 0, &[], &[], &mut words).expect("receive the peer's fault");
-    assert_eq!((fault_msg.info.label(), words[fault::ADDRESS]), (fault::VM, scratch), "the peer's read should fault");
-    expect("leave it suspended", endpoint::reply(reply, 1, &[], &[]), Ok(()));
+    let second = endpoint::reply_recv(ep, reply, 0, &doubled, &[], &mut words)
+        .expect("receive the peer's report");
+    assert_eq!(
+        (second.info.label(), words[0]),
+        (2, 42),
+        "the peer should report the sum of the reply"
+    );
+    let fault_msg =
+        endpoint::reply_recv(ep, reply, 0, &[], &[], &mut words).expect("receive the peer's fault");
+    assert_eq!(
+        (fault_msg.info.label(), words[fault::ADDRESS]),
+        (fault::VM, scratch),
+        "the peer's read should fault"
+    );
+    expect(
+        "leave it suspended",
+        endpoint::reply(reply, 1, &[], &[]),
+        Ok(()),
+    );
 
     expect("unmap scratch", vspace::unmap_frame(marker), Ok(()));
 
@@ -156,26 +246,53 @@ pub fn check_process(info: &Env) {
     // past zeroed words its root pointer skips. The peer exits with the
     // code it reads there.
     let (bootstrap, len) = peer_bootstrap(Mode::Exit(9), 0);
-    let mut message: Vec<u64> = bootstrap[..len].chunks(8).map(|c| {
-        let mut word = [0u8; 8];
-        word[..c.len()].copy_from_slice(c);
-        u64::from_le_bytes(word)
-    }).collect();
+    let mut message: Vec<u64> = bootstrap[..len]
+        .chunks(8)
+        .map(|c| {
+            let mut word = [0u8; 8];
+            word[..c.len()].copy_from_slice(c);
+            u64::from_le_bytes(word)
+        })
+        .collect();
     const SKIP: usize = 3 * 512;
     // A struct pointer's offset, in words, is its bits 2 to 31; the
     // struct has no pointers of its own to adjust.
     message[0] += (SKIP as u64) << 2;
     message.splice(1..1, core::iter::repeat_n(0, SKIP));
     let far: Vec<u8> = message.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let long = Launch { priority: 255, parent_endpoint: Some(badged), bootstrap: &far, ..LAUNCH };
-    loader::load(PEER, &parent, &mut slots, &long).and_then(|p| Ok(p.start()?)).expect("load with a long bootstrap");
+    let long = Launch {
+        priority: 255,
+        parent_endpoint: Some(badged),
+        bootstrap: &far,
+        ..LAUNCH
+    };
+    loader::load(PEER, &parent, &mut slots, &long)
+        .and_then(|p| Ok(p.start()?))
+        .expect("load with a long bootstrap");
     let exit = endpoint::recv(ep, reply, &mut words).expect("the peer's exit");
-    assert_eq!((exit.info.label(), words[0]), (parent::EXIT, 9), "the peer read its bootstrap past its first page");
+    assert_eq!(
+        (exit.info.label(), words[0]),
+        (parent::EXIT, 9),
+        "the peer read its bootstrap past its first page"
+    );
     let too_long = vec![0u8; MAX_BOOTSTRAP + 1];
-    let refused_long = refused(loader::load(PEER, &parent, &mut slots, &Launch { bootstrap: &too_long, ..long }));
-    assert_eq!(refused_long, Some(LoadError::BadLaunch("bootstrap message too long")));
+    let refused_long = refused(loader::load(
+        PEER,
+        &parent,
+        &mut slots,
+        &Launch {
+            bootstrap: &too_long,
+            ..long
+        },
+    ));
+    assert_eq!(
+        refused_long,
+        Some(LoadError::BadLaunch("bootstrap message too long"))
+    );
     expect("revoke", slot(parent_untyped).revoke(), Ok(()));
-    println!("a second process, calls between address spaces, isolation and a bootstrap of several pages behave");
+    println!(
+        "a second process, calls between address spaces, isolation and a bootstrap of several pages behave"
+    );
 }
 
 /// A route of a component started through the Supervisor interface.
@@ -205,7 +322,16 @@ struct Component<'a> {
 
 impl<'a> Component<'a> {
     fn new(name: &'a str, program: &'a [u8], bootstrap: &'a [u8]) -> Self {
-        Self { name, program, bootstrap, routes: &[], exports: &[], on_end: OnEnd::Forget, reservation: 2 << 20, untyped: false }
+        Self {
+            name,
+            program,
+            bootstrap,
+            routes: &[],
+            exports: &[],
+            on_end: OnEnd::Forget,
+            reservation: 2 << 20,
+            untyped: false,
+        }
     }
 }
 
@@ -255,7 +381,12 @@ fn start(info: &Env, component: &Component, passed: &[usize]) -> Result<(usize, 
     let mut scratch = [0u64; 128];
     let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
     let mut message = Builder::new(&mut allocator);
-    fill(message.init_root::<start_params::Builder>().init_component(), component);
+    fill(
+        message
+            .init_root::<start_params::Builder>()
+            .init_component(),
+        component,
+    );
     let mut words = [0usize; 120];
     let len = words::pack(&message, &mut words).expect("start: the request fits a message");
     let mut caps = [endpoint::Give::copy(info.account); 16];
@@ -264,7 +395,14 @@ fn start(info: &Env, component: &Component, passed: &[usize]) -> Result<(usize, 
     }
     let back = slots::alloc_range(1 + component.exports.len()).expect("slots");
     endpoint::set_receive_window(process_slot::CNODE, back, 1 + component.exports.len());
-    let reply = endpoint::call(info.supervisor, supervisor::START, &words[..len], &caps[..1 + passed.len()], &mut []).expect("start: call");
+    let reply = endpoint::call(
+        info.supervisor,
+        supervisor::START,
+        &words[..len],
+        &caps[..1 + passed.len()],
+        &mut [],
+    )
+    .expect("start: call");
     match reply.info.label() {
         0 => Ok((back, back + 1)),
         label => Err(label),
@@ -279,12 +417,17 @@ fn count(cap: usize) -> Result<u64, usize> {
     assert_eq!(reply.info.label(), 0, "count");
     let segment = [words::bytes(&out[..reply.info.length()])];
     let message = words::reader(&segment);
-    Ok(message.get_root::<count_results::Reader>().expect("count: the results").get_calls())
+    Ok(message
+        .get_root::<count_results::Reader>()
+        .expect("count: the results")
+        .get_calls())
 }
 
 /// `Restartable.crash` on `cap`: the call's error, as it never returns.
 fn crash(cap: usize) -> Result<(), usize> {
-    endpoint::call(cap, restartable::CRASH, &[], &[], &mut []).map(drop).map_err(|e| e.0)
+    endpoint::call(cap, restartable::CRASH, &[], &[], &mut [])
+        .map(drop)
+        .map_err(|e| e.0)
 }
 
 /// How an instance ended, as `wait` reports it.
@@ -306,7 +449,10 @@ fn wait(handle: usize) -> Result<Ended, usize> {
     }
     let segment = [words::bytes(&out[..reply.info.length()])];
     let message = words::reader(&segment);
-    let end = message.get_root::<wait_results::Reader>().and_then(|r| r.get_end()).expect("wait: the results");
+    let end = message
+        .get_root::<wait_results::Reader>()
+        .and_then(|r| r.get_end())
+        .expect("wait: the results");
     Ok(match end.which().expect("wait: how it ended") {
         end::Exited(code) => Ended::Exited(code),
         end::Faulted(fault) => Ended::Faulted(fault),
@@ -324,7 +470,14 @@ fn stop(handle: usize) {
 fn compose(info: &Env) -> Result<(usize, usize), usize> {
     let back = slots::alloc_range(2).expect("slots");
     endpoint::set_receive_window(process_slot::CNODE, back, 2);
-    let reply = endpoint::call(info.supervisor, supervisor::COMPOSE, &[], &[endpoint::Give::copy(info.account)], &mut []).expect("compose: call");
+    let reply = endpoint::call(
+        info.supervisor,
+        supervisor::COMPOSE,
+        &[],
+        &[endpoint::Give::copy(info.account)],
+        &mut [],
+    )
+    .expect("compose: call");
     match reply.info.label() {
         0 => Ok((back, back + 1)),
         label => Err(label),
@@ -336,15 +489,24 @@ fn add(cap: usize, component: &Component) -> usize {
     let mut scratch = [0u64; 128];
     let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
     let mut message = Builder::new(&mut allocator);
-    fill(message.init_root::<add_params::Builder>().init_component(), component);
+    fill(
+        message.init_root::<add_params::Builder>().init_component(),
+        component,
+    );
     let mut words = [0usize; 120];
     let len = words::pack(&message, &mut words).expect("add: the component fits a message");
-    endpoint::call(cap, compositions::ADD, &words[..len], &[], &mut []).expect("add: call").info.label()
+    endpoint::call(cap, compositions::ADD, &words[..len], &[], &mut [])
+        .expect("add: call")
+        .info
+        .label()
 }
 
 /// `Compositions.enact` on `cap`: the reply's label.
 fn enact(cap: usize) -> usize {
-    endpoint::call(cap, compositions::ENACT, &[], &[], &mut []).expect("enact: call").info.label()
+    endpoint::call(cap, compositions::ENACT, &[], &[], &mut [])
+        .expect("enact: call")
+        .info
+        .label()
 }
 
 /// A counter's bootstrap message and its length: imports `service` then
@@ -385,25 +547,61 @@ pub fn check_compose(info: &Env) {
     let client = Component {
         routes: &[To::Client("server", "service"), To::Client("log", "log")],
         on_end: OnEnd::EndComposition,
-        ..Component::new("client", &info.counter_hash, &client_bootstrap[..client_len])
+        ..Component::new(
+            "client",
+            &info.counter_hash,
+            &client_bootstrap[..client_len],
+        )
     };
     let bad = Status::BadRequest as usize;
-    assert_eq!(add(cap, &Component { routes: &[To::Held("asidPool")], ..client }), bad, "what the supervisor holds");
-    assert_eq!(add(cap, &client), ok, "a client of the server and of the caller's log");
+    assert_eq!(
+        add(
+            cap,
+            &Component {
+                routes: &[To::Held("asidPool")],
+                ..client
+            }
+        ),
+        bad,
+        "what the supervisor holds"
+    );
+    assert_eq!(
+        add(cap, &client),
+        ok,
+        "a client of the server and of the caller's log"
+    );
     assert_eq!(add(cap, &client), bad, "a name in use");
     assert_eq!(enact(cap), ok, "enact");
-    assert_eq!(wait(handle), Ok(Ended::Exited(0)), "the client's end ends the composition");
-    assert!(slot(cap).identify().is_err(), "an ended composition takes no more members");
-    assert_eq!(used(), before, "the server is stopped and the memory comes back");
+    assert_eq!(
+        wait(handle),
+        Ok(Ended::Exited(0)),
+        "the client's end ends the composition"
+    );
+    assert!(
+        slot(cap).identify().is_err(),
+        "an ended composition takes no more members"
+    );
+    assert_eq!(
+        used(),
+        before,
+        "the server is stopped and the memory comes back"
+    );
 
     // Routes are checked when it starts, as a client may come before its
     // server: nothing starts if one names an export that isn't a member's
     // or the caller's.
     for (component, export) in [("nobody", "service"), ("memory", "account")] {
         let (cap, handle) = compose(info).expect("compose");
-        let orphan = Component { routes: &[To::Client(component, export), To::Client("log", "log")], ..client };
+        let orphan = Component {
+            routes: &[To::Client(component, export), To::Client("log", "log")],
+            ..client
+        };
         assert_eq!(add(cap, &orphan), ok, "a client added before its server");
-        assert_eq!(enact(cap), bad, "an export that isn't a member's or the caller's");
+        assert_eq!(
+            enact(cap),
+            bad,
+            "an export that isn't a member's or the caller's"
+        );
         stop(handle);
         assert_eq!(wait(handle), Ok(Ended::Stopped));
     }
@@ -416,7 +614,9 @@ pub fn check_compose(info: &Env) {
     stop(handle);
     assert_eq!(wait(handle), Ok(Ended::Stopped));
     assert_eq!(used(), before, "a stopped composition's memory comes back");
-    println!("compositions made at runtime route their members to each other and to the caller's imports, end with the member that ends them, and give the memory back");
+    println!(
+        "compositions made at runtime route their members to each other and to the caller's imports, end with the member that ends them, and give the memory back"
+    );
 }
 
 /// The Supervisor interface: start `peer` from init's boot pack, paid from check's
@@ -434,49 +634,99 @@ pub fn check_instances(info: &Env) {
     let (handle, _) = start(info, &exits, &[]).expect("start");
     assert_eq!(wait(handle), Ok(Ended::Exited(7)), "an exit");
     assert_eq!(used(), before, "the caller's memory comes back");
-    assert_eq!(wait(handle), Err(error::FAILED_LOOKUP), "the handle is gone after the wait");
+    assert_eq!(
+        wait(handle),
+        Err(error::FAILED_LOOKUP),
+        "the handle is gone after the wait"
+    );
 
     // A fault.
     let (bootstrap, len) = peer_bootstrap(Mode::Crash, 0);
-    let (handle, _) = start(info, &Component::new("crashes", &peer, &bootstrap[..len]), &[]).expect("start");
-    assert_eq!(wait(handle), Ok(Ended::Faulted(fault::VM as u64)), "a fault");
+    let (handle, _) = start(
+        info,
+        &Component::new("crashes", &peer, &bootstrap[..len]),
+        &[],
+    )
+    .expect("start");
+    assert_eq!(
+        wait(handle),
+        Ok(Ended::Faulted(fault::VM as u64)),
+        "a fault"
+    );
 
     // A passed capability: an endpoint of check's, which the peer serves;
     // the caller pays while it runs; then a stop.
     let region = untyped_at_least(info, 16);
-    let in_root = SlotRef { root: process_slot::CNODE, index: 0, depth: 0 };
+    let in_root = SlotRef {
+        root: process_slot::CNODE,
+        index: 0,
+        depth: 0,
+    };
     let ep = slots::alloc().expect("slot");
-    expect("endpoint", untyped::retype(region, object::ENDPOINT, 0, in_root, ep, 1), Ok(()));
+    expect(
+        "endpoint",
+        untyped::retype(region, object::ENDPOINT, 0, in_root, ep, 1),
+        Ok(()),
+    );
     let (bootstrap, len) = peer_bootstrap(Mode::Restartable, 0);
-    let serves = Component { routes: &[To::Passed(0)], ..Component::new("serves", &peer, &bootstrap[..len]) };
+    let serves = Component {
+        routes: &[To::Passed(0)],
+        ..Component::new("serves", &peer, &bootstrap[..len])
+    };
     let (handle, _) = start(info, &serves, &[ep]).expect("start with a passed capability");
     assert_eq!(count(ep), Ok(1), "the peer serves the passed endpoint");
     assert!(used() >= before + (1 << 20), "the caller pays for it");
-    assert_eq!(start(info, &serves, &[ep]).err(), Some(Status::BadRequest as usize), "a name already running");
+    assert_eq!(
+        start(info, &serves, &[ep]).err(),
+        Some(Status::BadRequest as usize),
+        "a name already running"
+    );
     stop(handle);
     assert_eq!(wait(handle), Ok(Ended::Stopped), "a stop");
     assert_eq!(used(), before);
 
     // An export of its own, restarted behind it.
-    let restarts = Component { routes: &[To::Serve("service")], exports: &["service"], on_end: OnEnd::Restart, ..Component::new("restarts", &peer, &bootstrap[..len]) };
+    let restarts = Component {
+        routes: &[To::Serve("service")],
+        exports: &["service"],
+        on_end: OnEnd::Restart,
+        ..Component::new("restarts", &peer, &bootstrap[..len])
+    };
     let (handle, service) = start(info, &restarts, &[]).expect("start with an export");
-    assert_eq!(count(service), Ok(1), "the caller gets a capability to the export");
+    assert_eq!(
+        count(service),
+        Ok(1),
+        "the caller gets a capability to the export"
+    );
     assert_eq!(crash(service), Err(error::NO_REPLY));
     assert_eq!(count(service), Ok(1), "restarted behind its export");
     stop(handle);
     assert_eq!(wait(handle), Ok(Ended::Stopped));
-    assert!(slot(service).identify().is_err(), "a stopped instance's exports go");
+    assert!(
+        slot(service).identify().is_err(),
+        "a stopped instance's exports go"
+    );
     assert_eq!(used(), before, "its exports' memory comes back");
 
     // Exports the caller imports itself, re-badged; the Supervisor interface.
     let (bootstrap, len) = peer_bootstrap(Mode::Exit(0), 0);
-    let imports = Component { routes: &[To::Client("log", "log"), To::Client("restartable", "service"), To::Supervisor], ..Component::new("imports", &peer, &bootstrap[..len]) };
+    let imports = Component {
+        routes: &[
+            To::Client("log", "log"),
+            To::Client("restartable", "service"),
+            To::Supervisor,
+        ],
+        ..Component::new("imports", &peer, &bootstrap[..len])
+    };
     let (handle, _) = start(info, &imports, &[]).expect("start with the caller's exports");
     assert_eq!(wait(handle), Ok(Ended::Exited(0)));
 
     // Ending its composition, which is its own: not the boot.
     let (bootstrap5, len5) = peer_bootstrap(Mode::Exit(5), 0);
-    let ends = Component { on_end: OnEnd::EndComposition, ..Component::new("ends", &peer, &bootstrap5[..len5]) };
+    let ends = Component {
+        on_end: OnEnd::EndComposition,
+        ..Component::new("ends", &peer, &bootstrap5[..len5])
+    };
     let (handle, _) = start(info, &ends, &[]).expect("start one that ends its composition");
     assert_eq!(wait(handle), Ok(Ended::Exited(5)));
 
@@ -484,24 +734,122 @@ pub fn check_instances(info: &Env) {
     let refused = |component: &Component, passed: &[usize]| start(info, component, passed).err();
     let bad = Some(Status::BadRequest as usize);
     let base = Component::new("refused", &peer, &bootstrap[..len]);
-    assert_eq!(refused(&Component { program: &[0; 32], ..base }, &[]), Some(Status::NoSuchProgram as usize), "an unknown program");
-    assert_eq!(refused(&Component { program: &peer[..31], ..base }, &[]), bad, "a short hash");
-    assert_eq!(refused(&Component { routes: &[To::Client("memory", "account")], ..base }, &[]), bad, "an export the caller doesn't import");
-    assert_eq!(refused(&Component { routes: &[To::Held("asidPool")], ..base }, &[]), bad, "what the supervisor holds");
-    assert_eq!(refused(&Component { routes: &[To::Passed(0)], ..base }, &[]), bad, "a capability not passed");
-    assert_eq!(refused(&Component { routes: &[To::Serve("nothing")], ..base }, &[]), bad, "an export it doesn't declare");
-    assert_eq!(refused(&Component { untyped: true, ..base }, &[]), bad, "untyped memory");
-    assert_eq!(refused(&Component { reservation: 1 << 30, ..base }, &[]), Some(Status::OverLimit as usize), "more than the caller has");
-    let no_account = endpoint::call(info.supervisor, supervisor::START, &[], &[], &mut []).expect("start: call");
-    assert_eq!(no_account.info.label(), Status::BadRequest as usize, "no account");
+    assert_eq!(
+        refused(
+            &Component {
+                program: &[0; 32],
+                ..base
+            },
+            &[]
+        ),
+        Some(Status::NoSuchProgram as usize),
+        "an unknown program"
+    );
+    assert_eq!(
+        refused(
+            &Component {
+                program: &peer[..31],
+                ..base
+            },
+            &[]
+        ),
+        bad,
+        "a short hash"
+    );
+    assert_eq!(
+        refused(
+            &Component {
+                routes: &[To::Client("memory", "account")],
+                ..base
+            },
+            &[]
+        ),
+        bad,
+        "an export the caller doesn't import"
+    );
+    assert_eq!(
+        refused(
+            &Component {
+                routes: &[To::Held("asidPool")],
+                ..base
+            },
+            &[]
+        ),
+        bad,
+        "what the supervisor holds"
+    );
+    assert_eq!(
+        refused(
+            &Component {
+                routes: &[To::Passed(0)],
+                ..base
+            },
+            &[]
+        ),
+        bad,
+        "a capability not passed"
+    );
+    assert_eq!(
+        refused(
+            &Component {
+                routes: &[To::Serve("nothing")],
+                ..base
+            },
+            &[]
+        ),
+        bad,
+        "an export it doesn't declare"
+    );
+    assert_eq!(
+        refused(
+            &Component {
+                untyped: true,
+                ..base
+            },
+            &[]
+        ),
+        bad,
+        "untyped memory"
+    );
+    assert_eq!(
+        refused(
+            &Component {
+                reservation: 1 << 30,
+                ..base
+            },
+            &[]
+        ),
+        Some(Status::OverLimit as usize),
+        "more than the caller has"
+    );
+    let no_account =
+        endpoint::call(info.supervisor, supervisor::START, &[], &[], &mut []).expect("start: call");
+    assert_eq!(
+        no_account.info.label(),
+        Status::BadRequest as usize,
+        "no account"
+    );
     // Not a message: a root pointer to a struct far past the words.
     let broken = [(1000 << 2) | (1 << 32)];
-    let reply = endpoint::call(info.supervisor, supervisor::START, &broken, &[endpoint::Give::copy(info.account)], &mut []).expect("start: call");
-    assert_eq!(reply.info.label(), Status::BadRequest as usize, "a malformed request");
+    let reply = endpoint::call(
+        info.supervisor,
+        supervisor::START,
+        &broken,
+        &[endpoint::Give::copy(info.account)],
+        &mut [],
+    )
+    .expect("start: call");
+    assert_eq!(
+        reply.info.label(),
+        Status::BadRequest as usize,
+        "a malformed request"
+    );
     assert_eq!(used(), before, "refusals cost nothing");
 
     expect("revoke", slot(region).revoke(), Ok(()));
-    println!("the Supervisor interface starts components with the caller's memory and capabilities, restarts them behind their exports, reports exits, faults and stops, and gives the memory back");
+    println!(
+        "the Supervisor interface starts components with the caller's memory and capabilities, restarts them behind their exports, reports exits, faults and stops, and gives the memory back"
+    );
 }
 
 /// The log, an export of the supervisor's: it refuses an unknown method
@@ -511,13 +859,33 @@ pub fn check_instances(info: &Env) {
 pub fn check_log(info: &Env) {
     let mut out = [0usize; 8];
     let label = |r: Result<endpoint::Received, Error>| r.expect("a call").info.label();
-    assert_eq!(label(endpoint::call(info.log, 7, &[], &[], &mut out)), 1, "the log should refuse an unknown method");
+    assert_eq!(
+        label(endpoint::call(info.log, 7, &[], &[], &mut out)),
+        1,
+        "the log should refuse an unknown method"
+    );
     // A struct whose text pointer runs far past the message.
     let malformed = [1 << 48, 1 | (2 << 32) | (1000 << 35)];
-    assert_eq!(label(endpoint::call(info.log, log::WRITE, &malformed, &[], &mut out)), 1, "the log should refuse malformed text");
+    assert_eq!(
+        label(endpoint::call(
+            info.log,
+            log::WRITE,
+            &malformed,
+            &[],
+            &mut out
+        )),
+        1,
+        "the log should refuse malformed text"
+    );
     let asked = endpoint::call(process_slot::PARENT, parent::CLIENT, &[1], &[], &mut out);
-    assert_eq!(label(asked), parent::NO_SUCH_CLIENT, "the supervisor should name clients only to their server");
-    println!("the log refuses unknown methods and malformed text; the supervisor names a client only to its server");
+    assert_eq!(
+        label(asked),
+        parent::NO_SUCH_CLIENT,
+        "the supervisor should name clients only to their server"
+    );
+    println!(
+        "the log refuses unknown methods and malformed text; the supervisor names a client only to its server"
+    );
 }
 
 /// Restart: a service the supervisor restarts when it fails keeps its
@@ -525,10 +893,28 @@ pub fn check_log(info: &Env) {
 /// one died in gets no reply, and the new one starts afresh.
 pub fn check_restart(info: &Env) {
     let service = info.restartable;
-    assert_eq!((count(service), count(service)), (Ok(1), Ok(2)), "the service counts its calls");
-    assert_eq!(crash(service), Err(error::NO_REPLY), "a call the service died in gets no reply");
-    assert_eq!(count(service), Ok(1), "the restarted service starts afresh, on the same capability");
+    assert_eq!(
+        (count(service), count(service)),
+        (Ok(1), Ok(2)),
+        "the service counts its calls"
+    );
+    assert_eq!(
+        crash(service),
+        Err(error::NO_REPLY),
+        "a call the service died in gets no reply"
+    );
+    assert_eq!(
+        count(service),
+        Ok(1),
+        "the restarted service starts afresh, on the same capability"
+    );
     assert_eq!(crash(service), Err(error::NO_REPLY));
-    assert_eq!((count(service), count(service)), (Ok(1), Ok(2)), "and again");
-    println!("a failed service restarts behind the same capability; the call it died in gets no reply");
+    assert_eq!(
+        (count(service), count(service)),
+        (Ok(1), Ok(2)),
+        "and again"
+    );
+    println!(
+        "a failed service restarts behind the same capability; the call it died in gets no reply"
+    );
 }

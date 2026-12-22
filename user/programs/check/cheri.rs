@@ -1,9 +1,9 @@
 //! CHERI capabilities in memory, when the kernel enables them. Capabilities
 //! in registers are the kernel's, tested by `test-kernel`.
 
+use crate::Env;
 use alloc::boxed::Box;
 use sap_rt::println;
-use crate::Env;
 
 /// The loader and the heap map private pages with `attr::CAPABILITIES`, so
 /// DDC stored to the stack or the heap with `sy` comes back tagged with
@@ -18,7 +18,10 @@ pub fn check_cheri(info: &Env) {
 
     let mut on_stack = Slot([0; 2]);
     let mut on_heap = Box::new(Slot([0; 2]));
-    for (slot, place) in [(&mut on_stack as *mut Slot, "the stack"), (&mut *on_heap as *mut Slot, "the heap")] {
+    for (slot, place) in [
+        (&mut on_stack as *mut Slot, "the stack"),
+        (&mut *on_heap as *mut Slot, "the heap"),
+    ] {
         let tag: usize;
         // SAFETY: `slot` is 16 aligned, writable bytes this function owns.
         unsafe {

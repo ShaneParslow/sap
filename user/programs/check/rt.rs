@@ -1,5 +1,6 @@
 //! The runtime (sap-rt): its heap and mutexes.
 
+use crate::{Env, expect, slot, untyped_at_least};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::vec::Vec;
@@ -9,13 +10,22 @@ use sap_process::process_slot;
 use sap_rt::abi::{attr, object, reg, rights};
 use sap_rt::cnode::SlotRef;
 use sap_rt::{account, heap, notification, println, slots, sync, sys, tcb, untyped, vspace};
-use crate::{Env, expect, slot, untyped_at_least};
 
 /// Start a thread in this address space at `entry(args)`, with a 4 KiB
 /// stack and an IPC buffer in a fresh 1 GiB-aligned region at `va`. Uses
 /// six slots from `slots` and memory from `untyped`.
-fn spawn(untyped: usize, slots: usize, va: usize, entry: extern "C" fn(usize, usize, usize) -> !, args: [usize; 3]) {
-    let in_root = SlotRef { root: process_slot::CNODE, index: 0, depth: 0 };
+fn spawn(
+    untyped: usize,
+    slots: usize,
+    va: usize,
+    entry: extern "C" fn(usize, usize, usize) -> !,
+    args: [usize; 3],
+) {
+    let in_root = SlotRef {
+        root: process_slot::CNODE,
+        index: 0,
+        depth: 0,
+    };
     let thread = slots;
     let tables = slots + 1;
     let frames = slots + 3;
@@ -23,24 +33,60 @@ fn spawn(untyped: usize, slots: usize, va: usize, entry: extern "C" fn(usize, us
     let me = process_slot::VSPACE;
     let rw = rights::READ | rights::WRITE;
 
-    expect("spawn: tcb", untyped::retype(untyped, object::TCB, 0, in_root, thread, 1), Ok(()));
-    expect("spawn: tables", untyped::retype(untyped, object::PAGE_TABLE, 0, in_root, tables, 2), Ok(()));
-    expect("spawn: frames", untyped::retype(untyped, object::FRAME_4K, 0, in_root, frames, 2), Ok(()));
+    expect(
+        "spawn: tcb",
+        untyped::retype(untyped, object::TCB, 0, in_root, thread, 1),
+        Ok(()),
+    );
+    expect(
+        "spawn: tables",
+        untyped::retype(untyped, object::PAGE_TABLE, 0, in_root, tables, 2),
+        Ok(()),
+    );
+    expect(
+        "spawn: frames",
+        untyped::retype(untyped, object::FRAME_4K, 0, in_root, frames, 2),
+        Ok(()),
+    );
 
     expect("spawn: map", vspace::map_page_table(tables, me, va), Ok(()));
-    expect("spawn: map", vspace::map_page_table(tables + 1, me, va), Ok(()));
-    expect("spawn: stack", vspace::map_frame(frames, me, va, rw, attr::EXECUTE_NEVER), Ok(()));
-    expect("spawn: buffer", vspace::map_frame(frames + 1, me, buffer, rw, attr::EXECUTE_NEVER), Ok(()));
+    expect(
+        "spawn: map",
+        vspace::map_page_table(tables + 1, me, va),
+        Ok(()),
+    );
+    expect(
+        "spawn: stack",
+        vspace::map_frame(frames, me, va, rw, attr::EXECUTE_NEVER),
+        Ok(()),
+    );
+    expect(
+        "spawn: buffer",
+        vspace::map_frame(frames + 1, me, buffer, rw, attr::EXECUTE_NEVER),
+        Ok(()),
+    );
 
-    expect("spawn: configure", tcb::configure(thread, process_slot::CNODE, me, Some((frames + 1, buffer))), Ok(()));
-    expect("spawn: priority", tcb::set_priority(thread, process_slot::TCB, 255), Ok(()));
+    expect(
+        "spawn: configure",
+        tcb::configure(thread, process_slot::CNODE, me, Some((frames + 1, buffer))),
+        Ok(()),
+    );
+    expect(
+        "spawn: priority",
+        tcb::set_priority(thread, process_slot::TCB, 255),
+        Ok(()),
+    );
 
     let mut regs = [0; reg::COUNT];
     regs[reg::PC] = (entry as *const ()).addr();
     regs[reg::SP] = va + 0x1000;
     regs[reg::TP] = buffer;
     regs[reg::A0..reg::A0 + 3].copy_from_slice(&args);
-    expect("spawn: registers", tcb::write_registers(thread, true, &regs), Ok(()));
+    expect(
+        "spawn: registers",
+        tcb::write_registers(thread, true, &regs),
+        Ok(()),
+    );
 }
 
 const HEAP_ROUNDS: usize = 40_000;
@@ -62,7 +108,7 @@ extern "C" fn heap_worker(which: usize, done: usize, me: usize) -> ! {
 
 static HANDOFF: sync::Mutex<usize> = sync::Mutex::new(0);
 
-/// Take `HANDOFF` (sleeping while init holds it), set it, and say so.
+/// Take `HANDOFF` (sleeping while the main thread holds it), set it, and say so.
 extern "C" fn handoff_worker(done: usize, me: usize, _: usize) -> ! {
     *HANDOFF.lock() = 7;
     let _ = notification::signal(done);
@@ -76,25 +122,41 @@ extern "C" fn handoff_worker(done: usize, me: usize, _: usize) -> ! {
 /// freed memory, and two threads allocating at once through the heap's
 /// lock.
 pub fn check_heap(info: &Env) {
-    assert_eq!(heap::mapped(), 0, "nothing should be mapped before the first allocation");
+    assert_eq!(
+        heap::mapped(),
+        0,
+        "nothing should be mapped before the first allocation"
+    );
     let before = account::usage(info.account).expect("check's account").used;
     // black_box: the compiler may otherwise remove an allocation it sees
     // freed unused.
     let boxed = core::hint::black_box(Box::new(41usize));
     assert_eq!(*boxed + 1, 42);
     let first = heap::mapped();
-    assert!(first >= 64 * 1024 && first % 4096 == 0, "the first growth should map at least 64 KiB");
+    assert!(
+        first >= 64 * 1024 && first % 4096 == 0,
+        "the first growth should map at least 64 KiB"
+    );
 
     // About 2.3 MiB: more than one level-0 page table covers.
     let big: Vec<usize> = core::hint::black_box((0..300_000).collect());
     assert_eq!(big.iter().sum::<usize>(), 300_000 * 299_999 / 2);
-    assert!(heap::mapped() > 2 << 20, "the heap should have grown past 2 MiB");
+    assert!(
+        heap::mapped() > 2 << 20,
+        "the heap should have grown past 2 MiB"
+    );
     let charged = account::usage(info.account).expect("check's account").used - before;
-    assert!(charged >= heap::mapped() as u64 - 64 * 1024, "the heap's growth is charged to the account ({charged} bytes)");
+    assert!(
+        charged >= heap::mapped() as u64 - 64 * 1024,
+        "the heap's growth is charged to the account ({charged} bytes)"
+    );
     let layout = Layout::from_size_align(100, 4096).unwrap();
     // SAFETY: a non-zero size; freed with the same layout.
     let aligned = core::hint::black_box(unsafe { alloc::alloc::alloc(layout) });
-    assert!(!aligned.is_null() && aligned.addr() % 4096 == 0, "a page-aligned allocation");
+    assert!(
+        !aligned.is_null() && aligned.addr() % 4096 == 0,
+        "a page-aligned allocation"
+    );
     // SAFETY: allocated above with this layout.
     unsafe { alloc::alloc::dealloc(aligned, layout) };
     assert_eq!(format!("{} and {}", "text", 2), "text and 2");
@@ -104,43 +166,95 @@ pub fn check_heap(info: &Env) {
     assert_eq!(heap::mapped(), grown, "freed memory should be reused");
     drop(again);
 
-    // Two threads allocating at once. They share init's priority, so the
+    // Two threads allocating at once. They share the main thread's priority, so the
     // timer interleaves them, sometimes while one holds the lock.
     let parent = untyped_at_least(info, 18);
-    let in_root = SlotRef { root: process_slot::CNODE, index: 0, depth: 0 };
+    let in_root = SlotRef {
+        root: process_slot::CNODE,
+        index: 0,
+        depth: 0,
+    };
     let done = slots::alloc_range(3).expect("slots");
-    expect("retype notification", untyped::retype(parent, object::NOTIFICATION, 0, in_root, done, 1), Ok(()));
+    expect(
+        "retype notification",
+        untyped::retype(parent, object::NOTIFICATION, 0, in_root, done, 1),
+        Ok(()),
+    );
     for which in 0..2 {
         let badged = done + 1 + which;
-        expect("badge", slot(badged).mint_from(slot(done), rights::WRITE, 1 << which), Ok(()));
+        expect(
+            "badge",
+            slot(badged).mint_from(slot(done), rights::WRITE, 1 << which),
+            Ok(()),
+        );
         let thread_slots = slots::alloc_range(6).expect("slots");
-        spawn(parent, thread_slots, 0x0c_0000_0000 + which * 0x4000_0000, heap_worker, [which, badged, thread_slots]);
+        spawn(
+            parent,
+            thread_slots,
+            0x0c_0000_0000 + which * 0x4000_0000,
+            heap_worker,
+            [which, badged, thread_slots],
+        );
     }
     let mut finished = 0;
     while finished != 0b11 {
         finished |= notification::wait(done).expect("wait for the workers");
     }
     for which in 0..2 {
-        let expected: usize = (0..HEAP_ROUNDS).map(|i| (i % 64 + 1) * (i % 64) / 2 + (i % 64 + 1) * which).sum();
-        assert_eq!(HEAP_SUMS[which].load(Ordering::Relaxed), expected, "worker {which}'s total");
+        let expected: usize = (0..HEAP_ROUNDS)
+            .map(|i| (i % 64 + 1) * (i % 64) / 2 + (i % 64 + 1) * which)
+            .sum();
+        assert_eq!(
+            HEAP_SUMS[which].load(Ordering::Relaxed),
+            expected,
+            "worker {which}'s total"
+        );
     }
 
     // A thread that finds a mutex held sleeps on its notification, and the
     // unlock wakes it.
     let (lock_ntfn, handoff_done) = (slots::alloc().expect("slot"), slots::alloc().expect("slot"));
-    expect("retype notification", untyped::retype(parent, object::NOTIFICATION, 0, in_root, lock_ntfn, 1), Ok(()));
-    expect("retype notification", untyped::retype(parent, object::NOTIFICATION, 0, in_root, handoff_done, 1), Ok(()));
+    expect(
+        "retype notification",
+        untyped::retype(parent, object::NOTIFICATION, 0, in_root, lock_ntfn, 1),
+        Ok(()),
+    );
+    expect(
+        "retype notification",
+        untyped::retype(parent, object::NOTIFICATION, 0, in_root, handoff_done, 1),
+        Ok(()),
+    );
     HANDOFF.set_notification(lock_ntfn);
     let held = HANDOFF.lock();
     let before = sync::sleeps();
     let thread_slots = slots::alloc_range(6).expect("slots");
-    spawn(parent, thread_slots, 0x0e_0000_0000, handoff_worker, [handoff_done, thread_slots, 0]);
+    spawn(
+        parent,
+        thread_slots,
+        0x0e_0000_0000,
+        handoff_worker,
+        [handoff_done, thread_slots, 0],
+    );
     while sync::sleeps() == before {
         sys::yield_now();
     }
-    assert_eq!(*held, 0, "the waiting thread got in while init held the lock");
+    assert_eq!(
+        *held, 0,
+        "the waiting thread got in while the main thread held the lock"
+    );
     drop(held);
-    expect("handoff", notification::wait(handoff_done).map(drop), Ok(()));
-    assert_eq!(*HANDOFF.lock(), 7, "the woken thread should have taken the lock");
-    println!("heap grows, aligns, reuses memory and serves two threads ({} KiB mapped); a mutex sleeps and wakes", heap::mapped() / 1024);
+    expect(
+        "handoff",
+        notification::wait(handoff_done).map(drop),
+        Ok(()),
+    );
+    assert_eq!(
+        *HANDOFF.lock(),
+        7,
+        "the woken thread should have taken the lock"
+    );
+    println!(
+        "heap grows, aligns, reuses memory and serves two threads ({} KiB mapped); a mutex sleeps and wakes",
+        heap::mapped() / 1024
+    );
 }
