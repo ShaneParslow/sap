@@ -1,7 +1,7 @@
 OUTPUT_ARCH(riscv)
 ENTRY(_start)
 
-/* The kernel runs at KERNEL_VBASE (paging.rs must agree). QEMU loads the
+/* The kernel runs at KERNEL_VBASE (`paging` must agree). QEMU loads the
    image at its load addresses (LMA), starting at KERNEL_PBASE, where OpenSBI
    (fw_dynamic) jumps in S-mode with a0 = hart id, a1 = DTB address. The entry
    code maps the image from wherever it actually is, so KERNEL_PBASE only
