@@ -21,7 +21,6 @@
 # instance is named after its caller ("check/helper") and ends with it.
 # TODO: lazy start (M7).
 
-using Memory = import "memory.capnp";
 using Limits = import "component.capnp".Limits;
 using Export = import "component.capnp".Export;
 
@@ -103,33 +102,34 @@ enum OnEnd {
 # component too large for one message (by page transfer).
 interface Supervisor {
   # Start `component`, as its caller's: named "caller/name" (unique while
-  # it runs), its memory a child account of `account` (the caller pays,
+  # it runs), its memory a child of its caller's account (the caller pays,
   # for its exports' endpoints too), ended when its caller ends. Its
   # routes may be `passed` capabilities, exports the caller imports itself
   # (re-badged for it), its own exports, and `supervisor`; never what the
   # supervisor holds. Its end is `forget` or `restart`.
-  # Capabilities in: `account`, then the passed capabilities, in order.
+  # Capabilities in: the passed capabilities, in order.
   # Out on `ok`: `instance`, then a capability to call each of its exports,
   # in the component's order.
   # Status: `badRequest` (a malformed request or a route it may not have),
-  # `noSuchProgram`, `overLimit` (the account's terms), `full`,
+  # `noSuchProgram`, `overLimit` (more than the account has), `full`
+  # (too many components, here or in all),
   # `loadFailed`.
-  start @0 (component :Component, account :Memory.MemoryAccount, passed :List(Cap))
+  start @0 (component :Component, passed :List(Cap))
       -> (instance :Instance, exports :List(Cap));
 
   # A new, empty composition of the caller's, to add components to through
   # `compositions` and start with its `enact`; `instance` is the whole
   # composition. Its members are named "caller/name", paid from children of
-  # `account`, and may have the routes `start` allows, and also each
+  # its account, and may have the routes `start` allows, and also each
   # other's exports (an `ExportRef` naming a member by its name in the
   # composition); never what the supervisor holds. It ends when a member
   # whose end is `endComposition` ends, when every member has ended for
   # good, by `Instance.stop`, or with its caller; what still runs is
   # stopped.
-  # Capabilities in: `account`, then the passed capabilities, in order.
+  # Capabilities in: the passed capabilities, in order.
   # Out on `ok`: `compositions`, `instance`.
   # Status: `badRequest`, `full`.
-  compose @1 (account :Memory.MemoryAccount, passed :List(Cap))
+  compose @1 (passed :List(Cap))
       -> (compositions :Compositions, instance :Instance);
 }
 

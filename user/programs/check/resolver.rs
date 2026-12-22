@@ -14,6 +14,31 @@ use sap_rt::{account, endpoint, println};
 use crate::Env;
 use crate::processes::{Ended, compose, count, enact, stop, wait};
 
+/// `Resolver.resolve` of a request that asks for nothing, into `compositions`,
+/// which needn't be a composition: the reply's label.
+pub fn resolve_nothing(info: &Env, compositions: usize) -> usize {
+    let mut scratch = [0u64; 16];
+    let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
+    let mut message = Builder::new(&mut allocator);
+    message
+        .init_root::<resolve_params::Builder>()
+        .init_request();
+
+    let mut out = [0usize; 16];
+    let length = words::pack(&message, &mut out).expect("resolve: the request fits a message");
+    let give = [endpoint::Give::copy(compositions)];
+    endpoint::call(
+        info.resolver,
+        resolver::RESOLVE,
+        &out[..length],
+        &give,
+        &mut [],
+    )
+    .expect("resolve: call")
+    .info
+    .label()
+}
+
 /// What a request gives as `probe`'s argument, the service it calls.
 #[derive(Clone, Copy)]
 enum Service<'a> {

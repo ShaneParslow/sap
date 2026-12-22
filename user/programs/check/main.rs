@@ -19,6 +19,7 @@
 extern crate alloc;
 
 mod accounts;
+mod attacks;
 mod channels;
 mod cheri;
 mod processes;
@@ -43,6 +44,7 @@ mod components {
 }
 
 use accounts::check_accounts;
+use attacks::check_attacks;
 use capnp::message::{Reader, ReaderOptions, SegmentArray};
 use channels::{
     check_calls, check_capabilities, check_capnp, check_echo_service, check_hostile,
@@ -205,6 +207,7 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     check_restart(info);
     check_arguments(info);
     check_accounts(info);
+    check_attacks(info);
     check_cheri(info);
     println!("all checks passed");
     sap_rt::exit(0)

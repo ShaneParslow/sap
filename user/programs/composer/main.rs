@@ -47,18 +47,12 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
         import(bootstrap.get_resolver()),
     );
 
-    // A composition of its own, paid from its account: a capability to add
+    // A composition of its own, which its account pays for: a capability to add
     // to it, and its handle.
     let (compositions_cap, handle) = (startup.free.start, startup.free.start + 1);
     endpoint::set_receive_window(process_slot::CNODE, compositions_cap, 2);
-    let reply = endpoint::call(
-        supervisor_cap,
-        supervisor::COMPOSE,
-        &[],
-        &[Give::copy(process_slot::ACCOUNT)],
-        &mut [],
-    )
-    .expect("composer: compose");
+    let reply = endpoint::call(supervisor_cap, supervisor::COMPOSE, &[], &[], &mut [])
+        .expect("composer: compose");
     assert_eq!(
         reply.info.label(),
         Status::Ok as usize,

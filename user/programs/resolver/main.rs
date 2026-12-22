@@ -219,6 +219,11 @@ fn resolve_call(
     words: &[usize],
     compositions: usize,
 ) -> Result<(), Refused> {
+    if !composition::is_one(compositions) {
+        let why = "what it passed isn't a composition of this supervisor's";
+        return Err(refused(Status::BadRequest, why));
+    }
+
     let segment = [words::bytes(words)];
     let reader = words::reader(&segment);
     let request = reader

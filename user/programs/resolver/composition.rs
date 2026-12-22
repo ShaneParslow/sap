@@ -9,9 +9,10 @@ use alloc::vec;
 use capnp::message::{Builder, SingleSegmentAllocator};
 use sap_interfaces::supervisor_capnp::compositions::add_params;
 use sap_interfaces::supervisor_capnp::{self, component, route};
-use sap_interfaces::{methods, words};
+use sap_interfaces::{methods, rpc, words};
+use sap_process::{parent, process_slot};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
-use sap_rt::endpoint;
+use sap_rt::endpoint::{self, Give};
 
 use crate::catalog::manifest_of;
 use crate::plan::{Planned, Route};
@@ -19,6 +20,23 @@ use crate::{Refused, Status, refused};
 
 /// The label of a reply that says a call on a composition worked.
 const OK: usize = supervisor_capnp::Status::Ok as usize;
+
+/// Whether the capability in slot `cap`, which a client passed, is one to
+/// `Compositions`, as the supervisor says who serves them. Anything else isn't
+/// called: a client's own endpoint might never answer.
+pub fn is_one(cap: usize) -> bool {
+    let give = [Give::copy(cap)];
+    let mut interface = [0];
+    let reply = endpoint::call(
+        process_slot::PARENT,
+        parent::INTERFACE,
+        &[],
+        &give,
+        &mut interface,
+    );
+    reply.is_ok_and(|reply| reply.info.label() == 0)
+        && interface[0] as u64 == rpc::compositions::INTERFACE
+}
 
 /// Add `planned[index]` to the composition the capability `compositions` is
 /// to, with the bootstrap message `bootstrap`.

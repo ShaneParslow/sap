@@ -107,11 +107,9 @@ impl Supervisor {
         if exports.is_empty() {
             return Ok(());
         }
-        let notification = new_object(self.parent.untyped, object::NOTIFICATION, 0)
-            .expect("supervisor: a component's notification");
+        let notification = new_object(self.parent.untyped, object::NOTIFICATION, 0)?;
         for export in exports {
-            let endpoint = new_object(self.parent.untyped, object::ENDPOINT, 0)
-                .expect("supervisor: an export's endpoint");
+            let endpoint = new_object(self.parent.untyped, object::ENDPOINT, 0)?;
             self.add_export(owner, export, endpoint, notification)?;
         }
         Ok(())
@@ -119,7 +117,7 @@ impl Supervisor {
 
     /// Make the endpoints of the exports of `component`, the member of
     /// runtime composition `c` with full name `name`, from the memory of the
-    /// composition's payer.
+    /// composition's caller.
     pub fn make_member_exports(
         &mut self,
         c: usize,
@@ -133,12 +131,10 @@ impl Supervisor {
         }
 
         let chunk = self.endpoints_chunk(c)?;
-        let notification =
-            new_object(chunk, object::NOTIFICATION, 0).map_err(|_| StartError::OverLimit)?;
+        let notification = new_object(chunk, object::NOTIFICATION, 0)?;
         self.composed_mut(c).endpoints.push(notification);
         for export in exports {
-            let endpoint =
-                new_object(chunk, object::ENDPOINT, 0).map_err(|_| StartError::OverLimit)?;
+            let endpoint = new_object(chunk, object::ENDPOINT, 0)?;
             self.composed_mut(c).endpoints.push(endpoint);
             self.add_export(name, export, endpoint, notification)?;
         }
@@ -146,38 +142,42 @@ impl Supervisor {
     }
 
     /// The untyped memory the endpoints and notifications of composition `c`'s
-    /// members are made from: one page of its payer's account for them all,
+    /// members are made from: one page of its caller's account for them all,
     /// allocated the first time.
     fn endpoints_chunk(&mut self, c: usize) -> Result<usize, StartError> {
-        let composed = self.composed_mut(c);
-        if let Some((_, chunk)) = composed.chunk {
+        if let Some((_, chunk)) = self.composed(c).chunk {
             return Ok(chunk);
         }
 
-        let chunk = new_slot();
-        let page = account::allocate(composed.payer, 12, process_slot::CNODE, chunk);
+        let chunk = new_slot()?;
+        let payer = self.instance(self.composed(c).caller).memory.account;
+        let page = account::allocate(payer, 12, process_slot::CNODE, chunk);
         let Ok(page) = page else {
             slots::free(chunk);
             return Err(StartError::OverLimit);
         };
-        composed.chunk = Some((page.id, chunk));
+        self.composed_mut(c).chunk = Some((page.id, chunk));
         Ok(chunk)
     }
 
     /// A capability to call export `export` (by index) with a badge of its
     /// own, made for `component`, in a new slot. The caller adds the client
     /// to `Supervisor::clients` once the capability is given.
-    pub fn client_cap(&mut self, export: usize, component: &str) -> (usize, Client) {
+    pub fn client_cap(
+        &mut self,
+        export: usize,
+        component: &str,
+    ) -> Result<(usize, Client), StartError> {
         let badge = self.next_badge;
         self.next_badge += 1;
 
-        let cap = new_badged(self.exports[export].endpoint, CLIENT_RIGHTS, badge);
+        let cap = new_badged(self.exports[export].endpoint, CLIENT_RIGHTS, badge)?;
         let client = Client {
             badge,
             export,
             component: component.into(),
         };
-        (cap, client)
+        Ok((cap, client))
     }
 
     /// Forget the exports of `components`, whose endpoints are about to be

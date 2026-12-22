@@ -15,13 +15,15 @@ use alloc::string::String;
 use sap_interfaces::supervisor_capnp::compositions::add_params;
 use sap_interfaces::supervisor_capnp::{OnEnd, Status, component, route};
 use sap_interfaces::{methods, words};
-use sap_rt::abi::message::MAX_EXTRA_CAPS;
+use sap_rt::abi::message::{MAX_EXTRA_CAPS, MAX_MESSAGE_LENGTH};
 use sap_rt::abi::rights;
 
 use crate::memory::Memory;
 use crate::message::{Kept, text};
 use crate::objects::new_badged;
-use crate::supervisor::{Answer, CLIENT_RIGHTS, COMPOSITIONS_BADGE, StartError, Supervisor};
+use crate::supervisor::{
+    Answer, CLIENT_RIGHTS, COMPOSITIONS_BADGE, MAX_MEMBERS, StartError, Supervisor,
+};
 
 /// Which composition: the supervisor's own, or a runtime one, by index.
 #[derive(Clone, Copy)]
@@ -33,7 +35,7 @@ pub enum Scope {
 impl Supervisor {
     /// A capability to the supervisor's own `Compositions`, to
     /// hold for the resolver.
-    pub fn compositions(&self) -> usize {
+    pub fn compositions(&self) -> Result<usize, StartError> {
         let rights = CLIENT_RIGHTS & !rights::GRANT;
         new_badged(self.endpoint, rights, COMPOSITIONS_BADGE)
     }
@@ -68,6 +70,7 @@ impl Supervisor {
             return Err(StartError::BadComponent);
         }
 
+        self.check_room(scope, component)?;
         self.check_end_and_memory(scope, &name, component)?;
         for route in component.get_imports()? {
             if !self.may_route(scope, &name, component, route)? {
@@ -83,13 +86,34 @@ impl Supervisor {
             }
 
             Scope::Composed(c) => {
+                // A member from here on, so that what is made for it goes
+                // with the composition, even if not all of it can be made.
+                self.composed_mut(c).members.push(name.clone());
                 self.make_member_exports(c, &name, component)?;
-                let composed = self.composed_mut(c);
-                composed.members.push(name);
-                composed.pending.push(kept);
+                self.composed_mut(c).pending.push(kept);
             }
         }
         Ok(())
+    }
+
+    /// Check that the supervisor has room to keep `component`, to be added to
+    /// `scope`: it pays for that itself.
+    fn check_room(&self, scope: Scope, component: component::Reader) -> Result<(), StartError> {
+        // As the message it came in is no longer than this, one that measures
+        // more is described by pointers that lead to the same place.
+        let words = component.total_size()?.word_count as usize;
+        if words > MAX_MESSAGE_LENGTH {
+            return Err(StartError::BadComponent);
+        }
+
+        let composed = self.composed.iter().flatten();
+        let members: usize = composed.map(|c| c.members.len()).sum();
+        let is_full = matches!(scope, Scope::Composed(_)) && members >= MAX_MEMBERS;
+        if is_full {
+            Err(StartError::Full)
+        } else {
+            Ok(())
+        }
     }
 
     /// The full name of the component `name` of `scope`.
@@ -224,11 +248,12 @@ impl Supervisor {
     }
 
     /// Start `component`, a member of runtime composition `c`, in a child of
-    /// its payer's account.
+    /// its caller's account.
     fn start_member(&mut self, c: usize, component: component::Reader) -> Result<(), StartError> {
         let name = self.composed(c).member(text(component.get_name())?);
         let index = self.free_instance()?;
-        let memory = Memory::new(self.composed(c).payer, component.get_limits()?)?;
+        let caller = self.instance(self.composed(c).caller);
+        let memory = Memory::new(caller.memory.account, component.get_limits()?)?;
         self.create(index, name, component, memory, Some(c))
     }
 

@@ -38,6 +38,16 @@ struct Imports {
     clients: Vec<(usize, Client)>,
 }
 
+impl Imports {
+    /// Delete what is left in the supervisor's slots of the capabilities made
+    /// for the process.
+    fn drop_clients(&self) {
+        for &(cap, _) in &self.clients {
+            drop_slot(cap);
+        }
+    }
+}
+
 impl Supervisor {
     /// Build and start a process of `component` for `instance`, from its
     /// memory. If it fails, what was built is left in the instance's memory
@@ -58,11 +68,10 @@ impl Supervisor {
         let limits = component.get_limits()?;
         let bootstrap = component.get_bootstrap()?;
 
-        // Find every import before making anything; after the memory is
-        // taken, nothing fails until the load.
+        // Find every import before making anything.
         let sources = self.find_imports(component, instance)?;
         instance.memory.allocate_process(limits)?;
-        let imports = self.make_imports(sources, &instance.name);
+        let imports = self.make_imports(sources, &instance.name)?;
 
         // The kernel holds priorities to the supervisor's own maximum.
         let launch = Launch {
@@ -92,9 +101,7 @@ impl Supervisor {
         // Moved capabilities are gone from what the supervisor holds either
         // way, and the clients' capabilities from the supervisor's slots.
         self.held.retain(|(_, cap)| !imports.moved.contains(cap));
-        for &(cap, _) in &imports.clients {
-            drop_slot(cap);
-        }
+        imports.drop_clients();
         if started.is_err() {
             return Err(StartError::LoadFailed);
         }
@@ -187,7 +194,7 @@ impl Supervisor {
 
     /// The capabilities to give for `sources`, to the instance named `name`,
     /// making those it calls exports with.
-    fn make_imports(&mut self, sources: Vec<Source>, name: &str) -> Imports {
+    fn make_imports(&mut self, sources: Vec<Source>, name: &str) -> Result<Imports, StartError> {
         const COPY: Give = Give::Copy(rights::ALL);
         let mut imports = Imports {
             caps: Vec::new(),
@@ -204,13 +211,14 @@ impl Supervisor {
                 }
 
                 Source::Client(export) => {
-                    let (cap, client) = self.client_cap(export, name);
+                    let made = self.client_cap(export, name);
+                    let (cap, client) = made.inspect_err(|_| imports.drop_clients())?;
                     imports.clients.push((cap, client));
                     imports.caps.push((cap, Give::Move));
                 }
             }
         }
-        imports
+        Ok(imports)
     }
 }
 

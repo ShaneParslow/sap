@@ -71,6 +71,13 @@ pub mod parent {
     /// any more, once nothing of it is mapped: word 0 is its number. The
     /// other end hears that this one is gone.
     pub const CLOSE_CHANNEL: usize = 0x104;
+    /// A call asking what a capability is, which goes with it: for a server
+    /// that is passed a capability and must know that calling it is safe, as
+    /// only whoever receives on an endpoint can tell what leads there. The
+    /// reply's label is 0, and its word 0 the id of the interface it is for, if
+    /// it is one the parent serves; or its label is `NOT_MINE`.
+    pub const INTERFACE: usize = 0x105;
+    pub const NOT_MINE: usize = 1;
     /// The longest name a `CLIENT` reply carries.
     pub const MAX_NAME: usize = 64;
     /// Clients' badges on a supervisor's exports start here; a server

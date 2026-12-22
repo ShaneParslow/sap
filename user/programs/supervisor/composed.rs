@@ -4,9 +4,11 @@
 //! added and started through `crate::compose`.
 //!
 //! A member is named after the caller ("check/helper"). Its memory is a
-//! child of the account the caller passed, which also pays for the members'
-//! exports' endpoints, so a caller can spend only its own memory. A
-//! composition ends with its caller.
+//! child of the caller's account, which also pays for the members' exports'
+//! endpoints, so a caller can spend only its own memory. The supervisor
+//! uses the account it made for the caller, not one passed to it: it can't
+//! tell what a capability that isn't its own leads to, and a call on it
+//! might never be answered. A composition ends with its caller.
 
 use alloc::format;
 use alloc::string::String;
@@ -40,10 +42,8 @@ pub struct Composed {
     /// The capabilities passed in the call, kept to give each process a
     /// copy.
     pub passed: Vec<usize>,
-    /// The caller's account, which pays.
-    pub payer: usize,
 
-    /// The chunk of it the members' exports' endpoints are made from (its
+    /// The chunk of its account the members' exports' endpoints are made from (its
     /// id and slot), once a member has exports; the endpoints; the caller's
     /// capabilities to them, for `start`.
     pub chunk: Option<(u64, usize)>,
@@ -69,10 +69,10 @@ impl Composed {
 
     /// Give back everything it holds but its handle: its members' endpoints,
     /// what the caller passed and was given, and the capability to add to
-    /// it.
-    fn release(&self) {
+    /// it. `payer` is the caller's account.
+    fn release(&self, payer: usize) {
         if let Some((id, chunk)) = self.chunk {
-            let _ = account::release(self.payer, id);
+            let _ = account::release(payer, id);
             drop_slot(chunk);
         }
 
@@ -80,7 +80,6 @@ impl Composed {
         for &cap in caps.chain(&self.callers_caps).chain(&self.passed) {
             drop_slot(cap);
         }
-        drop_slot(self.payer);
 
         if self.compositions != 0 {
             drop_original(self.compositions);
@@ -122,10 +121,9 @@ impl Supervisor {
     }
 
     /// Make an empty composition for instance `caller` and return its index.
-    /// The receive window holds the capabilities of the caller's call,
-    /// `caps` of them, which are taken out of it: the account that pays,
-    /// then those passed for its members. With `compositions`, make a
-    /// capability to add to it, too.
+    /// The receive window holds the capabilities of the caller's call, `caps`
+    /// of them, passed for its members, which are taken out of it. With
+    /// `compositions`, make a capability to add to it, too.
     pub fn new_composed(
         &mut self,
         caller: usize,
@@ -135,32 +133,15 @@ impl Supervisor {
         let free = self.composed.iter().position(Option::is_none);
         let c = free.ok_or(StartError::Full)?;
 
-        let take = |index: usize| {
-            let at = new_slot();
-            slot(at)
-                .move_from(slot(self.window + index))
-                .expect("supervisor: take a capability");
-            at
-        };
-        let payer = take(0);
-        let passed = (1..caps).map(take).collect();
-
         let handle_rights = rights::WRITE | rights::GRANT_REPLY;
-        let handle = new_badged(self.endpoint, handle_rights, HANDLE_BADGE + c);
-        let compositions = if compositions {
-            let rights = CLIENT_RIGHTS & !rights::GRANT;
-            new_badged(self.endpoint, rights, COMPOSED_BADGE + c)
-        } else {
-            0
-        };
+        let handle = new_badged(self.endpoint, handle_rights, HANDLE_BADGE + c)?;
 
         self.composed[c] = Some(Composed {
             caller,
             caller_name: self.instance(caller).name.clone(),
             handle,
-            compositions,
-            passed,
-            payer,
+            compositions: 0,
+            passed: Vec::new(),
             chunk: None,
             endpoints: Vec::new(),
             callers_caps: Vec::new(),
@@ -169,7 +150,36 @@ impl Supervisor {
             ended: None,
             waiter: None,
         });
-        Ok(c)
+
+        let filled = self.fill_composed(c, caps, compositions);
+        if filled.is_err() {
+            self.end_composed(c, End::Stopped, false);
+        }
+        filled.map(|()| c)
+    }
+
+    /// The part of `new_composed` that may fail once composition `c` exists.
+    fn fill_composed(
+        &mut self,
+        c: usize,
+        caps: usize,
+        compositions: bool,
+    ) -> Result<(), StartError> {
+        for index in 0..caps {
+            let at = new_slot()?;
+            self.composed_mut(c).passed.push(at);
+            // One revoked meanwhile is gone.
+            slot(at)
+                .move_from(slot(self.window + index))
+                .map_err(|_| StartError::BadComponent)?;
+        }
+
+        if compositions {
+            let rights = CLIENT_RIGHTS & !rights::GRANT;
+            let cap = new_badged(self.endpoint, rights, COMPOSED_BADGE + c)?;
+            self.composed_mut(c).compositions = cap;
+        }
+        Ok(())
     }
 
     /// End composition `c`, as `end`: stop its members that still run, give
@@ -192,7 +202,8 @@ impl Supervisor {
 
         self.stop_members(c);
         self.forget_exports(&composed.members);
-        composed.release();
+        let caller = self.instance(composed.caller);
+        composed.release(caller.memory.account);
 
         if let Some(waiter) = composed.waiter.take() {
             answer_wait(waiter, end);
@@ -201,6 +212,7 @@ impl Supervisor {
         } else if keep {
             composed.ended = Some(end);
             composed.pending.clear();
+            composed.members.clear();
             self.composed[c] = Some(composed);
         } else {
             drop_original(composed.handle);

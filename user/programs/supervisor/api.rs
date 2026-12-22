@@ -41,11 +41,6 @@ impl Supervisor {
         words: &[usize],
         caps: usize,
     ) -> Answer {
-        // Every call passes the account that pays.
-        if caps == 0 {
-            return Answer::status(Status::BadRequest);
-        }
-
         let result = match label {
             methods::supervisor::START => {
                 let segment = [words::bytes(words)];
@@ -104,7 +99,13 @@ impl Supervisor {
             let export = self
                 .export(&member, text(export.get_name())?)
                 .ok_or(StartError::BadComponent)?;
-            let (cap, client) = self.client_cap(export, &caller_name);
+            let (cap, client) = match self.client_cap(export, &caller_name) {
+                Ok(made) => made,
+                Err(error) => {
+                    self.end_composed(c, End::Stopped, false);
+                    return Err(error);
+                }
+            };
             self.clients.push(client);
             self.composed_mut(c).callers_caps.push(cap);
             give.push(Give::copy(cap));

@@ -117,15 +117,28 @@ impl Supervisor {
             return Err(StartError::BadComponent);
         };
 
-        // It gives capabilities in some calls, and gets some back.
-        let parent_rights = CLIENT_RIGHTS;
+        // It gives capabilities in some calls on both, and gets some back.
+        let parent_cap = new_badged(self.endpoint, CLIENT_RIGHTS, INSTANCE_BADGE + index);
+        let api = new_badged(self.endpoint, CLIENT_RIGHTS, API_BADGE + index);
+        let objects = slots::alloc_range(OBJECT_SLOTS);
+        let (Ok(parent_cap), Ok(api), Some(objects)) = (parent_cap, api, objects) else {
+            for cap in [parent_cap, api].into_iter().flatten() {
+                drop_original(cap);
+            }
+            if let Some(objects) = objects {
+                slots::free_range(objects, OBJECT_SLOTS);
+            }
+            memory.end();
+            return Err(StartError::Full);
+        };
+
         let instance = Instance {
             name,
             component: kept,
             memory,
-            objects: slots::alloc_range(OBJECT_SLOTS).expect("supervisor: slots for an instance"),
-            parent_cap: new_badged(self.endpoint, parent_rights, INSTANCE_BADGE + index),
-            api: new_badged(self.endpoint, CLIENT_RIGHTS, API_BADGE + index),
+            objects,
+            parent_cap,
+            api,
             on_end,
             started: time(),
             rapid: 0,
@@ -141,9 +154,9 @@ impl Supervisor {
 
     /// Handle a message from instance `index` on its parent capability, with
     /// `caps` capabilities in the receive window: a question about a client of
-    /// its exports, a request about a channel, its exit, or a fault. The last
-    /// two end the instance, or restart it if it failed and its component says
-    /// so.
+    /// its exports or about a capability, a request about a channel, its exit,
+    /// or a fault. The last two end the instance, or restart it if it failed
+    /// and its component says so.
     pub fn serve_parent(
         &mut self,
         index: usize,
@@ -158,6 +171,7 @@ impl Supervisor {
             parent::OPEN_CHANNEL => return self.open_channel(index, caps),
             parent::ACCEPT_CHANNEL => return self.accept_channel(index, first),
             parent::CLOSE_CHANNEL => return self.close_channel(index, first),
+            parent::INTERFACE => return self.own_interface(caps),
 
             parent::EXIT => {
                 if first == 0 {

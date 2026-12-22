@@ -4,8 +4,10 @@
 //! its badge.
 
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
+use sap_interfaces::rpc;
 use sap_interfaces::supervisor_capnp::{Status, composition};
 use sap_loader::Parent;
 use sap_process::parent;
@@ -41,6 +43,8 @@ pub const BADGE_INDEX: usize = 0xff;
 /// compositions it keeps.
 pub const MAX_INSTANCES: usize = 16;
 pub const MAX_COMPOSED: usize = 16;
+/// How many members the runtime compositions have in all, started or not.
+pub const MAX_MEMBERS: usize = 32;
 const _: () = assert!(MAX_INSTANCES <= BADGE_INDEX + 1 && MAX_COMPOSED <= BADGE_INDEX + 1);
 
 /// Slots in the supervisor's CNode for each instance's objects, while the
@@ -79,7 +83,8 @@ pub enum StartError {
     NoSuchProgram,
     /// Its limits exceed the supervisor's own, or its account's.
     OverLimit,
-    /// The supervisor runs `MAX_INSTANCES` already.
+    /// The supervisor has as much as it can keep: `MAX_INSTANCES`,
+    /// `MAX_COMPOSED`, `MAX_MEMBERS`, or too few free slots.
     Full,
     /// Too little memory, or the loader failed.
     LoadFailed,
@@ -234,6 +239,22 @@ impl Supervisor {
             _ => return None,
         };
         Some(answer)
+    }
+
+    /// Answer `parent::INTERFACE`, which came with `caps` capabilities: the
+    /// interface the first of them is for, if it is one the supervisor serves.
+    pub fn own_interface(&self, caps: usize) -> Answer {
+        let badge = match slot(self.window).badge_on(self.endpoint) {
+            Ok(Some(badge)) if caps == 1 => badge,
+            _ => 0,
+        };
+        let interface = match badge & !BADGE_INDEX {
+            API_BADGE => rpc::supervisor::INTERFACE,
+            HANDLE_BADGE => rpc::instance::INTERFACE,
+            COMPOSED_BADGE | COMPOSITIONS_BADGE => rpc::compositions::INTERFACE,
+            _ => return Answer::Reply(parent::NOT_MINE, Vec::new(), Vec::new()),
+        };
+        Answer::Reply(0, vec![interface as usize], Vec::new())
     }
 
     /// A reply object for the next receive, after the last one was kept.

@@ -103,7 +103,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let asid_pool = startup::import(startup, bootstrap.get_asid_pool())
         .expect("supervisor: no ASID pool import");
 
-    let objects = new_slot();
+    let objects = new_slot().expect("supervisor: a slot");
     account::allocate(
         process_slot::ACCOUNT,
         OBJECTS_BITS,
@@ -128,7 +128,9 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
 
     let mut supervisor = Supervisor::new(endpoint, parent, programs);
     supervisor.hold("asidPool", asid_pool);
-    let compositions = supervisor.compositions();
+    let compositions = supervisor
+        .compositions()
+        .expect("supervisor: its compositions");
     supervisor.hold("compositions", compositions);
     grant(&mut supervisor, bootstrap).expect("supervisor: its grants");
 

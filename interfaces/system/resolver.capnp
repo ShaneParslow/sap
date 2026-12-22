@@ -15,7 +15,8 @@ interface Resolver {
   # the call: its authority is the capability passed, and the request's
   # grants mean nothing to a composition that isn't the supervisor's own.
   # Capabilities in: `compositions`.
-  # Status: `badRequest` (malformed, settings that aren't a canonical
+  # Status: `badRequest` (malformed, a `compositions` that isn't of the
+  # resolver's own supervisor, settings that aren't a canonical
   # message of the program's struct, or an argument left out),
   # `noSuchProgram`, `unresolved` (an
   # import nothing, or more than one thing, serves), `refused` (the

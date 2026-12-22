@@ -3,7 +3,7 @@
 //! (M6): the single-segment encoding without a segment table, as the
 //! bootstrap message has it (`sap_process::Startup`), little-endian.
 
-use capnp::message::{Builder, ReaderOptions, SegmentArray, SingleSegmentAllocator};
+use capnp::message::{Builder, SegmentArray, SingleSegmentAllocator};
 
 /// The message in `words` as bytes, for `SegmentArray`.
 pub fn bytes(words: &[usize]) -> &[u8] {
@@ -14,9 +14,11 @@ pub fn bytes(words: &[usize]) -> &[u8] {
     }
 }
 
-/// A reader of the message in `segment`, which is `[bytes(words)]`.
+/// A reader of the message in `segment`, which is `[bytes(words)]`. It reads
+/// no more than `sap_rpc::reader_options` allows.
 pub fn reader<'a>(segment: &'a [&'a [u8]; 1]) -> capnp::message::Reader<SegmentArray<'a>> {
-    capnp::message::Reader::new(SegmentArray::new(segment), ReaderOptions::new())
+    let options = sap_rpc::reader_options(segment[0].len().div_ceil(8));
+    capnp::message::Reader::new(SegmentArray::new(segment), options)
 }
 
 /// Copy the message `builder` holds into `words`, and return how many

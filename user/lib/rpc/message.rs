@@ -22,6 +22,21 @@ pub const RETURN_WORDS: usize = 8;
 /// Words each capability takes besides its field, and one more for the first.
 pub const CAPABILITY_WORDS: usize = 2;
 
+/// How many times over a message may be read, at most.
+const READS: usize = 64;
+
+/// How to read a message of `words` words from someone who isn't trusted.
+///
+/// Pointers in a message may lead to the same place, so a short message can
+/// describe a huge one: a list of lists, all the same list. What is read, or
+/// measured to be copied, is counted, and no more than `READS` times the
+/// message's own length is.
+pub fn reader_options(words: usize) -> ReaderOptions {
+    let mut options = ReaderOptions::new();
+    options.traversal_limit_in_words(Some(READS * words));
+    options
+}
+
 /// A method of an interface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Method {
@@ -154,7 +169,7 @@ impl<'m> Request<'m> {
         badge: usize,
         received: Received,
     ) -> Option<Self> {
-        let reader = Reader::new(Words(words), ReaderOptions::new());
+        let reader = Reader::new(Words(words), reader_options(words.len()));
         let call = call_in(&reader).ok()?;
         let Ok(message_target::ImportedCap(id)) = call.get_target().ok()?.which() else {
             return None;
@@ -274,7 +289,7 @@ impl<'m, R: Owned> Reply<'m, R> {
     /// The reply to `question` in `words`, with the capabilities that
     /// `arrived` with it, or why there are no results.
     pub(crate) fn read(words: &'m [u64], question: u32, arrived: Arrived) -> Result<Self, Error> {
-        let reader = Reader::new(Words(words), ReaderOptions::new());
+        let reader = Reader::new(Words(words), reader_options(words.len()));
         let answer = return_in(&reader).map_err(|_| Error::Malformed)?;
         if answer.get_answer_id() != question {
             return Err(Error::Malformed);

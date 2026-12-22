@@ -355,7 +355,7 @@ impl<'a> Component<'a> {
 }
 
 /// Write `component` into `c`.
-fn fill(mut c: component::Builder, component: &Component) {
+pub fn fill(mut c: component::Builder, component: &Component) {
     c.set_name(component.name);
     c.set_program(component.program);
     c.set_bootstrap(component.bootstrap);
@@ -389,7 +389,7 @@ fn fill(mut c: component::Builder, component: &Component) {
     }
 }
 
-/// `Supervisor.start` with `component`, paid from check's account, with
+/// `Supervisor.start` with `component`, which check's account pays for, with
 /// `passed` (copied); the handle's slot and the first of its exports'
 /// capabilities, or the reply's label.
 pub fn start(info: &Env, component: &Component, passed: &[usize]) -> Result<(usize, usize), usize> {
@@ -404,17 +404,17 @@ pub fn start(info: &Env, component: &Component, passed: &[usize]) -> Result<(usi
     );
     let mut words = [0usize; 120];
     let len = words::pack(&message, &mut words).expect("start: the request fits a message");
-    let mut caps = [endpoint::Give::copy(info.account); 16];
-    for (i, &cap) in passed.iter().enumerate() {
-        caps[1 + i] = endpoint::Give::copy(cap);
-    }
+    let caps: Vec<_> = passed
+        .iter()
+        .map(|&cap| endpoint::Give::copy(cap))
+        .collect();
     let back = slots::alloc_range(1 + component.exports.len()).expect("slots");
     endpoint::set_receive_window(process_slot::CNODE, back, 1 + component.exports.len());
     let reply = endpoint::call(
         info.supervisor,
         supervisor::START,
         &words[..len],
-        &caps[..1 + passed.len()],
+        &caps,
         &mut [],
     )
     .expect("start: call");
@@ -480,12 +480,14 @@ pub fn stop(handle: usize) {
     assert_eq!(reply.info.label(), Status::Ok as usize, "stop");
 }
 
-/// `Supervisor.compose`, paid from check's account, with `passed` (copied):
+/// `Supervisor.compose`, which check's account pays for, with `passed` (copied):
 /// the capability to add to the composition and its handle, or the reply's
 /// label.
 pub fn compose(info: &Env, passed: &[usize]) -> Result<(usize, usize), usize> {
-    let mut caps = vec![endpoint::Give::copy(info.account)];
-    caps.extend(passed.iter().map(|&cap| endpoint::Give::copy(cap)));
+    let caps: Vec<_> = passed
+        .iter()
+        .map(|&cap| endpoint::Give::copy(cap))
+        .collect();
 
     let back = slots::alloc_range(2).expect("slots");
     endpoint::set_receive_window(process_slot::CNODE, back, 2);
@@ -498,7 +500,7 @@ pub fn compose(info: &Env, passed: &[usize]) -> Result<(usize, usize), usize> {
 }
 
 /// `Compositions.add` of `component` on `cap`: the reply's label.
-fn add(cap: usize, component: &Component) -> usize {
+pub fn add(cap: usize, component: &Component) -> usize {
     let mut scratch = [0u64; 128];
     let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
     let mut message = Builder::new(&mut allocator);
@@ -825,23 +827,10 @@ pub fn check_instances(info: &Env) {
         Some(Status::OverLimit as usize),
         "more than the caller has"
     );
-    let no_account =
-        endpoint::call(info.supervisor, supervisor::START, &[], &[], &mut []).expect("start: call");
-    assert_eq!(
-        no_account.info.label(),
-        Status::BadRequest as usize,
-        "no account"
-    );
     // Not a message: a root pointer to a struct far past the words.
     let broken = [(1000 << 2) | (1 << 32)];
-    let reply = endpoint::call(
-        info.supervisor,
-        supervisor::START,
-        &broken,
-        &[endpoint::Give::copy(info.account)],
-        &mut [],
-    )
-    .expect("start: call");
+    let reply = endpoint::call(info.supervisor, supervisor::START, &broken, &[], &mut [])
+        .expect("start: call");
     assert_eq!(
         reply.info.label(),
         Status::BadRequest as usize,

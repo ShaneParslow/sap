@@ -29,17 +29,22 @@ impl Memory {
         let reservation = terms.get_reservation();
         let limit = terms.get_limit();
 
+        let process = new_slot()?;
         // The account's own capability, then its control's.
-        let caps = slots::alloc_range(2).expect("supervisor: out of slots");
+        let Some(caps) = slots::alloc_range(2) else {
+            slots::free(process);
+            return Err(StartError::Full);
+        };
         if account::child(parent, reservation, limit, process_slot::CNODE, caps).is_err() {
             slots::free_range(caps, 2);
+            slots::free(process);
             return Err(StartError::OverLimit);
         }
 
         Ok(Memory {
             account: caps,
             control: caps + 1,
-            process: new_slot(),
+            process,
         })
     }
 
