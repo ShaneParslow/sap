@@ -3,11 +3,11 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use sap_rt::abi::root_task::BootInfo;
-use sap_rt::abi::{object, rights};
+use sap_rt::abi::{error, object, rights};
 use sap_rt::endpoint::Give;
 use sap_rt::{endpoint, notification, println, sys};
 
-use crate::support::{CNODE, make, ok, slot, spawn, untyped_at_least};
+use crate::support::{CNODE, fails, make, ok, slot, spawn, untyped_at_least};
 
 /// The keeper's receive window and what it last received.
 static KEEP_INDEX: AtomicUsize = AtomicUsize::new(0);
@@ -187,4 +187,93 @@ pub fn capabilities(info: &BootInfo) {
 
     ok("revoke", slot(parent).revoke());
     println!("capability transfer, grant rights and receive windows behave");
+}
+
+/// A server recognises its own objects among the capabilities it holds,
+/// whatever way they came: by badge, through copies, and only if they can
+/// send. Nobody who can't receive on an endpoint learns anything about the
+/// capabilities to it.
+pub fn recognising(info: &BootInfo) {
+    let base = info.empty.start + 160;
+    let parent = untyped_at_least(info, 18);
+    let ep = base;
+    let other = base + 1;
+    let ntfn = base + 2;
+    let object = base + 3;
+    let copy = base + 4;
+    let mute = base + 5;
+    let of_other = base + 6;
+    let send_only = base + 7;
+    let receive_only = base + 8;
+    let empty = base + 9;
+
+    make(parent, object::ENDPOINT, ep);
+    make(parent, object::ENDPOINT, other);
+    make(parent, object::NOTIFICATION, ntfn);
+
+    let mint = |to: usize, from: usize, rights: usize, badge: usize| {
+        ok("mint", slot(to).mint_from(slot(from), rights, badge));
+    };
+    let send = rights::WRITE | rights::GRANT;
+    mint(object, ep, send, 0x1234);
+    ok("copy", slot(copy).copy_from(slot(object), rights::WRITE));
+    ok("mute", slot(mute).copy_from(slot(object), rights::GRANT));
+    mint(of_other, other, send, 0x1234);
+    ok("send only", slot(send_only).copy_from(slot(ep), send));
+    let read = rights::READ;
+    ok("receive", slot(receive_only).copy_from(slot(ep), read));
+
+    // Its own, whoever derived it from what it handed out; asked with the
+    // endpoint's first capability or one that may only receive.
+    for asked in [ep, receive_only] {
+        assert_eq!(slot(object).badge_on(asked), Ok(Some(0x1234)), "minted");
+        assert_eq!(slot(copy).badge_on(asked), Ok(Some(0x1234)), "a copy");
+        assert_eq!(slot(ep).badge_on(asked), Ok(Some(0)), "unbadged");
+    }
+
+    // Anything else: a capability that can't send, one to another endpoint
+    // with the same badge, and another type.
+    for (what, index) in [
+        ("can't send", mute),
+        ("only receives", receive_only),
+        ("another endpoint", of_other),
+        ("a notification", ntfn),
+    ] {
+        assert_eq!(slot(index).badge_on(ep), Ok(None), "{what}");
+    }
+
+    // Only whoever may receive on the endpoint is told.
+    for asker in [object, send_only, mute] {
+        let refused = slot(object).badge_on(asker);
+        fails("ask without READ", refused, error::ILLEGAL_OPERATION);
+    }
+    let not_endpoint = slot(object).badge_on(ntfn);
+    fails(
+        "ask about a notification",
+        not_endpoint,
+        error::INVALID_ARGUMENT,
+    );
+    let nothing = slot(empty).badge_on(ep);
+    fails("an empty slot", nothing, error::FAILED_LOOKUP);
+
+    // Its object is recognised after going through someone else too: the
+    // capability a keeper on another endpoint sends back in its reply.
+    let reply = base + 10;
+    let window = base + 20;
+    let mine = base + 40;
+    make(parent, object::REPLY, reply);
+    KEEP_INDEX.store(window, Ordering::Relaxed);
+    KEEP_COUNT.store(1, Ordering::Relaxed);
+    let keeper_arguments = [other, reply, 0];
+    spawn(parent, base + 60, 0x20_0000_0000, keeper, keeper_arguments);
+    sys::yield_now(); // it waits in RECV
+
+    endpoint::set_receive_window(CNODE, mine, 1);
+    let give = [Give::moved(object)];
+    let back = endpoint::call(other, RETURN_IT, &[], &give, &mut []);
+    assert_eq!(ok("pass it on", back).info.extra_caps(), 1, "came back");
+    assert_eq!(slot(mine).badge_on(ep), Ok(Some(0x1234)), "after a reply");
+
+    ok("revoke", slot(parent).revoke());
+    println!("a server recognises its own objects, and only its own");
 }

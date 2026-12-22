@@ -1,10 +1,10 @@
 //! Invoking a CNode capability: operations on the capabilities in the
 //! CNode's slots. Copy, mint and move put a capability into a slot; delete
 //! and revoke remove capabilities (`crate::slots` does the work); identify
-//! describes one.
+//! describes one, and read-badge lets a server recognise its own.
 
-use sap_abi::args::{cnode_copy, cnode_slot};
-use sap_abi::{error, identify, label};
+use sap_abi::args::{cnode_copy, cnode_read_badge, cnode_slot};
+use sap_abi::{error, identify, label, rights};
 
 use super::{Message, Result};
 use crate::cap::Cap;
@@ -33,6 +33,11 @@ pub fn invoke(cnode: Cap, m: &mut Message) -> Result {
         label::CNODE_IDENTIFY => {
             let slot = target(cnode, m, cnode_slot::INDEX, cnode_slot::DEPTH)?;
             identify(slot, m)
+        }
+
+        label::CNODE_READ_BADGE => {
+            let slot = target(cnode, m, cnode_slot::INDEX, cnode_slot::DEPTH)?;
+            read_badge(slot, m)
         }
 
         op @ (label::CNODE_COPY | label::CNODE_MINT | label::CNODE_MOVE) => {
@@ -92,6 +97,49 @@ fn identify(slot: *mut Slot, m: &mut Message) -> Result {
     m.set_result(identify::SIZE_BITS, size_bits)?;
     m.set_result(identify::PADDR, paddr)?;
     Ok(identify::LENGTH)
+}
+
+/// CNODE_READ_BADGE of the capability in `slot`: whether it sends to the
+/// endpoint the message names (`sap_abi::args::cnode_read_badge`), and its
+/// badge.
+///
+/// The caller must be able to receive on that endpoint, so it learns nothing
+/// a message sent through the capability wouldn't tell it. A capability that
+/// can't send counts as another: holding it gives no use of the object, so
+/// showing it to the server mustn't either.
+fn read_badge(slot: *mut Slot, m: &mut Message) -> Result {
+    // SAFETY: a lookup returns a slot of a live CNode.
+    let cap = unsafe { (*slot).cap };
+    if cap.object_type().is_none() {
+        return Err(error::FAILED_LOOKUP);
+    }
+
+    let (_, endpoint) = m.extra_cap(cnode_read_badge::ENDPOINT_CAP)?;
+    let Cap::Endpoint {
+        rights: may,
+        ptr: asked,
+        ..
+    } = endpoint
+    else {
+        return Err(error::INVALID_ARGUMENT);
+    };
+    if may as usize & rights::READ == 0 {
+        return Err(error::ILLEGAL_OPERATION);
+    }
+
+    let (sends, badge) = match cap {
+        Cap::Endpoint {
+            rights: may,
+            ptr,
+            badge,
+        } if ptr == asked && may as usize & rights::WRITE != 0 => (1, badge),
+
+        _ => (0, 0),
+    };
+
+    m.set_result(cnode_read_badge::SENDS, sends)?;
+    m.set_result(cnode_read_badge::BADGE, badge)?;
+    Ok(cnode_read_badge::RESULT_LENGTH)
 }
 
 /// CNODE_COPY, CNODE_MINT or CNODE_MOVE (`op`) into the empty slot `dest`,

@@ -47,6 +47,7 @@ fn sap_main(boot_info: usize, _: usize, _: usize) -> ! {
     notifications::signalling(info);
     endpoints::calls(info);
     transfer::capabilities(info);
+    transfer::recognising(info);
     faults::delivery(info);
     cheri::registers(info);
     hostile::arguments(info);

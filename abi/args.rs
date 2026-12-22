@@ -2,8 +2,8 @@
 //! capability indices (named `..._CAP`). One module per label in `label`;
 //! the kernel decodes with these and `sap-sys` encodes with them.
 
-/// CNODE_REVOKE, CNODE_DELETE and CNODE_IDENTIFY: a slot in the invoked
-/// CNode.
+/// CNODE_REVOKE, CNODE_DELETE, CNODE_IDENTIFY and CNODE_READ_BADGE: a slot
+/// in the invoked CNode.
 pub mod cnode_slot {
     /// The slot's capability address, resolved from the invoked CNode.
     pub const INDEX: usize = 0;
@@ -11,6 +11,20 @@ pub mod cnode_slot {
     /// a slot of a single-level space by its number.
     pub const DEPTH: usize = 1;
     pub const LENGTH: usize = 2;
+}
+
+/// CNODE_READ_BADGE: which endpoint, besides the slot (`cnode_slot`), and
+/// the result words.
+pub mod cnode_read_badge {
+    /// An extra capability: the endpoint asked about, with the READ right.
+    pub const ENDPOINT_CAP: usize = 0;
+
+    /// Result: 1 if the capability in the slot is to that endpoint and may
+    /// send to it, else 0.
+    pub const SENDS: usize = 0;
+    /// Result: its badge, or 0 if `SENDS` is 0.
+    pub const BADGE: usize = 1;
+    pub const RESULT_LENGTH: usize = 2;
 }
 
 /// CNODE_COPY, CNODE_MINT and CNODE_MOVE: a destination slot in the invoked

@@ -2,7 +2,7 @@
 //! (index, depth) pair within it; for a single-level CNode, the depth is
 //! the full word, and the index is the slot number.
 
-use sap_abi::args::{cnode_copy, cnode_slot};
+use sap_abi::args::{cnode_copy, cnode_read_badge, cnode_slot};
 use sap_abi::{identify, label};
 
 use crate::sys::{Error, invoke};
@@ -94,6 +94,16 @@ impl SlotRef {
             size_bits: r[identify::SIZE_BITS],
             paddr: r[identify::PADDR],
         })
+    }
+
+    /// The badge of the capability in the slot, if it sends to `endpoint`,
+    /// an endpoint this thread may receive on; none if it is any other
+    /// capability. This is how a server recognises an object of its own
+    /// that a client passes to it.
+    pub fn badge_on(self, endpoint: usize) -> Result<Option<usize>, Error> {
+        let words = self.slot_words();
+        let r = invoke(self.root, label::CNODE_READ_BADGE, &words, &[endpoint])?;
+        Ok((r[cnode_read_badge::SENDS] != 0).then_some(r[cnode_read_badge::BADGE]))
     }
 
     /// The message words naming this slot (`sap_abi::args::cnode_slot`).

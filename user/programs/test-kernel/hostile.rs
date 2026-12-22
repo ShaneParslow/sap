@@ -335,7 +335,7 @@ fn sweep(scratch: &mut Scratch, invocation: Invocation) {
 }
 
 /// Every invocation, with arguments naming scratch objects.
-fn invocations(s: &Scratch) -> [Invocation; 24] {
+fn invocations(s: &Scratch) -> [Invocation; 25] {
     let all = rights::ALL;
     let depth = RADIX;
     let registers = [0; reg::COUNT];
@@ -349,6 +349,7 @@ fn invocations(s: &Scratch) -> [Invocation; 24] {
         Invocation::new(s.cnode, label::CNODE_REVOKE, &[0, depth], &[]),
         Invocation::new(s.cnode, label::CNODE_DELETE, &[0, depth], &[]),
         Invocation::new(s.cnode, label::CNODE_IDENTIFY, &[0, depth], &[]),
+        Invocation::new(s.cnode, label::CNODE_READ_BADGE, &[0, depth], &[s.endpoint]),
         Invocation::new(
             s.cnode,
             label::CNODE_COPY,
