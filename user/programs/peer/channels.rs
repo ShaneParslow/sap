@@ -11,6 +11,7 @@ use sap_interfaces::echo_capnp::{echo_reply as reply, echo_request as request};
 use sap_process::process_slot;
 use sap_ring::pages::{Frames, Receiver, TransferError};
 use sap_ring::{Layout, PAGE, as_bytes, as_bytes_mut};
+use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::address::mapped;
 use sap_rt::{endpoint, notification, println};
 
@@ -285,6 +286,54 @@ pub fn answer_once(peer: Peer) {
     let mut channel = channel(peer, &mut buffer);
     let id = channel.receive().expect("peer: receive").id;
     channel.send(REPLY, id, &[]).expect("peer: send");
+}
+
+/// Answer calls on the endpoint with what they bring, until `CALL_STOP`: the
+/// parent times the ways a small message can travel (`echo::CALL_IN_RING`
+/// and the labels beside it). The channel is only looked at when a call
+/// says so, so nothing is signalled.
+pub fn answer_calls(peer: Peer) {
+    let mut buffer = [0u64; MAX_MESSAGE_LENGTH];
+    let mut channel = channel(peer, &mut buffer);
+    let mut words = [0usize; MAX_MESSAGE_LENGTH];
+    let mut answer = [0usize; MAX_MESSAGE_LENGTH];
+    let mut copy = [0u64; MAX_MESSAGE_LENGTH];
+    let (ep, reply) = (peer.endpoint, peer.reply);
+
+    let mut call = endpoint::recv(ep, reply, &mut words).expect("peer: receive");
+    loop {
+        let label = call.info.label();
+        let length = call.info.length();
+        answer[..length].copy_from_slice(&words[..length]);
+        let answer = &answer[..length];
+
+        let next = match label {
+            echo::CALL_REPLY_RECV => endpoint::reply_recv(ep, reply, 0, answer, &[], &mut words),
+
+            echo::CALL_REPLY => {
+                endpoint::reply(reply, 0, answer, &[]).expect("peer: reply");
+                endpoint::recv(ep, reply, &mut words)
+            }
+
+            echo::CALL_IN_RING => {
+                let message = channel.try_receive().expect("peer: receive");
+                let message = message.expect("peer: a message before the call");
+                let id = message.id;
+                let body = message.body.expect("peer: words that fit");
+                let len = body.len();
+                as_bytes_mut(&mut copy)[..len].copy_from_slice(body);
+                let sent = channel.send(BYTES, id, &as_bytes(&copy)[..len]);
+                sent.expect("peer: send");
+                endpoint::reply_recv(ep, reply, 0, &[], &[], &mut words)
+            }
+
+            _ => {
+                endpoint::reply(reply, 0, &[], &[]).expect("peer: reply");
+                return;
+            }
+        };
+        call = next.expect("peer: receive");
+    }
 }
 
 /// Answer the first request with a reply that isn't Cap'n Proto, then

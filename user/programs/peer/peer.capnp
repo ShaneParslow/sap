@@ -35,10 +35,12 @@ struct PeerBootstrap $Component.program("peer")
     crash @8 :Void;
     # Over `channel`: echo messages of any length as they are; exchange one
     # much longer than the ring with its parent, both sending at once;
-    # answer the first message, then fault.
+    # answer the first message, then fault; answer calls on `endpoint`, with
+    # their words or with the message that waits in the channel.
     echoMessages @13 :Void;
     exchange @14 :Void;
     answerThenCrash @15 :Void;
+    answerCalls @16 :Void;
   }
 
   # For the channel modes: two rings of `dataPages` data pages each, this

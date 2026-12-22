@@ -109,7 +109,8 @@ fn bootstrap(startup: &'static Startup) -> Result<(Mode, Peer), BadBootstrap> {
         | Mode::SumBytes(())
         | Mode::EchoMessages(())
         | Mode::Exchange(())
-        | Mode::AnswerThenCrash(()) => Peer {
+        | Mode::AnswerThenCrash(())
+        | Mode::AnswerCalls(()) => Peer {
             endpoint: import(bootstrap.get_endpoint())?,
             data_pages: channel.get_data_pages() as usize,
             notification: import(channel.get_notification())?,
@@ -138,6 +139,7 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
             channels::answer_once(peer);
             crash();
         }
+        Mode::AnswerCalls(()) => channels::answer_calls(peer),
         Mode::Exit(code) => sap_rt::exit(code as usize),
         Mode::Crash(()) => crash(),
         Mode::Restartable(()) => restartable(peer),

@@ -1,5 +1,6 @@
-//! What a round trip costs, by how the bytes travel: whole records of a
-//! ring, pieces through a small ring, and page transfer.
+//! What a round trip costs, by how the bytes travel: for long messages,
+//! whole records of a ring, pieces through a small ring, and page transfer;
+//! for short ones, kernel calls and a channel.
 
 use alloc::format;
 use alloc::string::String;
@@ -7,10 +8,12 @@ use alloc::vec::Vec;
 
 use sap_interfaces::echo;
 use sap_process::process_slot;
+use sap_ring::as_bytes;
 use sap_ring::pages::MAX_LEN;
+use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::{attr, rights};
 use sap_rt::address::mapped;
-use sap_rt::{println, sys, vspace};
+use sap_rt::{endpoint, println, sys, vspace};
 
 use super::echo::stop_peer;
 use super::{
@@ -174,6 +177,84 @@ pub fn measure_transfer(info: &Env) {
             microseconds(whole[i]),
             microseconds(pieces[i]),
             microseconds(transfer[i])
+        );
+    }
+}
+
+/// The lengths of the short messages timed, in words.
+const SHORT: [usize; 5] = [1, 4, 16, 64, MAX_MESSAGE_LENGTH];
+
+/// Time short messages echoed by a peer that answers calls: as the words of
+/// calls it answers with `label`, or, for `CALL_IN_RING`, in the channel, with
+/// an empty call to wake it.
+fn time_calls(info: &Env, label: usize) -> [u64; SHORT.len()] {
+    let (parent, mut slots) = channel_resources(info);
+    let mut buffer = [0u64; MAX_MESSAGE_LENGTH];
+    let Connection { mut channel, ep } =
+        connect_peer(&parent, &mut slots, Mode::AnswerCalls, 4, &mut buffer);
+
+    let words: [usize; MAX_MESSAGE_LENGTH] = core::array::from_fn(|i| i * 3 + 1);
+    let as_u64 = words.map(|word| word as u64);
+    let mut out = [0usize; MAX_MESSAGE_LENGTH];
+    let times = SHORT.map(|n| {
+        let body = &as_bytes(&as_u64)[..n * 8];
+        time(info, |id| {
+            if label == echo::CALL_IN_RING {
+                channel.send(echo::BYTES, id, body).expect("send");
+                endpoint::call(ep, label, &[], &[], &mut []).expect("call");
+                let answer = channel.try_receive().expect("receive").expect("an answer");
+                assert_eq!((answer.id, answer.body), (id, Some(body)), "the echo");
+            } else {
+                endpoint::call(ep, label, &words[..n], &[], &mut out).expect("call");
+                assert_eq!(out[..n], words[..n], "the echo");
+            }
+        })
+    });
+
+    endpoint::call(ep, echo::CALL_STOP, &[], &[], &mut []).expect("stop");
+    disconnect(&parent, slots);
+    times
+}
+
+/// As `time_calls`, over a channel alone, each side sleeping on its
+/// notification until the other's message.
+fn time_short_messages(info: &Env) -> [u64; SHORT.len()] {
+    let (parent, mut slots) = channel_resources(info);
+    let mut buffer = [0u64; MAX_MESSAGE_LENGTH];
+    let Connection { mut channel, .. } =
+        connect_peer(&parent, &mut slots, Mode::EchoMessages, 4, &mut buffer);
+
+    let words: [u64; MAX_MESSAGE_LENGTH] = core::array::from_fn(|i| i as u64 * 3 + 1);
+    let times = SHORT.map(|n| {
+        let body = &as_bytes(&words)[..n * 8];
+        time(info, |id| {
+            channel.send(echo::BYTES, id, body).expect("send");
+            let answer = channel.receive().expect("receive");
+            assert_eq!((answer.id, answer.body), (id, Some(body)), "the echo");
+        })
+    });
+    stop_peer(&mut channel);
+    disconnect(&parent, slots);
+    times
+}
+
+/// Time short messages echoed by another process, by the ways they can
+/// travel: calls answered by REPLY_RECV, calls answered by REPLY and then
+/// RECV, a channel with an empty call to wake the peer, and a channel alone.
+pub fn measure_calls(info: &Env) {
+    let reply_recv = time_calls(info, echo::CALL_REPLY_RECV);
+    let reply = time_calls(info, echo::CALL_REPLY);
+    let in_ring = time_calls(info, echo::CALL_IN_RING);
+    let channel = time_short_messages(info);
+
+    println!("echoes of n words: call (REPLY_RECV), call (REPLY, RECV), ring + call, channel:");
+    for (i, n) in SHORT.into_iter().enumerate() {
+        println!(
+            "  {n:>6} words: {}, {}, {}, {}",
+            microseconds(reply_recv[i]),
+            microseconds(reply[i]),
+            microseconds(in_ring[i]),
+            microseconds(channel[i])
         );
     }
 }

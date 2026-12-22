@@ -45,6 +45,15 @@ pub mod echo {
     /// words: many times what the rings hold.
     pub const EXCHANGE_WORDS: usize = 8192;
 
+    /// Labels of calls on the endpoint of a peer that answers them
+    /// (`peer.capnp`'s `answerCalls`). Each is answered with what it brought:
+    /// its words, by a REPLY_RECV or by a REPLY and then a RECV; or the
+    /// message waiting in the channel, in the channel. `CALL_STOP` ends it.
+    pub const CALL_REPLY_RECV: usize = 1;
+    pub const CALL_REPLY: usize = 2;
+    pub const CALL_IN_RING: usize = 3;
+    pub const CALL_STOP: usize = 4;
+
     /// Word `index` of a test message made from `seed`: different everywhere,
     /// so a piece lost, repeated or moved shows.
     pub fn pattern(seed: u64, index: usize) -> u64 {
