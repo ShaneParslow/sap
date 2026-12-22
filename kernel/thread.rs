@@ -166,7 +166,7 @@ unsafe fn cancel_blocking(tcb: *mut Tcb) -> bool {
         match state {
             ThreadState::BlockedOnNotification => notification::cancel(tcb),
             ThreadState::BlockedOnSend | ThreadState::BlockedOnReceive => endpoint::cancel(tcb),
-            ThreadState::BlockedOnReply => endpoint::cancel_reply(tcb),
+            ThreadState::BlockedOnReply => endpoint::reply::cancel(tcb),
             ThreadState::Inactive | ThreadState::Running => return false,
         }
     }

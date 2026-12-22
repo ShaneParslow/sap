@@ -532,7 +532,7 @@ unsafe fn finalise(cap: Cap, last: bool) {
 
         Cap::Reply { ptr } if last => {
             // SAFETY: a live reply object (caller's guarantee).
-            unsafe { endpoint::finalise_reply(ptr as *mut _) };
+            unsafe { endpoint::reply::finalise(ptr as *mut _) };
         }
 
         Cap::Arch(a) => crate::arch::finalise_cap(a, last),

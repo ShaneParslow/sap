@@ -1,0 +1,195 @@
+//! Moving a message from one thread to another, once an endpoint or a
+//! reply object has brought them together: message registers go register to
+//! register, longer messages from IPC buffer to IPC buffer, and
+//! capabilities from the sender's capability space into the receive window
+//! the receiver named. Also how an IPC system call's results are set.
+
+use core::ptr;
+
+use sap_abi::error;
+use sap_abi::message::{MAX_EXTRA_CAPS, MAX_MESSAGE_LENGTH, MESSAGE_REGISTERS, MessageInfo};
+use sap_abi::syscall::recv_source;
+use sap_abi::syscall::register::ipc::{BADGE, ERROR, FIRST_MESSAGE, INFO, SOURCE};
+
+use crate::cap::Cap;
+use crate::thread::{self, Tcb};
+use crate::{cspace, slots};
+
+/// Set the error code `tcb`'s IPC system call returns.
+///
+/// # Safety
+/// `tcb` must point at a live TCB, and no reference to its registers may be
+/// live.
+pub unsafe fn set_error(tcb: *mut Tcb, code: usize) {
+    // SAFETY: per the caller's guarantee; the reference the call makes to
+    // the registers lasts this one write.
+    unsafe { (*tcb).context.set_result(ERROR, code) };
+}
+
+/// Set the results of `tcb`'s receive, which succeeded: the sender's
+/// `badge`, the message's `info`, and `source`, what it received
+/// (`recv_source`). The message words are for the caller of this to set.
+///
+/// # Safety
+/// As for `set_error`.
+pub(super) unsafe fn received(tcb: *mut Tcb, badge: usize, info: MessageInfo, source: usize) {
+    // SAFETY: per the caller's guarantee; each write makes its own
+    // short-lived reference to the registers.
+    unsafe {
+        (*tcb).context.set_result(BADGE, badge);
+        (*tcb).context.set_result(INFO, info.0);
+        (*tcb).context.set_result(SOURCE, source);
+        (*tcb).context.set_result(ERROR, error::OK);
+    }
+}
+
+/// Copy `from`'s message to `to`, with `badge`, and complete `to`'s
+/// receive. The first words go register to register, the rest from `from`'s
+/// IPC buffer to `to`'s; a message longer than the registers is cut to them
+/// if either thread lacks an IPC buffer. If `grant`, the capabilities the
+/// message names go too (`transfer_caps`). A faulting `from` sends its
+/// fault's message instead.
+///
+/// # Safety
+/// `from` and `to` must be distinct live TCBs, with no reference to either's
+/// registers live.
+pub(super) unsafe fn transfer(from: *mut Tcb, to: *mut Tcb, badge: usize, grant: bool) {
+    // SAFETY: `from` is live (caller's guarantee); one field.
+    let faulted = unsafe { (*from).fault.is_some() };
+    if faulted {
+        // A fault message comes from the recorded fault; the faulting
+        // thread's registers are left alone.
+        // SAFETY: as above; one field, read by value.
+        let (info, words) = unsafe { (*from).fault.message() };
+        for (i, word) in words.iter().enumerate() {
+            // SAFETY: `to` is live, its registers referred to by nothing
+            // else; one write.
+            unsafe { (*to).context.set_result(FIRST_MESSAGE + i, *word) };
+        }
+        // SAFETY: as above.
+        unsafe { received(to, badge, info, recv_source::MESSAGE) };
+        return;
+    }
+
+    // SAFETY: `from` is live, its registers referred to by nothing else;
+    // one read.
+    let info = MessageInfo(unsafe { (*from).context.arg(INFO) });
+    let mut length = info.length().min(MAX_MESSAGE_LENGTH);
+    for i in 0..length.min(MESSAGE_REGISTERS) {
+        // SAFETY: as above, one read of `from`'s and one write of `to`'s
+        // registers; the two threads are distinct.
+        unsafe {
+            let word = (*from).context.arg(FIRST_MESSAGE + i);
+            (*to).context.set_result(FIRST_MESSAGE + i, word);
+        }
+    }
+
+    // The words beyond the registers, buffer to buffer.
+    if length > MESSAGE_REGISTERS {
+        // SAFETY: both TCBs are live.
+        let buffers = unsafe { (thread::ipc_buffer_ptr(from), thread::ipc_buffer_ptr(to)) };
+        match buffers {
+            (Some(src), Some(dst)) => {
+                let count = length - MESSAGE_REGISTERS;
+                // SAFETY: valid IPC buffers are kernel-mapped frames the
+                // threads hold, `count` words fit past the registers'
+                // share, and `ptr::copy` allows the buffers to overlap, as
+                // they may if userspace made them the same memory.
+                unsafe {
+                    let src_words = (&raw const (*src).msg).cast::<usize>();
+                    let dst_words = (&raw mut (*dst).msg).cast::<usize>();
+                    let src = src_words.add(MESSAGE_REGISTERS);
+                    let dst = dst_words.add(MESSAGE_REGISTERS);
+                    ptr::copy(src, dst, count);
+                }
+            }
+
+            _ => length = MESSAGE_REGISTERS,
+        }
+    }
+
+    let caps = match grant {
+        // SAFETY: both TCBs are live (caller's guarantee).
+        true => unsafe { transfer_caps(from, to, info.extra_caps()) },
+        false => 0,
+    };
+    let delivered = MessageInfo::new(info.label(), caps, length);
+    // SAFETY: `to` is live, its registers referred to by nothing else.
+    unsafe { received(to, badge, delivered, recv_source::MESSAGE) };
+}
+
+/// Move or copy up to `requested` capabilities named in `from`'s IPC buffer
+/// into the receive window of `to`'s, in order, stopping at the first that
+/// doesn't resolve or can't be copied, or the first full or out-of-range
+/// slot. Returns how many arrived; they are in the window's first slots.
+///
+/// # Safety
+/// `from` and `to` must be live TCBs.
+unsafe fn transfer_caps(from: *mut Tcb, to: *mut Tcb, requested: usize) -> usize {
+    // The buffers are kernel-mapped frames the threads hold, read field by
+    // field through raw pointers since they may be the same memory.
+    // SAFETY: both TCBs are live (caller's guarantee).
+    let Some(src) = (unsafe { thread::ipc_buffer_ptr(from) }) else {
+        return 0;
+    };
+    // SAFETY: as above.
+    let Some(dst) = (unsafe { thread::ipc_buffer_ptr(to) }) else {
+        return 0;
+    };
+
+    // The window: a range of slots in a CNode of the receiver's.
+    // SAFETY: as above; one field each.
+    let to_root = unsafe { thread::cspace(to) };
+    // SAFETY: a valid IPC buffer (above); one field each.
+    let window_cptr = unsafe { (*dst).receive_cnode };
+    // SAFETY: as above.
+    let first = unsafe { (*dst).receive_index };
+    // SAFETY: as above.
+    let room = unsafe { (*dst).receive_count };
+    let Ok((_, window)) = cspace::lookup_cap(to_root, window_cptr) else {
+        return 0;
+    };
+    if !matches!(window, Cap::CNode { .. }) {
+        return 0;
+    }
+
+    // SAFETY: as above.
+    let from_root = unsafe { thread::cspace(from) };
+    // SAFETY: as above.
+    let moves = unsafe { (*src).caps_move };
+    let mut sent = 0;
+    while sent < requested.min(MAX_EXTRA_CAPS).min(room) {
+        let index = first.checked_add(sent);
+        let Some(dest) = index.and_then(|i| cspace::cnode_slot(window, i)) else {
+            break;
+        };
+        // SAFETY: a slot of a live CNode.
+        if unsafe { !(*dest).cap.is_null() } {
+            break;
+        }
+
+        // SAFETY: a valid IPC buffer; one field.
+        let cptr = unsafe { (*src).caps[sent] };
+        let Ok((slot, cap)) = cspace::lookup_cap(from_root, cptr) else {
+            break;
+        };
+        if cap.is_finalising() {
+            break;
+        }
+
+        if moves & (1 << sent) != 0 {
+            // SAFETY: both are live slots (lookups), `slot` full and `dest`
+            // empty, so they differ.
+            unsafe { slots::move_cap(slot, dest) };
+        } else {
+            // SAFETY: `slot` is a live slot holding `cap` (lookup).
+            let Ok(copy) = (unsafe { slots::derive(slot, cap) }) else {
+                break;
+            };
+            // SAFETY: as for the move.
+            unsafe { slots::insert_derived(copy, slot, dest) };
+        }
+        sent += 1;
+    }
+    sent
+}

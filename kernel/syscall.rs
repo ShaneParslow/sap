@@ -3,7 +3,7 @@
 //! registers, numbered by `UserContext::arg` and `set_result`.
 //!
 //! `CALL` on a kernel object invokes it (`invocation`); on an endpoint it
-//! is IPC, like SEND, RECV, REPLY and REPLY_RECV (`endpoint.rs`). SIGNAL,
+//! is IPC, like SEND, RECV, REPLY and REPLY_RECV (`crate::endpoint`). SIGNAL,
 //! WAIT and POLL act on notifications (`notification.rs`).
 //!
 //! The registers are reached through the thread's TCB pointer, one access at
@@ -191,7 +191,7 @@ fn ipc_fail(caller: Caller, code: usize) {
 
 /// Endpoint IPC: CALL (on an endpoint), SEND, NB_SEND, RECV, NB_RECV, REPLY,
 /// REPLY_RECV. `a0` = endpoint, `a6` = reply object (0 for none); results,
-/// including the `a7` error code, are written by `endpoint.rs`.
+/// including the `a7` error code, are written by `crate::endpoint`.
 fn ipc(number: usize, caller: Caller) {
     let ep_cptr = caller.arg(ipc::CAPABILITY);
     let reply_cptr = caller.arg(ipc::REPLY);
@@ -213,7 +213,7 @@ fn ipc(number: usize, caller: Caller) {
         // SAFETY: a reply capability names a live reply object; the caller
         // is the live, running thread with no reference to its registers
         // live (`Caller`).
-        unsafe { endpoint::reply(reply, tcb) };
+        unsafe { endpoint::reply::answer(reply, tcb) };
     }
     if number == REPLY {
         // SAFETY: as above.
