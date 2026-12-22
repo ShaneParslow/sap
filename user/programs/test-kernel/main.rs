@@ -1,4 +1,4 @@
-//! The kernel's tests, run as the root task in place of `init`
+//! The kernel's tests, run in place of the root task
 //! (`SAP_ROOT=test-kernel cargo run`). With no supervisor, memory manager
 //! or log underneath, a failure here is the kernel's: the program holds
 //! everything the kernel hands out at boot and talks only to it.

@@ -7,10 +7,11 @@
 using Component = import "/system/component.capnp";
 using Resolver = import "/system/resolver.capnp";
 
-# Its bootstrap message: every program in the boot pack, and the request.
+# Its bootstrap message: every program its supervisor can start, and the
+# request.
 struct ResolverBootstrap $Component.program("resolver")
     $Component.exports([(name = "resolver", interface = "system/resolver.capnp:Resolver")])
-    $Component.defaultLimits((memory = (account = (reservation = 4194304, limit = 4194304, processBits = 21)),
+    $Component.defaultLimits((memory = (reservation = 4194304, limit = 4194304, processBits = 21),
                               priority = 255, cnodeBits = 8, stackPages = 16)) {
   programs @0 :List(Resolver.CatalogEntry);
   request @1 :Resolver.Request;

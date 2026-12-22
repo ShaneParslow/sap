@@ -2,7 +2,7 @@
 # executables, with core, alloc and compiler_builtins built from source so
 # they are position-independent too (design/toolchain.md in sap-docs).
 # Applies to builds run from inside user/, which is how kernel/build.rs and
-# user/programs/init/build.rs build them.
+# user/programs/root-task/build.rs build them.
 [build]
 target = "riscv64gc-unknown-sap.json"
 

@@ -2,7 +2,7 @@
 name = "sap-manifests"
 version = "0.1.0"
 edition = "2024"
-description = "Reads sap's program declarations from the schemas into manifests, for init's build (host only)."
+description = "Reads programs' declarations from sap's schemas into manifests and writes the first programs' bootstrap messages, for the root task's build (host only)."
 
 [lib]
 path = "lib.rs"

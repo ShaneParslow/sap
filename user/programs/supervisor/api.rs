@@ -3,8 +3,8 @@
 //! for a caller that pays for them. Calls arrive as `interfaces/README.md`
 //! describes.
 //!
-//! `compose` makes an empty composition (`super::composed`), which the
-//! caller fills through its own `Compositions` capability (`super::compose`)
+//! `compose` makes an empty composition (`crate::composed`), which the
+//! caller fills through its own `Compositions` capability (`crate::compose`)
 //! and starts with `enact`; `start` is a composition of one, started at
 //! once. Either way the caller gets an `Instance` handle to the whole
 //! composition.
@@ -24,17 +24,17 @@ use sap_interfaces::supervisor_capnp::{Status, component};
 use sap_interfaces::{methods, words};
 use sap_rt::endpoint::Give;
 
-use super::compose::Scope;
-use super::composed::answer_wait;
-use super::instance::End;
-use super::message::text;
-use super::objects::drop_original;
-use super::{Answer, StartError, Supervisor};
+use crate::compose::Scope;
+use crate::composed::answer_wait;
+use crate::instance::End;
+use crate::message::text;
+use crate::objects::drop_original;
+use crate::supervisor::{Answer, StartError, Supervisor};
 
 impl Supervisor {
     /// Handle a call on the Supervisor interface from instance `caller`,
     /// with `caps` capabilities in the receive window.
-    pub(super) fn serve_api(
+    pub fn serve_api(
         &mut self,
         caller: usize,
         label: usize,
@@ -115,7 +115,7 @@ impl Supervisor {
     /// Handle a call on the handle to composition `c` (the `Instance`
     /// interface). `reply` is the reply object it came with: a `wait` keeps
     /// it until the composition ends.
-    pub(super) fn serve_handle(&mut self, c: usize, label: usize, reply: usize) -> Answer {
+    pub fn serve_handle(&mut self, c: usize, label: usize, reply: usize) -> Answer {
         match label {
             methods::instance::WAIT => {
                 let composed = self.composed_mut(c);

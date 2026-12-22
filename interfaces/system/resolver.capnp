@@ -41,7 +41,7 @@ struct Request {
 }
 
 struct Wanted {
-  # The instance's name, and its program's, a crate name in the boot pack.
+  # The instance's name, and its program's, a crate name.
   name @0 :Text;
   program @1 :Text;
   # Its settings: a canonical single-segment message of its program's
@@ -71,7 +71,7 @@ struct Grant {
   held @1 :Text;
 }
 
-# A program the resolver may run: its boot pack hash and manifest.
+# A program the resolver may run: its image's BLAKE3 hash and its manifest.
 struct CatalogEntry {
   hash @0 :Data;
   manifest @1 :Component.Manifest;

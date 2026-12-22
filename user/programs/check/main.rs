@@ -1,11 +1,10 @@
-//! The program the root supervisor starts at boot to check the runtime and
-//! the services; the kernel's own tests are `test-kernel`. Its bootstrap
-//! message (`CheckBootstrap` in `check.capnp`) gives it
-//! the ASID pool, which only the root task holds at boot; its untyped
-//! memory is chunks of its memory account. Its output
-//! goes to the log, which puts the component's name before each line. It
-//! reports success by exiting with code 0; a failed check panics, which
-//! halts the machine.
+//! The program that checks the runtime and the services, run by the default
+//! boot request (`boot/check.capnp`); the kernel's own tests are
+//! `test-kernel`. Its bootstrap message (`CheckBootstrap` in `check.capnp`)
+//! gives it the ASID pool, to start processes by itself; its untyped memory
+//! is chunks of its memory account. Its output goes to the log, which puts
+//! the component's name before each line. It reports success by exiting with
+//! code 0; a failed check panics, which halts the machine.
 //!
 //! The checks are grouped by area, one module each, and run in the order
 //! `sap_main` calls them. Helpers they share (`Env`, `slot`, `expect`, the
@@ -73,8 +72,8 @@ struct Env {
     /// Free slots.
     empty: SlotRange,
     asid_pool: usize,
-    /// The Supervisor interface, and the hashes of the peer and the counter
-    /// in the boot pack.
+    /// The Supervisor interface, and the hashes of the peer and the
+    /// counter.
     supervisor: usize,
     peer_hash: [u8; 32],
     counter_hash: [u8; 32],

@@ -7,7 +7,7 @@ using Component = import "/system/component.capnp";
 
 # Its bootstrap message. A capability is the index of one of its imports.
 struct CounterBootstrap $Component.program("counter")
-    $Component.defaultLimits((memory = (account = (reservation = 1048576, limit = 1048576, processBits = 20)),
+    $Component.defaultLimits((memory = (reservation = 1048576, limit = 1048576, processBits = 20),
                               priority = 255, cnodeBits = 6, stackPages = 4)) {
   # The service to call.
   service @0 :UInt32 $Component.interface("test/restartable.capnp:Restartable");

@@ -11,12 +11,12 @@ use sap_loader::{self as loader, Give, Launch, Parent, Slots};
 use sap_rt::abi::rights;
 use sap_rt::{println, tcb};
 
-use super::exports::Client;
-use super::instance::Instance;
-use super::message::text;
-use super::objects::drop_slot;
-use super::{OBJECT_SLOTS, StartError, Supervisor};
-use crate::pack;
+use crate::exports::Client;
+use crate::instance::Instance;
+use crate::message::text;
+use crate::objects::drop_slot;
+use crate::programs::Hash;
+use crate::supervisor::{OBJECT_SLOTS, StartError, Supervisor};
 
 /// Where a capability for one import comes from.
 enum Source {
@@ -26,8 +26,6 @@ enum Source {
     Copy(usize),
     /// A capability to call this export (by index), made for the instance.
     Client(usize),
-    /// Copies of a group the supervisor holds, as imports from here on.
-    Group(Vec<usize>),
 }
 
 /// The capabilities a process is given.
@@ -44,7 +42,7 @@ impl Supervisor {
     /// Build and start a process of `component` for `instance`, from its
     /// memory. If it fails, what was built is left in the instance's memory
     /// and object slots, for the caller to clear.
-    pub(super) fn launch(
+    pub fn launch(
         &mut self,
         component: component::Reader,
         instance: &Instance,
@@ -53,30 +51,33 @@ impl Supervisor {
             .get_program()?
             .try_into()
             .map_err(|_| StartError::BadComponent)?;
-        let image = pack::find(&pack::Hash(hash)).ok_or(StartError::NoSuchProgram)?;
+        let image = self
+            .programs
+            .find(&Hash(hash))
+            .ok_or(StartError::NoSuchProgram)?;
         let limits = component.get_limits()?;
         let bootstrap = component.get_bootstrap()?;
 
         // Find every import before making anything; after the memory is
         // taken, nothing fails until the load.
         let sources = self.find_imports(component, instance)?;
-        let memory = instance.memory.for_process(limits)?;
+        instance.memory.allocate_process(limits)?;
         let imports = self.make_imports(sources, &instance.name);
 
-        // The kernel holds priorities to init's own maximum.
+        // The kernel holds priorities to the supervisor's own maximum.
         let launch = Launch {
             priority: limits.get_priority() as usize,
             max_priority: limits.get_max_priority() as usize,
             cnode_radix: limits.get_cnode_bits() as usize,
             stack_pages: limits.get_stack_pages() as usize,
-            spare_bits: (memory.spare_bits > 0).then_some(memory.spare_bits as usize),
+            spare_bits: None,
             parent_endpoint: Some(instance.parent_cap),
-            account: memory.account,
+            account: Some(instance.memory.account),
             imports: &imports.caps,
             bootstrap,
         };
         let parent = Parent {
-            untyped: memory.untyped,
+            untyped: instance.memory.process,
             ..self.parent
         };
         let mut slots = Slots {
@@ -89,7 +90,7 @@ impl Supervisor {
         });
 
         // Moved capabilities are gone from what the supervisor holds either
-        // way, and the clients' capabilities from init's slots.
+        // way, and the clients' capabilities from the supervisor's slots.
         self.held.retain(|(_, cap)| !imports.moved.contains(cap));
         for &(cap, _) in &imports.clients {
             drop_slot(cap);
@@ -112,24 +113,16 @@ impl Supervisor {
         instance: &Instance,
     ) -> Result<Vec<Source>, StartError> {
         let routes = component.get_imports()?;
-        let last = routes.len().wrapping_sub(1) as usize;
         routes
             .iter()
-            .enumerate()
-            .map(|(index, route)| self.find_import(route, instance, index == last))
+            .map(|route| self.find_import(route, instance))
             .collect()
     }
 
-    /// Where the import `route` describes comes from, for `instance`;
-    /// `is_last` if it is its component's last import.
-    fn find_import(
-        &self,
-        route: route::Reader,
-        instance: &Instance,
-        is_last: bool,
-    ) -> Result<Source, StartError> {
+    /// Where the import `route` describes comes from, for `instance`.
+    fn find_import(&self, route: route::Reader, instance: &Instance) -> Result<Source, StartError> {
         match route.which()? {
-            route::Held(held) => self.find_held(held?, is_last),
+            route::Held(held) => self.find_held(held?),
             route::Client(export) => self.find_export(export?, instance),
 
             route::Serve(export) => {
@@ -150,19 +143,11 @@ impl Supervisor {
         }
     }
 
-    /// The capability or group the supervisor holds that `held` names. A
-    /// group must be the last import, since it is any number of
-    /// capabilities, and can't be moved.
-    fn find_held(&self, held: held::Reader, is_last: bool) -> Result<Source, StartError> {
-        let name = text(held.get_name())?;
-        if let Some(group) = self.group(name) {
-            if !is_last || held.get_move() {
-                return Err(StartError::BadComponent);
-            }
-            return Ok(Source::Group(group.to_vec()));
-        }
-
-        let cap = self.held(name).ok_or(StartError::BadComponent)?;
+    /// The capability the supervisor holds that `held` names.
+    fn find_held(&self, held: held::Reader) -> Result<Source, StartError> {
+        let cap = self
+            .held(text(held.get_name())?)
+            .ok_or(StartError::BadComponent)?;
         Ok(if held.get_move() {
             Source::Move(cap)
         } else {
@@ -212,7 +197,6 @@ impl Supervisor {
         for source in sources {
             match source {
                 Source::Copy(cap) => imports.caps.push((cap, COPY)),
-                Source::Group(caps) => imports.caps.extend(caps.iter().map(|&cap| (cap, COPY))),
 
                 Source::Move(cap) => {
                     imports.moved.push(cap);
@@ -233,12 +217,11 @@ impl Supervisor {
 /// Print that instance `name` started, from `image`, with `limits`.
 fn report(name: &str, image: &[u8], limits: limits::Reader) {
     let image = image.len() / 1024;
-    match limits.get_memory().which() {
-        Ok(limits::memory::Account(Ok(terms))) => println!(
-            "init: started {name} ({image} KiB image; account of {} KiB reserved, {} KiB limit)",
-            terms.get_reservation() >> 10,
-            terms.get_limit() >> 10
-        ),
-        _ => println!("init: started {name} ({image} KiB image, in untyped memory from the pool)"),
-    }
+    let (reservation, limit) = limits.get_memory().map_or((0, 0), |terms| {
+        (terms.get_reservation() >> 10, terms.get_limit() >> 10)
+    });
+    println!(
+        "supervisor: started {name} ({image} KiB image; account of {reservation} KiB reserved, \
+         {limit} KiB limit)"
+    );
 }

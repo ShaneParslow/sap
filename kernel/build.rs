@@ -23,13 +23,13 @@ fn main() {
     println!("cargo:rustc-env=SAP_INJECT_EVERY={inject}");
 
     // The root task, embedded with `include_bytes!(env!("ROOT_TASK_ELF"))`:
-    // `init`, or the program `SAP_ROOT` names (`test-kernel`). It is always
+    // `root-task`, or the program `SAP_ROOT` names (`test-kernel`). It is always
     // built in release mode: it is small, and its size is part of the kernel
     // image.
     println!("cargo:rerun-if-env-changed=SAP_ROOT");
     // test-kernel's random operations read it (`random`).
     println!("cargo:rerun-if-env-changed=SAP_SEED");
-    let root = std::env::var("SAP_ROOT").unwrap_or_else(|_| "init".into());
+    let root = std::env::var("SAP_ROOT").unwrap_or_else(|_| "root-task".into());
 
     // test-kernel sizes some tests down for the audit's ledger.
     if std::env::var_os("CARGO_FEATURE_AUDIT").is_some() {

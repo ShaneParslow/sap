@@ -2,7 +2,7 @@
 //! bootstrap message, and how it reports its end (the process ABI,
 //! `sap_process`).
 
-use sap_process::{parent, process_slot, Startup, BOOTSTRAP_OFFSET, MAX_BOOTSTRAP};
+use sap_process::{BOOTSTRAP_OFFSET, Startup, parent, process_slot};
 use sap_sys::address::mapped;
 
 /// The startup record whose address the parent passed in `a0`.
@@ -17,15 +17,17 @@ pub unsafe fn record(a0: usize) -> &'static Startup {
     unsafe { &*mapped::<Startup>(a0) }
 }
 
-/// The bootstrap message that follows the startup record in its pages, in the flat
-/// Cap'n Proto encoding.
+/// The bootstrap message that follows the startup record in its pages, in the
+/// flat Cap'n Proto encoding.
 pub fn bootstrap(startup: &'static Startup) -> &'static [u8] {
-    let len = startup.bootstrap_len.min(MAX_BOOTSTRAP);
     let record: *const Startup = startup;
     // SAFETY: the bootstrap message lies in the read-only pages the loader
-    // mapped contiguously from the record's, `BOOTSTRAP_OFFSET` bytes in,
-    // and is at most `MAX_BOOTSTRAP`.
-    unsafe { core::slice::from_raw_parts(record.cast::<u8>().add(BOOTSTRAP_OFFSET), len) }
+    // mapped contiguously from the record's, `BOOTSTRAP_OFFSET` bytes in, and
+    // the record, which the loader wrote, has its length.
+    unsafe {
+        let start = record.cast::<u8>().add(BOOTSTRAP_OFFSET);
+        core::slice::from_raw_parts(start, startup.bootstrap_len)
+    }
 }
 
 /// The slot holding import `index`, if the process has that many.

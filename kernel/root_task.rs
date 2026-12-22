@@ -1,8 +1,8 @@
 //! Loading the root task: the one program the kernel starts by itself, as
-//! seL4 does. Every other program is loaded by the root task, which will
-//! become the process manager (M7), so this is the only ELF loader in the
-//! kernel and it handles only what the user build produces (`init`, or
-//! `test-kernel` with `SAP_ROOT`): a static, position-independent RISC-V
+//! seL4 does. User programs load every other one (`user/lib/loader`), so this
+//! is the only ELF loader in the kernel and it handles only what the user
+//! build produces (`user/programs/root-task`, or `test-kernel` with
+//! `SAP_ROOT`): a static, position-independent RISC-V
 //! executable whose only relocations are relative ones.
 //!
 //! The kernel also gives the root task all the authority there is, as

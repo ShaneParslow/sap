@@ -1,14 +1,14 @@
 @0xd5a1c4e2f03b7a96;
 # Compositions: what a supervisor runs (design/processes.md in sap-docs).
 # A supervisor starts processes and enforces limits on them; a composition
-# is the desired state it enacts. Where a composition comes from (the boot
-# image, a device-tree enumerator, a resolver over declared imports) is a
+# is the desired state it enacts. Where a composition comes from (the root
+# task, a device-tree enumerator, a resolver over declared imports) is a
 # separate component's job; the supervisor only checks it against what it
 # holds and carries it out.
 #
 # A capability is named by what the supervisor holds, not by a slot: the
-# supervisor keeps a table of named capabilities ("asidPool"), and groups of
-# them ("ram"), and routes from it, or by the export of a component it runs.
+# supervisor keeps a table of named capabilities ("asidPool") and routes
+# from it, or by the export of a component it runs.
 #
 # Exports belong to the supervisor: it makes each export's endpoint when it
 # enacts the composition, before anything starts, gives the serving
@@ -27,11 +27,6 @@ using Export = import "component.capnp".Export;
 
 struct Composition {
   components @0 :List(Component);
-  # The export of the memory manager this composition runs, for a root
-  # supervisor, which then holds the root account; instances' accounts are
-  # its children.
-  # TODO: a held account instead, for a supervisor that isn't the root.
-  accounts @1 :ExportRef;
 }
 
 struct Component {
@@ -75,8 +70,7 @@ struct Route {
 struct Held {
   name @0 :Text;
   # Moved (the supervisor gives its capability up) or copied with all
-  # its rights. Untyped memory is copied, never moved: a copy keeps the
-  # supervisor's right to revoke it.
+  # its rights.
   move @1 :Bool;
 }
 
@@ -93,8 +87,8 @@ enum OnEnd {
   forget @0;
   # End the composition it belongs to, as it ended: every other member is
   # stopped, and whoever waits for the composition hears this member's end.
-  # For the root supervisor's own composition this ends the boot, with
-  # success if the instance exited with 0, and needs a grant.
+  # In the supervisor's own composition this ends the supervisor, which
+  # exits with 0 if the instance did, and needs a grant.
   endComposition @1;
   # If it failed (faulted, or exited with a code other than 0), start it
   # again in the same memory, emptied, serving the same exports; if it
@@ -113,8 +107,7 @@ interface Supervisor {
   # for its exports' endpoints too), ended when its caller ends. Its
   # routes may be `passed` capabilities, exports the caller imports itself
   # (re-badged for it), its own exports, and `supervisor`; never what the
-  # supervisor holds. Its memory must be an account, its end `forget` or
-  # `restart`.
+  # supervisor holds. Its end is `forget` or `restart`.
   # Capabilities in: `account`, then the passed capabilities, in order.
   # Out on `ok`: `instance`, then a capability to call each of its exports,
   # in the component's order.
@@ -182,8 +175,8 @@ enum Status {
 # it is added, and started together by `enact`, so a client added before
 # its server still reaches it.
 #
-# The supervisor's own composition has one, which init gives the
-# resolver: its components are the supervisor's, paid from its account
+# The supervisor's own composition has one, which the supervisor holds as
+# "compositions", for the resolver: its components are the supervisor's, paid from its account
 # and named as given, and a route to something the supervisor holds (or
 # `supervisor`, or the end `endComposition`) needs a grant for that
 # component, which the supervisor's own trusted configuration gives, never

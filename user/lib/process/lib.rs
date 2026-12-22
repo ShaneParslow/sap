@@ -78,7 +78,7 @@ pub struct AddressRange {
 /// What a process's parent tells it at startup, in a read-only page whose
 /// address arrives in its first argument register. The bootstrap message
 /// follows the record, `BOOTSTRAP_OFFSET` bytes in, continuing into as many
-/// read-only pages after it as it needs (`MAX_STARTUP_PAGES` in all).
+/// read-only pages after it as it needs, mapped contiguously.
 #[repr(C)]
 pub struct Startup {
     /// Ticks per second of the time counter.
@@ -103,10 +103,5 @@ pub struct Startup {
 
 /// Where the bootstrap message starts in the startup page.
 pub const BOOTSTRAP_OFFSET: usize = 128;
-/// The most pages the startup record and bootstrap message take: a longer
-/// message continues in the pages after the record's, mapped contiguously.
-pub const MAX_STARTUP_PAGES: usize = 16;
-/// The longest bootstrap message.
-pub const MAX_BOOTSTRAP: usize = MAX_STARTUP_PAGES * 4096 - BOOTSTRAP_OFFSET;
 
 const _: () = assert!(core::mem::size_of::<Startup>() <= BOOTSTRAP_OFFSET);

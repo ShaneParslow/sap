@@ -11,7 +11,7 @@ using Resolver = import "/system/resolver.capnp";
 # Its reservation covers what it composes: its members' reservations are
 # carved from it.
 struct ComposerBootstrap $Component.program("composer")
-    $Component.defaultLimits((memory = (account = (reservation = 6291456, limit = 8388608, processBits = 20)),
+    $Component.defaultLimits((memory = (reservation = 6291456, limit = 8388608, processBits = 20),
                               priority = 255, maxPriority = 255, cnodeBits = 6, stackPages = 4)) {
   # The Supervisor interface, to compose with.
   supervisor @0 :UInt32 $Component.held("supervisor");

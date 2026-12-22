@@ -1,0 +1,228 @@
+//! Reading what programs declare about themselves: the annotations of
+//! `interfaces/system/component.capnp` on each program's bootstrap struct,
+//! made into its manifest (`Manifest` there), which the resolver reads.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use capnp::message::{Builder, HeapAllocator, ReaderOptions};
+use capnp::schema_capnp::{code_generator_request, field, node, type_, value};
+
+use crate::component_capnp::{declared_export, limits, manifest};
+use crate::flat;
+
+/// The annotations of `component.capnp`, by name.
+const ANNOTATIONS: [&str; 7] = [
+    "program",
+    "exports",
+    "defaultLimits",
+    "interface",
+    "serves",
+    "held",
+    "programHash",
+];
+
+/// What the schema compiler knows: every declaration of the schemas it was
+/// given.
+struct Schemas<'a> {
+    nodes: Vec<node::Reader<'a>>,
+    /// Each declaration's id, by its display name
+    /// ("system/log.capnp:Log").
+    ids: HashMap<&'a str, u64>,
+    /// The names of `ANNOTATIONS`, by id.
+    annotations: HashMap<u64, &'static str>,
+}
+
+impl<'a> Schemas<'a> {
+    fn new(request: code_generator_request::Reader<'a>) -> Self {
+        let nodes: Vec<node::Reader> = request.get_nodes().unwrap().iter().collect();
+        let ids: HashMap<&str, u64> = nodes
+            .iter()
+            .map(|node| (display_name(node), node.get_id()))
+            .collect();
+        let annotations = ANNOTATIONS
+            .iter()
+            .map(|&name| (ids[format!("system/component.capnp:{name}").as_str()], name))
+            .collect();
+        Schemas {
+            nodes,
+            ids,
+            annotations,
+        }
+    }
+
+    /// The type id of the interface named `name`.
+    fn interface(&self, name: &str) -> u64 {
+        let id = self.ids.get(name);
+        let id = *id.unwrap_or_else(|| panic!("no interface {name}"));
+        let mut nodes = self.nodes.iter();
+        let node = nodes.find(|node| node.get_id() == id).unwrap();
+        assert!(
+            matches!(node.which(), Ok(node::Interface(_))),
+            "{name} isn't an interface"
+        );
+        id
+    }
+
+    /// Those of `list` that are declarations: each one's name and value.
+    fn declarations(
+        &self,
+        list: capnp::struct_list::Reader<'a, capnp::schema_capnp::annotation::Owned>,
+    ) -> Vec<(&'static str, value::Reader<'a>)> {
+        list.iter()
+            .filter_map(|annotation| {
+                let name = self.annotations.get(&annotation.get_id())?;
+                Some((*name, annotation.get_value().unwrap()))
+            })
+            .collect()
+    }
+}
+
+fn display_name<'a>(node: &node::Reader<'a>) -> &'a str {
+    node.get_display_name().unwrap().to_str().unwrap()
+}
+
+/// The text `value` is.
+fn text(value: value::Reader) -> String {
+    match value.which() {
+        Ok(value::Text(text)) => text.unwrap().to_str().unwrap().to_string(),
+        _ => panic!("an annotation that should be text"),
+    }
+}
+
+/// The manifest of every program that declares one in the schemas the
+/// code generator request at `request` describes, by crate name, as flat
+/// messages.
+pub fn manifests(request: &Path) -> HashMap<String, Vec<u8>> {
+    let file = std::fs::File::open(request).unwrap();
+    let mut options = ReaderOptions::new();
+    options.traversal_limit_in_words(None);
+    let message = capnp::serialize::read_message(std::io::BufReader::new(file), options).unwrap();
+    let schemas = Schemas::new(message.get_root().unwrap());
+
+    let mut manifests = HashMap::new();
+    for node in &schemas.nodes {
+        let Ok(node::Struct(structure)) = node.which() else {
+            continue;
+        };
+        let declared = schemas.declarations(node.get_annotations().unwrap());
+        let Some(&(_, program)) = declared.iter().find(|(name, _)| *name == "program") else {
+            continue;
+        };
+
+        let program = text(program);
+        let manifest = manifest(&schemas, display_name(node), structure, &program, &declared);
+        let earlier = manifests.insert(program.clone(), manifest);
+        assert!(earlier.is_none(), "{program} declared twice");
+    }
+    manifests
+}
+
+/// The manifest of `program`, whose bootstrap struct is `structure`, named
+/// `display`, with the annotations `declared`.
+fn manifest(
+    schemas: &Schemas,
+    display: &str,
+    structure: node::struct_::Reader,
+    program: &str,
+    declared: &[(&str, value::Reader)],
+) -> Vec<u8> {
+    let mut message = Builder::new(HeapAllocator::new().first_segment_words(4096));
+    let mut manifest = message.init_root::<manifest::Builder>();
+    manifest.set_name(program);
+    manifest.set_data_words(structure.get_data_word_count());
+    manifest.set_pointers(structure.get_pointer_count());
+
+    for (name, value) in declared {
+        match *name {
+            "defaultLimits" => {
+                let Ok(value::Struct(limits)) = value.which() else {
+                    panic!("{display}: limits")
+                };
+                let limits = limits.get_as::<limits::Reader>().unwrap();
+                manifest.set_limits(limits).unwrap();
+            }
+            "exports" => write_exports(schemas, display, *value, manifest.reborrow()),
+            _ => {}
+        }
+    }
+    write_fields(schemas, display, structure, manifest);
+    flat(&message, display)
+}
+
+/// Write the exports `value` declares into `manifest`, each interface by
+/// its type id.
+fn write_exports(
+    schemas: &Schemas,
+    display: &str,
+    value: value::Reader,
+    manifest: manifest::Builder,
+) {
+    let Ok(value::List(exports)) = value.which() else {
+        panic!("{display}: exports")
+    };
+    let exports = exports
+        .get_as::<capnp::struct_list::Reader<declared_export::Owned>>()
+        .unwrap();
+
+    let mut list = manifest.init_exports(exports.len());
+    for (i, export) in exports.iter().enumerate() {
+        let interface = export.get_interface().unwrap().to_str().unwrap();
+        let mut out = list.reborrow().get(i as u32);
+        out.set_name(export.get_name().unwrap());
+        out.set_interface(schemas.interface(interface));
+    }
+}
+
+/// Write what the fields of `structure` declare into `manifest`: its imports,
+/// in field order, and the settings that are a program's hash.
+fn write_fields(
+    schemas: &Schemas,
+    display: &str,
+    structure: node::struct_::Reader,
+    mut manifest: manifest::Builder,
+) {
+    let mut fields: Vec<field::Reader> = structure.get_fields().unwrap().iter().collect();
+    fields.sort_by_key(|field| field.get_code_order());
+
+    let mut imports = Vec::new();
+    let mut hashes = Vec::new();
+    for field in fields {
+        let name = field.get_name().unwrap().to_str().unwrap();
+        let Ok(field::Slot(slot)) = field.which() else {
+            continue;
+        };
+        let kind = slot.get_type().unwrap().which().unwrap();
+        for (annotation, value) in schemas.declarations(field.get_annotations().unwrap()) {
+            if annotation == "programHash" {
+                let is_data = matches!(kind, type_::Data(()));
+                assert!(is_data, "{display}.{name}: a program hash is Data");
+                hashes.push((slot.get_offset(), text(value)));
+            } else {
+                let is_index = matches!(kind, type_::Uint32(()));
+                assert!(is_index, "{display}.{name}: an import is a UInt32");
+                imports.push((name, slot.get_offset(), annotation, text(value)));
+            }
+        }
+    }
+
+    let mut list = manifest.reborrow().init_imports(imports.len() as u32);
+    for (i, (name, offset, annotation, value)) in imports.iter().enumerate() {
+        let mut out = list.reborrow().get(i as u32);
+        out.set_field(*name);
+        out.set_offset(*offset);
+        match *annotation {
+            "interface" => out.set_interface(schemas.interface(value)),
+            "serves" => out.set_serves(value.as_str()),
+            "held" => out.set_held(value.as_str()),
+            _ => panic!("{display}.{name}: ${annotation} isn't for a field"),
+        }
+    }
+
+    let mut list = manifest.init_program_hashes(hashes.len() as u32);
+    for (i, (pointer, program)) in hashes.iter().enumerate() {
+        let mut out = list.reborrow().get(i as u32);
+        out.set_pointer(*pointer as u16);
+        out.set_program(program.as_str());
+    }
+}

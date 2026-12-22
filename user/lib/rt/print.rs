@@ -2,8 +2,8 @@
 //! (`interfaces/system/log.capnp`) once the program has one (`set_log`),
 //! and to the kernel's debug console before that or if the log fails.
 //!
-//! TODO: programs without a log (init, the memory manager and the
-//! resolver, which start before it, and processes started by hand) still
+//! TODO: programs without a log (the root task, the memory manager,
+//! the supervisor and the resolver, which start before it, and processes started by hand) still
 //! use the debug syscalls, and the log itself writes with them; make those
 //! debug-build only once every program gets a log and the log owns the
 //! UART by capability (I6).

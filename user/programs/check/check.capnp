@@ -9,12 +9,12 @@ using Component = import "/system/component.capnp";
 
 # Its bootstrap message. A capability is the index of one of its imports.
 struct CheckBootstrap $Component.program("check")
-    $Component.defaultLimits((memory = (account = (reservation = 33554432, limit = 50331648, processBits = 21)),
+    $Component.defaultLimits((memory = (reservation = 33554432, limit = 50331648, processBits = 21),
                               priority = 255, maxPriority = 255, cnodeBits = 12, stackPages = 16)) {
   # The ASID pool, for address spaces of the processes the checks start.
   asidPool @0 :UInt32 $Component.held("asidPool");
-  # The Supervisor interface, and the hash of `peer` in the boot pack, for
-  # starting it through the interface.
+  # The Supervisor interface, and the hash of `peer`, for starting it
+  # through the interface.
   supervisor @1 :UInt32 $Component.held("supervisor");
   peerHash @2 :Data $Component.programHash("peer");
   # The log, which the checks' output goes to.

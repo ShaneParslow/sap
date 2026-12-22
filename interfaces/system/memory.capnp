@@ -72,8 +72,8 @@ enum Status {
   full @5;
 }
 
-# The badges of the root account's capabilities, which the memory
-# manager's supervisor mints from the manager's export for itself. The
-# root account has all the RAM as its reservation and limit.
+# The badges of the root account's capabilities, which whoever starts the
+# memory manager (the root task) mints from its endpoint. The root account
+# has all the RAM as its reservation and limit.
 const rootAccount :UInt64 = 2;
 const rootControl :UInt64 = 3;

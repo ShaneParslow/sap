@@ -9,7 +9,7 @@ using Component = import "/system/component.capnp";
 # Its bootstrap message. A capability is the index of one of its imports.
 struct PeerBootstrap $Component.program("peer")
     $Component.exports([(name = "service", interface = "test/restartable.capnp:Restartable")])
-    $Component.defaultLimits((memory = (account = (reservation = 2097152, limit = 2097152, processBits = 20)),
+    $Component.defaultLimits((memory = (reservation = 2097152, limit = 2097152, processBits = 20),
                               priority = 255, cnodeBits = 6, stackPages = 4)) {
   # For `call`, the endpoint to call its parent on; for the channel modes,
   # the endpoint page transfers arrive on; for `restartable`, the endpoint

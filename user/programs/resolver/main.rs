@@ -21,8 +21,8 @@
 //! and has the program's start and its service.
 //!
 //! Its output goes to the debug console: it runs before the log.
-//! TODO: a catalog to read programs from (the store) rather than the boot
-//! pack in its bootstrap; choose among several providers by policy, not
+//! TODO: a catalog to read programs from (the store) rather than
+//! its bootstrap message; choose among several providers by policy, not
 //! refuse; bind to exports within its caller's reach, not only those named
 //! by hand (design/processes.md in sap-docs).
 

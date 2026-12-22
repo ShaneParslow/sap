@@ -1,6 +1,6 @@
-//! The memory manager: holds the machine's RAM, as untyped regions from its
-//! supervisor (the `ram` group), and serves memory accounts (`interfaces/system/memory.capnp`) from
-//! it, as one pool.
+//! The memory manager: holds the machine's RAM, as untyped regions from the
+//! root task, which starts it, and serves memory accounts
+//! (`interfaces/system/memory.capnp`) from it, as one pool.
 //!
 //! RAM is handed out in power-of-two chunks, split from the regions as a
 //! buddy allocator would: a chunk is a copy of an untyped capability the
@@ -11,10 +11,10 @@
 //! Each account's capabilities are badged copies of capabilities to the
 //! manager's endpoint it mints and keeps: badge (index + 1) * 2 for the
 //! account's own, + 1 for its control; ending an account revokes them. The
-//! root account's (index 0) are minted by the supervisor instead
+//! root account's (index 0) are minted by the root task instead
 //! (`ROOT_ACCOUNT`, `ROOT_CONTROL`).
 //!
-//! Its output goes to the debug console: it starts before the log.
+//! Its output goes to the debug console: it starts first.
 //! TODO: crash recovery: if the manager dies, its originals go, and the
 //! chunks out can't be reclaimed (design/memory.md).
 
@@ -26,8 +26,7 @@
 
 extern crate alloc;
 
-/// Generated from the component schemas of `memory`
-/// (`user/programs/<name>/<name>.capnp`).
+/// Generated from its bootstrap message's schema (`memory.capnp`).
 mod components {
     #[allow(clippy::all, dead_code)]
     pub mod memory_capnp {
@@ -46,10 +45,6 @@ use sap_interfaces::memory_capnp::memory_account::{
 };
 use sap_interfaces::memory_capnp::{ROOT_ACCOUNT, ROOT_CONTROL, Status};
 
-const _: () = assert!(
-    ROOT_ACCOUNT == 2 && ROOT_CONTROL == 3,
-    "the root account is index 0"
-);
 use sap_interfaces::{methods, words};
 use sap_process::process_slot;
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
@@ -58,6 +53,11 @@ use sap_rt::cnode::SlotRef;
 use sap_rt::endpoint::{self, Give};
 use sap_rt::runtime::{self, Memory, Resources};
 use sap_rt::{println, slots, startup, untyped};
+
+const _: () = assert!(
+    ROOT_ACCOUNT == 2 && ROOT_CONTROL == 3,
+    "the root account is index 0"
+);
 
 /// The smallest and largest chunks.
 const MIN_BITS: u8 = 12;

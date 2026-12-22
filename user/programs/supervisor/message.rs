@@ -7,11 +7,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use capnp::message::{Builder, SingleSegmentAllocator};
-use sap_interfaces::component_capnp::{account, limits, untyped};
 use sap_interfaces::supervisor_capnp::component;
 use sap_interfaces::words;
 
-use super::StartError;
+use crate::supervisor::StartError;
 
 impl From<capnp::Error> for StartError {
     fn from(_: capnp::Error) -> Self {
@@ -26,13 +25,13 @@ impl From<capnp::NotInSchema> for StartError {
 }
 
 /// The text of a message's field.
-pub(super) fn text(field: capnp::Result<capnp::text::Reader<'_>>) -> Result<&str, StartError> {
+pub fn text(field: capnp::Result<capnp::text::Reader<'_>>) -> Result<&str, StartError> {
     field?.to_str().map_err(|_| StartError::BadComponent)
 }
 
 /// A component's description, copied out of the message it came in: to
 /// start it later, or again.
-pub(super) struct Kept(Vec<usize>);
+pub struct Kept(Vec<usize>);
 
 impl Kept {
     pub fn new(component: component::Reader) -> Result<Kept, StartError> {
@@ -57,21 +56,5 @@ impl Kept {
         let segment = [words::bytes(&self.0)];
         let reader = words::reader(&segment);
         f(reader.get_root::<component::Reader>()?)
-    }
-}
-
-/// The terms of `limits`, which must ask for untyped memory.
-pub(super) fn untyped_terms(limits: limits::Reader) -> Result<untyped::Reader, StartError> {
-    match limits.get_memory().which()? {
-        limits::memory::Untyped(terms) => Ok(terms?),
-        limits::memory::Account(_) => Err(StartError::BadComponent),
-    }
-}
-
-/// The terms of `limits`, which must ask for a memory account.
-pub(super) fn account_terms(limits: limits::Reader) -> Result<account::Reader, StartError> {
-    match limits.get_memory().which()? {
-        limits::memory::Account(terms) => Ok(terms?),
-        limits::memory::Untyped(_) => Err(StartError::BadComponent),
     }
 }

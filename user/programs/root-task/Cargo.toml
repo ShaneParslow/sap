@@ -1,0 +1,21 @@
+[package]
+name = "root-task"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "root-task"
+path = "main.rs"
+test = false
+bench = false
+
+[dependencies]
+sap-interfaces = { path = "../../lib/interfaces" }
+sap-rt = { path = "../../lib/rt" }
+sap-process = { path = "../../lib/process" }
+sap-loader = { path = "../../lib/loader" }
+
+[build-dependencies]
+blake3 = "1.8.7"
+capnpc = "0.27.0"
+sap-manifests = { path = "../../../tools/manifests" }

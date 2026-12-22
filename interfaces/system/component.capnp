@@ -2,7 +2,7 @@
 # How a program defines itself as a component: annotations on the struct of
 # its bootstrap message, in the program's own schema
 # (`user/programs/<name>/<name>.capnp`), and the manifest the build makes
-# of them for the boot pack, which the resolver reads at runtime to decide
+# of them, which the resolver reads at runtime to decide
 # what serves what (design/processes.md in sap-docs).
 #
 # A program's bootstrap struct holds its imports and its settings. A
@@ -26,8 +26,8 @@ annotation defaultLimits(struct) :Limits;
 annotation interface(field) :Text;
 # the program's own export with this name, to serve;
 annotation serves(field) :Text;
-# something its supervisor holds (a name or a group, or "supervisor" for
-# the Supervisor interface), given only if the request grants it.
+# something its supervisor holds, by name, or "supervisor" for the
+# Supervisor interface; given only if the request grants it.
 annotation held(field) :Text;
 
 # On a `Data` field, a setting: the hash of the program with this name,
@@ -46,36 +46,23 @@ struct Export {
 # The limits a component's instances run with, which its supervisor
 # enforces.
 struct Limits {
-  memory :union {
-    # Every kernel object of the instance is made from untyped memory of
-    # 2^bits bytes the supervisor carves from its own pool, 2^spareBits of
-    # them given to it as its own (`process_slot::UNTYPED`); ending it is
-    # one revoke.
-    # Only for the memory manager, which can't be its own client.
-    untyped @0 :Untyped;
-    # A memory account (`memory.capnp`), the instance's
-    # `process_slot::ACCOUNT`; the instance is built from a chunk of it, so
-    # ending it is one revoke of the account.
-    account @1 :Account;
-  }
+  # The instance's memory account (`memory.capnp`), its
+  # `process_slot::ACCOUNT`, and a child of the account that pays for it.
+  # Everything the instance is made of comes from it, so ending the
+  # instance is ending the account.
+  memory @0 :AccountTerms;
   # Its thread's priority and the highest it may give its own threads,
   # both held to the supervisor's own by the kernel.
   # TODO: a scheduling context, once the kernel has them.
-  priority @2 :UInt8;
-  maxPriority @3 :UInt8;
+  priority @1 :UInt8;
+  maxPriority @2 :UInt8;
   # log2 of its CNode's slots, and its stack in pages.
-  cnodeBits @4 :UInt8;
-  stackPages @5 :UInt16;
+  cnodeBits @3 :UInt8;
+  stackPages @4 :UInt16;
 }
 
-struct Untyped {
-  bits @0 :UInt8;
-  spareBits @1 :UInt8;
-}
-
-struct Account {
-  # In bytes: the reservation and limit of the instance's account, a
-  # child of the supervisor's.
+struct AccountTerms {
+  # In bytes: what the account is guaranteed, and what it may hold at most.
   reservation @0 :UInt64;
   limit @1 :UInt64;
   # log2 of the chunk the instance is built from: its image, CNode,

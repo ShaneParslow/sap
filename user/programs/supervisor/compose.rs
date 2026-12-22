@@ -7,7 +7,7 @@
 //! to at boot: a route to what the supervisor holds, the Supervisor
 //! interface or the end `endComposition` needs a grant from the supervisor's
 //! own configuration (`Supervisor::grant`). A runtime composition
-//! (`Scope::Composed`, `super::composed`) has its caller's authority
+//! (`Scope::Composed`, `crate::composed`) has its caller's authority
 //! instead.
 
 use alloc::string::String;
@@ -18,20 +18,20 @@ use sap_interfaces::{methods, words};
 use sap_rt::abi::message::MAX_EXTRA_CAPS;
 use sap_rt::abi::rights;
 
-use super::memory::Memory;
-use super::message::{Kept, account_terms, text};
-use super::objects::new_badged;
-use super::{Answer, CLIENT_RIGHTS, COMPOSITIONS_BADGE, GROUPS, StartError, Supervisor};
+use crate::memory::Memory;
+use crate::message::{Kept, text};
+use crate::objects::new_badged;
+use crate::supervisor::{Answer, CLIENT_RIGHTS, COMPOSITIONS_BADGE, StartError, Supervisor};
 
 /// Which composition: the supervisor's own, or a runtime one, by index.
 #[derive(Clone, Copy)]
-pub(super) enum Scope {
+pub enum Scope {
     Root,
     Composed(usize),
 }
 
 impl Supervisor {
-    /// A capability to the supervisor's own `Compositions`, for init to
+    /// A capability to the supervisor's own `Compositions`, to
     /// hold for the resolver.
     pub fn compositions(&self) -> usize {
         let rights = CLIENT_RIGHTS & !rights::GRANT;
@@ -39,12 +39,7 @@ impl Supervisor {
     }
 
     /// Handle a call on the `Compositions` of `scope`.
-    pub(super) fn serve_compositions(
-        &mut self,
-        scope: Scope,
-        label: usize,
-        words: &[usize],
-    ) -> Answer {
+    pub fn serve_compositions(&mut self, scope: Scope, label: usize, words: &[usize]) -> Answer {
         let result = match label {
             methods::compositions::ADD => {
                 let segment = [words::bytes(words)];
@@ -66,11 +61,7 @@ impl Supervisor {
 
     /// Add `component` to `scope`, unstarted: check it against what the
     /// composition may have, make its exports and keep it for `enact`.
-    pub(super) fn add(
-        &mut self,
-        scope: Scope,
-        component: component::Reader,
-    ) -> Result<(), StartError> {
+    pub fn add(&mut self, scope: Scope, component: component::Reader) -> Result<(), StartError> {
         let short_name = text(component.get_name())?;
         let name = self.full_name(scope, short_name);
         if short_name.contains('/') || self.is_name_taken(&name) {
@@ -135,7 +126,7 @@ impl Supervisor {
         component: component::Reader,
     ) -> Result<(), StartError> {
         let allowed = match scope {
-            // Its end would end the boot.
+            // Its end would be the supervisor's.
             Scope::Root => {
                 let ends_composition = component.get_on_end()? == OnEnd::EndComposition;
                 !ends_composition || self.is_granted(name, "endComposition")
@@ -146,7 +137,7 @@ impl Supervisor {
             // caller's account.
             Scope::Composed(_) => {
                 component.get_on_end()?;
-                account_terms(component.get_limits()?)?;
+                component.get_limits()?.get_memory()?;
                 (component.get_exports()?.len() as usize) < MAX_EXTRA_CAPS
             }
         };
@@ -168,7 +159,7 @@ impl Supervisor {
             (Scope::Root, route::Held(held)) => {
                 let held = held?;
                 let what = text(held.get_name())?;
-                let exists = self.held(what).is_some() || GROUPS.contains(&what);
+                let exists = self.held(what).is_some();
                 !held.get_move() && exists && self.is_granted(name, what)
             }
             (Scope::Composed(_), route::Held(_)) => false,
@@ -209,7 +200,7 @@ impl Supervisor {
     /// Start everything added to `scope` since its last `enact`, in order.
     /// In a runtime composition, every member's client routes must resolve
     /// first: otherwise nothing starts.
-    pub(super) fn enact_pending(&mut self, scope: Scope) -> Result<(), StartError> {
+    pub fn enact_pending(&mut self, scope: Scope) -> Result<(), StartError> {
         let pending = match scope {
             Scope::Root => core::mem::take(&mut self.pending),
 
@@ -237,7 +228,7 @@ impl Supervisor {
     fn start_member(&mut self, c: usize, component: component::Reader) -> Result<(), StartError> {
         let name = self.composed(c).member(text(component.get_name())?);
         let index = self.free_instance()?;
-        let memory = Memory::from_account(self.composed(c).payer, component.get_limits()?)?;
+        let memory = Memory::new(self.composed(c).payer, component.get_limits()?)?;
         self.create(index, name, component, memory, Some(c))
     }
 
@@ -260,14 +251,14 @@ impl Supervisor {
     }
 
     /// The index of export `name` of member `component` of composition `c`.
-    pub(super) fn member_export(&self, c: usize, component: &str, name: &str) -> Option<usize> {
+    pub fn member_export(&self, c: usize, component: &str, name: &str) -> Option<usize> {
         let composed = self.composed[c].as_ref()?;
         self.export(&composed.member(component), name)
     }
 
     /// Whether the caller of composition `c` imports export `name` of
     /// `component` itself, so its members may too.
-    pub(super) fn caller_imports(
+    pub fn caller_imports(
         &self,
         c: usize,
         component: &str,

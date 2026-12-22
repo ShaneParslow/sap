@@ -156,21 +156,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
-name = "init"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "capnp 0.27.2",
- "capnpc",
- "sap-interfaces",
- "sap-loader",
- "sap-manifests",
- "sap-process",
- "sap-ring",
- "sap-rt",
-]
-
-[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -251,6 +236,19 @@ name = "riscv-types"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3f2ad9f15a07f4a0e1677124f9120ce7e83ab7e1ca7186af0ca9da529b62e80"
+
+[[package]]
+name = "root-task"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "capnpc",
+ "sap-interfaces",
+ "sap-loader",
+ "sap-manifests",
+ "sap-process",
+ "sap-rt",
+]
 
 [[package]]
 name = "sap-abi"
@@ -349,6 +347,20 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "supervisor"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "capnp 0.27.2",
+ "capnpc",
+ "sap-interfaces",
+ "sap-loader",
+ "sap-process",
+ "sap-ring",
+ "sap-rt",
+]
 
 [[package]]
 name = "test-kernel"

@@ -1,7 +1,7 @@
 //! Runtime compositions: compositions a running component started, through
-//! the Supervisor interface (`super::api`), and pays for. This file has what
+//! the Supervisor interface (`crate::api`), and pays for. This file has what
 //! the supervisor keeps for one, and its beginning and end; its members are
-//! added and started through `super::compose`.
+//! added and started through `crate::compose`.
 //!
 //! A member is named after the caller ("check/helper"). Its memory is a
 //! child of the account the caller passed, which also pays for the members'
@@ -19,14 +19,14 @@ use sap_interfaces::words;
 use sap_rt::abi::rights;
 use sap_rt::{account, endpoint};
 
-use super::instance::End;
-use super::message::Kept;
-use super::objects::{drop_original, drop_slot, new_badged, new_slot, slot};
-use super::{CLIENT_RIGHTS, COMPOSED_BADGE, HANDLE_BADGE, StartError, Supervisor};
+use crate::instance::End;
+use crate::message::Kept;
+use crate::objects::{drop_original, drop_slot, new_badged, new_slot, slot};
+use crate::supervisor::{CLIENT_RIGHTS, COMPOSED_BADGE, HANDLE_BADGE, StartError, Supervisor};
 
 /// A composition started at runtime for a caller. Capabilities are named by
 /// their slots.
-pub(super) struct Composed {
+pub struct Composed {
     /// The index of the instance that made it, and its name, which its
     /// members' names start with.
     pub caller: usize,
@@ -90,7 +90,7 @@ impl Composed {
 
 /// Answer a `wait` on the reply object `reply`: the composition ended as
 /// `end`.
-pub(super) fn answer_wait(reply: usize, end: End) {
+pub fn answer_wait(reply: usize, end: End) {
     let mut scratch = [0u64; 8];
     let mut allocator = SingleSegmentAllocator::new(sap_ring::as_bytes_mut(&mut scratch));
     let mut message = Builder::new(&mut allocator);
@@ -102,23 +102,23 @@ pub(super) fn answer_wait(reply: usize, end: End) {
     }
 
     let mut out = [0usize; 8];
-    let length = words::pack(&message, &mut out).expect("init: a wait reply fits");
+    let length = words::pack(&message, &mut out).expect("supervisor: a wait reply fits");
     let _ = endpoint::reply(reply, Status::Ok as usize, &out[..length], &[]);
 }
 
 impl Supervisor {
     /// Runtime composition `c`, which must exist.
-    pub(super) fn composed(&self, c: usize) -> &Composed {
+    pub fn composed(&self, c: usize) -> &Composed {
         self.composed[c]
             .as_ref()
-            .expect("init: no such composition")
+            .expect("supervisor: no such composition")
     }
 
     /// Runtime composition `c`, which must exist, to change.
-    pub(super) fn composed_mut(&mut self, c: usize) -> &mut Composed {
+    pub fn composed_mut(&mut self, c: usize) -> &mut Composed {
         self.composed[c]
             .as_mut()
-            .expect("init: no such composition")
+            .expect("supervisor: no such composition")
     }
 
     /// Make an empty composition for instance `caller` and return its index.
@@ -126,7 +126,7 @@ impl Supervisor {
     /// `caps` of them, which are taken out of it: the account that pays,
     /// then those passed for its members. With `compositions`, make a
     /// capability to add to it, too.
-    pub(super) fn new_composed(
+    pub fn new_composed(
         &mut self,
         caller: usize,
         caps: usize,
@@ -139,7 +139,7 @@ impl Supervisor {
             let at = new_slot();
             slot(at)
                 .move_from(slot(self.window + index))
-                .expect("init: take a capability");
+                .expect("supervisor: take a capability");
             at
         };
         let payer = take(0);
@@ -176,7 +176,7 @@ impl Supervisor {
     /// back what it holds, and answer its waiter. If nobody waits, keep how
     /// it ended for a later `wait`, or, not `keep` (its caller is gone),
     /// forget it. Once answered or forgotten, its handle stops working.
-    pub(super) fn end_composed(&mut self, c: usize, end: End, keep: bool) {
+    pub fn end_composed(&mut self, c: usize, end: End, keep: bool) {
         let Some(mut composed) = self.composed[c].take() else {
             return;
         };
@@ -216,7 +216,7 @@ impl Supervisor {
                 .is_some_and(|instance| instance.composed == Some(c));
             if is_member {
                 self.stop_started_by(index);
-                let instance = self.instances[index].take().expect("init: a member");
+                let instance = self.instances[index].take().expect("supervisor: a member");
                 self.destroy(instance);
             }
         }

@@ -22,7 +22,7 @@ mod image;
 mod space;
 
 use sap_abi::{SlotRange, attr, object, reg, rights};
-use sap_process::{AddressRange, BOOTSTRAP_OFFSET, MAX_BOOTSTRAP, Startup, process_slot};
+use sap_process::{AddressRange, BOOTSTRAP_OFFSET, Startup, process_slot};
 use sap_sys::cnode::{SlotRef, WORD};
 use sap_sys::sys::Error;
 use sap_sys::{tcb, untyped, vspace};
@@ -92,7 +92,7 @@ pub struct Launch<'a> {
     /// The caller's capabilities to give as the process's imports, in
     /// order.
     pub imports: &'a [(usize, Give)],
-    /// The bootstrap message, at most `MAX_BOOTSTRAP` bytes.
+    /// The bootstrap message.
     pub bootstrap: &'a [u8],
 }
 
@@ -150,8 +150,8 @@ pub enum LoadError {
     /// The image isn't a position-independent executable this loader can
     /// load, and why.
     BadImage(&'static str),
-    /// The launch asks for more than fits: too many imports, or too long a
-    /// bootstrap message.
+    /// The launch asks for more than fits: too many imports, or too large a
+    /// stack or bootstrap message.
     BadLaunch(&'static str),
     /// The caller's `Slots` ran out.
     OutOfSlots,
@@ -273,16 +273,24 @@ struct Layout {
 }
 
 impl Layout {
-    fn new(launch: &Launch) -> Layout {
-        let stack_bottom = STACK_TOP - launch.stack_pages * PAGE;
-        let ipc_buffer = stack_bottom - 2 * PAGE;
+    /// The layout `launch` needs, unless it reaches down to the heap.
+    fn new(launch: &Launch) -> Option<Layout> {
         let startup_pages = (BOOTSTRAP_OFFSET + launch.bootstrap.len()).div_ceil(PAGE);
-        Layout {
-            stack_bottom,
-            ipc_buffer,
-            startup: ipc_buffer - (1 + startup_pages) * PAGE,
-            startup_pages,
+        // With the guard pages above the IPC buffer and the startup pages,
+        // and the buffer.
+        let pages = launch.stack_pages.checked_add(startup_pages + 3)?;
+        let startup = STACK_TOP.checked_sub(pages.checked_mul(PAGE)?)?;
+        if startup < HEAP.end {
+            return None;
         }
+
+        let stack_bottom = STACK_TOP - launch.stack_pages * PAGE;
+        Some(Layout {
+            stack_bottom,
+            ipc_buffer: stack_bottom - 2 * PAGE,
+            startup,
+            startup_pages,
+        })
     }
 }
 
@@ -297,14 +305,12 @@ pub fn load(
     if first_free > 1 << launch.cnode_radix {
         return Err(LoadError::BadLaunch("too many imports"));
     }
-    if launch.bootstrap.len() > MAX_BOOTSTRAP {
-        return Err(LoadError::BadLaunch("bootstrap message too long"));
-    }
     let layout = Layout::new(launch);
-    // The image's addresses, relative to the load base, must stay below the
-    // startup pages and the heap.
-    let limit = HEAP.start.min(layout.startup) - LOAD_BASE;
-    let image = Image::parse(image, limit)?;
+    let layout = layout.ok_or(LoadError::BadLaunch(
+        "too large a stack or bootstrap message",
+    ))?;
+    // The image's addresses, relative to the load base, end below the heap.
+    let image = Image::parse(image, HEAP.start - LOAD_BASE)?;
 
     let root = retype(parent, slots, object::PAGE_TABLE, 0)?;
     vspace::assign_asid(parent.asid_pool, root)?;

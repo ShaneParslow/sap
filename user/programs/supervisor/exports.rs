@@ -12,16 +12,16 @@ use alloc::vec::Vec;
 
 use sap_interfaces::component_capnp::export;
 use sap_interfaces::supervisor_capnp::component;
-use sap_process::parent;
-use sap_rt::abi::{object, root_task};
+use sap_process::{parent, process_slot};
+use sap_rt::abi::object;
 use sap_rt::{account, slots};
 
-use super::message::text;
-use super::objects::{new_badged, new_object, new_slot};
-use super::{Answer, CLIENT_RIGHTS, StartError, Supervisor};
+use crate::message::text;
+use crate::objects::{new_badged, new_object, new_slot};
+use crate::supervisor::{Answer, CLIENT_RIGHTS, StartError, Supervisor};
 
 /// An endpoint a component serves.
-pub(super) struct Export {
+pub struct Export {
     pub component: String,
     pub name: String,
     /// The endpoint's slot; 0 once it is gone.
@@ -31,7 +31,7 @@ pub(super) struct Export {
 }
 
 /// A capability made for a client of an export.
-pub(super) struct Client {
+pub struct Client {
     pub badge: usize,
     /// Its index in `Supervisor::exports`.
     pub export: usize,
@@ -57,7 +57,7 @@ fn check_names_differ(exports: Declared) -> Result<(), StartError> {
 
 impl Supervisor {
     /// The index of export `name` of `component`, if it has a live one.
-    pub(super) fn export(&self, component: &str, name: &str) -> Option<usize> {
+    pub fn export(&self, component: &str, name: &str) -> Option<usize> {
         self.exports
             .iter()
             .position(|e| e.endpoint != 0 && e.component == component && e.name == name)
@@ -86,7 +86,7 @@ impl Supervisor {
 
     /// Make the endpoints of the exports of `component`, one of the
     /// supervisor's own composition, from the supervisor's own memory.
-    pub(super) fn make_exports(&mut self, component: component::Reader) -> Result<(), StartError> {
+    pub fn make_exports(&mut self, component: component::Reader) -> Result<(), StartError> {
         let owner = text(component.get_name())?;
         let exports = component.get_exports()?;
         check_names_differ(exports)?;
@@ -98,7 +98,7 @@ impl Supervisor {
 
         for export in exports {
             let endpoint = new_object(self.parent.untyped, object::ENDPOINT, 0)
-                .expect("init: an export's endpoint");
+                .expect("supervisor: an export's endpoint");
             self.add_export(owner, export, endpoint)?;
         }
         Ok(())
@@ -107,7 +107,7 @@ impl Supervisor {
     /// Make the endpoints of the exports of `component`, the member of
     /// runtime composition `c` with full name `name`, from the memory of the
     /// composition's payer.
-    pub(super) fn make_member_exports(
+    pub fn make_member_exports(
         &mut self,
         c: usize,
         name: &str,
@@ -139,7 +139,7 @@ impl Supervisor {
         }
 
         let chunk = new_slot();
-        let page = account::allocate(composed.payer, 12, root_task::slot::CNODE, chunk);
+        let page = account::allocate(composed.payer, 12, process_slot::CNODE, chunk);
         let Ok(page) = page else {
             slots::free(chunk);
             return Err(StartError::OverLimit);
@@ -151,7 +151,7 @@ impl Supervisor {
     /// A capability to call export `export` (by index) with a badge of its
     /// own, made for `component`, in a new slot. The caller adds the client
     /// to `Supervisor::clients` once the capability is given.
-    pub(super) fn client_cap(&mut self, export: usize, component: &str) -> (usize, Client) {
+    pub fn client_cap(&mut self, export: usize, component: &str) -> (usize, Client) {
         let badge = self.next_badge;
         self.next_badge += 1;
 
@@ -168,7 +168,7 @@ impl Supervisor {
     /// deleted, and with them every capability to them. The others keep their
     /// places in the table, since clients name exports by index; the places
     /// of those gone, which have no clients left, are used again.
-    pub(super) fn forget_exports(&mut self, components: &[String]) {
+    pub fn forget_exports(&mut self, components: &[String]) {
         for export in &mut self.exports {
             if components.contains(&export.component) {
                 export.endpoint = 0;
@@ -182,7 +182,7 @@ impl Supervisor {
     /// Answer instance `index`'s question which component `badge` stands
     /// for (`parent::CLIENT`): its name, if the badge is of a client of one
     /// of the instance's exports.
-    pub(super) fn name_client(&self, index: usize, badge: usize) -> Answer {
+    pub fn name_client(&self, index: usize, badge: usize) -> Answer {
         let asker = &self.instance(index).name;
         let client = self
             .clients

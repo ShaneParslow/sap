@@ -1,6 +1,6 @@
 //! Instances: running components, from start to end. An instance is a
 //! component's process and what the supervisor keeps for it: its memory, its
-//! description, and the originals of the capabilities it was given to init.
+//! description, and the originals of the capabilities it was given to it.
 //!
 //! An instance whose component says `restart` is started again when it
 //! fails, in the same memory, emptied, and behind the same exports, so its
@@ -10,15 +10,15 @@
 use alloc::string::String;
 
 use sap_interfaces::supervisor_capnp::{OnEnd, component, route};
-use sap_process::parent;
+use sap_process::{parent, process_slot};
 use sap_rt::abi::{fault, rights};
 use sap_rt::sys::time;
-use sap_rt::{print, println, slots};
+use sap_rt::{exit, println, slots};
 
-use super::memory::Memory;
-use super::message::{Kept, text};
-use super::objects::{drop_original, new_badged, slot};
-use super::{
+use crate::memory::Memory;
+use crate::message::{Kept, text};
+use crate::objects::{drop_original, new_badged, slot};
+use crate::supervisor::{
     API_BADGE, Answer, CLIENT_RIGHTS, INSTANCE_BADGE, MAX_COMPOSED, OBJECT_SLOTS, StartError,
     Supervisor,
 };
@@ -28,7 +28,7 @@ use super::{
 const MAX_RAPID: u32 = 3;
 
 /// A running component.
-pub(super) struct Instance {
+pub struct Instance {
     /// Its component's name; for a member of a runtime composition, its full
     /// name ("check/helper").
     pub name: String,
@@ -53,7 +53,7 @@ pub(super) struct Instance {
 
 /// How an instance or composition ended for good: the schema's `End`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum End {
+pub enum End {
     /// It exited with this code.
     Exited(u64),
     /// It faulted, with this label (`sap_abi::fault`).
@@ -64,26 +64,26 @@ pub(super) enum End {
 
 impl Supervisor {
     /// Whether instance `index` exists.
-    pub(super) fn is_running(&self, index: usize) -> bool {
+    pub fn is_running(&self, index: usize) -> bool {
         self.instances.get(index).is_some_and(Option::is_some)
     }
 
     /// Instance `index`, which must exist.
-    pub(super) fn instance(&self, index: usize) -> &Instance {
+    pub fn instance(&self, index: usize) -> &Instance {
         self.instances[index]
             .as_ref()
-            .expect("init: no such instance")
+            .expect("supervisor: no such instance")
     }
 
     /// An index no instance has.
-    pub(super) fn free_instance(&self) -> Result<usize, StartError> {
+    pub fn free_instance(&self) -> Result<usize, StartError> {
         let free = self.instances.iter().position(Option::is_none);
         free.ok_or(StartError::Full)
     }
 
     /// Start `component`, one of the supervisor's own composition, whose
     /// exports exist already.
-    pub(super) fn start(&mut self, component: component::Reader) -> Result<(), StartError> {
+    pub fn start(&mut self, component: component::Reader) -> Result<(), StartError> {
         let name = text(component.get_name())?.into();
         if component.get_on_end()? == OnEnd::Restart {
             // A moved capability would be gone for the next instance.
@@ -97,14 +97,14 @@ impl Supervisor {
         }
 
         let index = self.free_instance()?;
-        let memory = self.memory(component.get_limits()?)?;
+        let memory = Memory::new(process_slot::ACCOUNT, component.get_limits()?)?;
         self.create(index, name, component, memory, None)
     }
 
     /// Make and start instance `index`, of `component`, named `name`, in
     /// `memory`; a member of runtime composition `composed`, if any. If it
     /// can't be, the memory is given back.
-    pub(super) fn create(
+    pub fn create(
         &mut self,
         index: usize,
         name: String,
@@ -122,7 +122,7 @@ impl Supervisor {
             name,
             component: kept,
             memory,
-            objects: slots::alloc_range(OBJECT_SLOTS).expect("init: slots for an instance"),
+            objects: slots::alloc_range(OBJECT_SLOTS).expect("supervisor: slots for an instance"),
             parent_cap: new_badged(self.endpoint, parent_rights, INSTANCE_BADGE + index),
             api: new_badged(self.endpoint, CLIENT_RIGHTS, API_BADGE + index),
             on_end,
@@ -142,7 +142,7 @@ impl Supervisor {
     /// question about a client of its exports, its exit, or a fault. The
     /// last two end the instance, or restart it if it failed and its
     /// component says so.
-    pub(super) fn serve_parent(&mut self, index: usize, label: usize, words: &[usize]) -> Answer {
+    pub fn serve_parent(&mut self, index: usize, label: usize, words: &[usize]) -> Answer {
         let first = words.first().copied().unwrap_or(0);
         let name = &self.instance(index).name;
         let (success, end) = match label {
@@ -150,16 +150,16 @@ impl Supervisor {
 
             parent::EXIT => {
                 if first == 0 {
-                    println!("init: {name} exited successfully");
+                    println!("supervisor: {name} exited successfully");
                 } else {
-                    println!("init: {name} exited with code {first}");
+                    println!("supervisor: {name} exited with code {first}");
                 }
                 (first == 0, End::Exited(first as u64))
             }
 
             fault::VM | fault::USER_EXCEPTION if words.len() >= fault::LENGTH => {
                 println!(
-                    "init: {name} faulted at pc {:#x}, address {:#x}, cause {}",
+                    "supervisor: {name} faulted at pc {:#x}, address {:#x}, cause {}",
                     words[fault::PC],
                     words[fault::ADDRESS],
                     words[fault::CAUSE]
@@ -168,7 +168,7 @@ impl Supervisor {
             }
 
             _ => {
-                println!("init: ignored a message from an instance with label {label}");
+                println!("supervisor: ignored a message from an instance with label {label}");
                 return Answer::Nothing;
             }
         };
@@ -177,10 +177,10 @@ impl Supervisor {
         match instance.on_end {
             OnEnd::Restart if !success => self.restart(index, end),
 
-            // The end of the supervisor's own composition: the boot's.
+            // The end of the supervisor's own composition, and so its own.
             OnEnd::EndComposition if instance.composed.is_none() => {
                 self.finish(index, end);
-                print::halt(!success)
+                exit(!success as usize)
             }
 
             OnEnd::Forget | OnEnd::Restart | OnEnd::EndComposition => self.finish(index, end),
@@ -198,7 +198,7 @@ impl Supervisor {
         self.stop_started_by(index);
         let mut instance = self.instances[index]
             .take()
-            .expect("init: no such instance");
+            .expect("supervisor: no such instance");
 
         let now = time();
         instance.rapid = if now - instance.started < self.parent.timer_hz {
@@ -207,13 +207,16 @@ impl Supervisor {
             0
         };
         if instance.rapid > MAX_RAPID {
-            println!("init: {} keeps failing; not restarting it", instance.name);
+            println!(
+                "supervisor: {} keeps failing; not restarting it",
+                instance.name
+            );
             self.instances[index] = Some(instance);
             self.finish(index, end);
             return;
         }
 
-        println!("init: restarting {}", instance.name);
+        println!("supervisor: restarting {}", instance.name);
         let result = instance.component.read(|component| {
             self.reset(component, &instance)?;
             self.launch(component, &instance)
@@ -221,13 +224,13 @@ impl Supervisor {
         instance.started = now;
         self.instances[index] = Some(instance);
         if let Err(error) = result {
-            println!("init: restarting instance {index} failed: {error:?}");
+            println!("supervisor: restarting instance {index} failed: {error:?}");
             self.finish(index, end);
         }
     }
 
     /// Destroy `instance`'s process and cut off the capabilities it had to
-    /// init, keeping what a new process of `component` needs: its memory
+    /// the supervisor, keeping what a new process of `component` needs: its memory
     /// (emptied), the originals of those capabilities, and its exports.
     fn reset(
         &mut self,
@@ -273,7 +276,7 @@ impl Supervisor {
 
     /// End every runtime composition instance `index` started, and forget
     /// those that ended: nobody is left to wait for them.
-    pub(super) fn stop_started_by(&mut self, index: usize) {
+    pub fn stop_started_by(&mut self, index: usize) {
         for c in 0..MAX_COMPOSED {
             let started = self.composed[c]
                 .as_ref()
@@ -285,9 +288,9 @@ impl Supervisor {
     }
 
     /// Destroy `instance`: its memory, with every object made from it, the
-    /// capabilities it had to init, and the capabilities made for it as a
+    /// capabilities it had to the supervisor, and the capabilities made for it as a
     /// client of exports.
-    pub(super) fn destroy(&mut self, instance: Instance) {
+    pub fn destroy(&mut self, instance: Instance) {
         instance.memory.end();
         for original in [instance.parent_cap, instance.api] {
             drop_original(original);

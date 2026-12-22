@@ -16,7 +16,7 @@ use sap_interfaces::supervisor_capnp::supervisor::start_params;
 use sap_interfaces::supervisor_capnp::{OnEnd, Status, component, end};
 use sap_interfaces::words;
 use sap_loader::{self as loader, Give, LAUNCH, Launch, LoadError, Parent, Slots};
-use sap_process::{MAX_BOOTSTRAP, parent, process_slot};
+use sap_process::{parent, process_slot};
 use sap_ring::as_bytes_mut;
 use sap_rt::abi::{attr, error, fault, object, rights};
 use sap_rt::cnode::SlotRef;
@@ -275,19 +275,21 @@ pub fn check_process(info: &Env) {
         (parent::EXIT, 9),
         "the peer read its bootstrap past its first page"
     );
-    let too_long = vec![0u8; MAX_BOOTSTRAP + 1];
-    let refused_long = refused(loader::load(
+    // A stack that would reach the heap; a bootstrap message would too.
+    let refused_large = refused(loader::load(
         PEER,
         &parent,
         &mut slots,
         &Launch {
-            bootstrap: &too_long,
+            stack_pages: 1 << 26,
             ..long
         },
     ));
     assert_eq!(
-        refused_long,
-        Some(LoadError::BadLaunch("bootstrap message too long"))
+        refused_large,
+        Some(LoadError::BadLaunch(
+            "too large a stack or bootstrap message"
+        ))
     );
     expect("revoke", slot(parent_untyped).revoke(), Ok(()));
     println!(
@@ -315,9 +317,6 @@ struct Component<'a> {
     exports: &'a [&'a str],
     on_end: OnEnd,
     reservation: u64,
-    /// Untyped memory from the pool instead of an account, which the API
-    /// refuses.
-    untyped: bool,
 }
 
 impl<'a> Component<'a> {
@@ -330,7 +329,6 @@ impl<'a> Component<'a> {
             exports: &[],
             on_end: OnEnd::Forget,
             reservation: 2 << 20,
-            untyped: false,
         }
     }
 }
@@ -346,14 +344,10 @@ fn fill(mut c: component::Builder, component: &Component) {
         exports.reborrow().get(i as u32).set_name(name);
     }
     let mut limits = c.reborrow().init_limits();
-    if component.untyped {
-        limits.reborrow().init_memory().init_untyped().set_bits(20);
-    } else {
-        let mut terms = limits.reborrow().init_memory().init_account();
-        terms.set_reservation(component.reservation);
-        terms.set_limit(component.reservation.max(2 << 20));
-        terms.set_process_bits(20);
-    }
+    let mut terms = limits.reborrow().init_memory();
+    terms.set_reservation(component.reservation);
+    terms.set_limit(component.reservation.max(2 << 20));
+    terms.set_process_bits(20);
     limits.set_priority(255);
     limits.set_cnode_bits(6);
     limits.set_stack_pages(4);
@@ -619,7 +613,7 @@ pub fn check_compose(info: &Env) {
     );
 }
 
-/// The Supervisor interface: start `peer` from init's boot pack, paid from check's
+/// The Supervisor interface: start `peer` by its hash, paid from check's
 /// account; hear how it ended (an exit code, a fault, a stop) and see the
 /// memory come back; each kind of route; restart behind an export of its
 /// own; and the refusals.
@@ -799,17 +793,6 @@ pub fn check_instances(info: &Env) {
         ),
         bad,
         "an export it doesn't declare"
-    );
-    assert_eq!(
-        refused(
-            &Component {
-                untyped: true,
-                ..base
-            },
-            &[]
-        ),
-        bad,
-        "untyped memory"
     );
     assert_eq!(
         refused(
