@@ -1,6 +1,7 @@
-//! The memory an instance is made from, all of it: a memory account of the
-//! instance's own (`interfaces/system/memory.capnp`), a child of the
-//! supervisor's or of a caller's that pays. Ending the instance is ending
+//! The memory an instance is made from, and all it may use: a memory account
+//! of the instance's own (`interfaces/system/memory.capnp`), a child of the
+//! supervisor's or of a caller's that pays. What the supervisor needs to run
+//! it is on another (`crate::overhead`). Ending the instance is ending
 //! its account, which deletes every kernel object made from its memory.
 
 use sap_interfaces::component_capnp::limits;
@@ -14,8 +15,9 @@ use crate::supervisor::StartError;
 pub struct Memory {
     /// The account, which the instance gets a copy of.
     pub account: usize,
-    /// Its control, to empty it and end it.
-    control: usize,
+    /// Its control, to empty it and end it, and for the overheads of the
+    /// components the instance starts.
+    pub control: usize,
     /// The untyped memory from it that the instance's process is built
     /// from.
     pub process: usize,

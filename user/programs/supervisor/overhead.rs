@@ -1,0 +1,209 @@
+//! What it costs the supervisor to run a component, on an account of its own:
+//! the component's *overhead*. Whoever starts the component pays for it, on
+//! top of the limits its description gives, which are the program's alone
+//! (`crate::memory`): the program can neither use this memory nor take it
+//! back, and what it may use doesn't depend on what the supervisor needs.
+//!
+//! It pays for:
+//!
+//! - the CNode with the capabilities to the objects of the component's process,
+//! - the endpoints of its exports and the notification its clients signal,
+//! - the channels it opens, as a client (`crate::channels`).
+//!
+//! It is there from when the component is added until it is gone for good, and
+//! after that while a server still uses a channel the component opened. Then
+//! it holds only that. If the component that started this one is gone too, its
+//! account has moved up to whoever started that
+//! (`AccountControl.child` in `interfaces/system/memory.capnp`).
+//!
+//! What the supervisor writes down about a component, its description and
+//! names, is in the supervisor's own memory, and is limited instead
+//! (`MAX_MEMBERS`).
+//! TODO: cut off a server that never lets go of a channel, once the kernel has
+//! timeouts: until then it keeps the memory of a client that is gone.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use sap_process::process_slot;
+use sap_rt::abi::object;
+use sap_rt::cnode::SlotRef;
+use sap_rt::{account, slots};
+
+use crate::channels;
+use crate::objects::{drop_slot, new_object, new_slot, slot};
+use crate::supervisor::{StartError, Supervisor};
+
+/// log2 of how many objects a component's process may have.
+const PROCESS_OBJECTS_BITS: usize = 8;
+pub const PROCESS_OBJECTS: usize = 1 << PROCESS_OBJECTS_BITS;
+
+/// log2 of the memory for what every component costs: the CNode takes half,
+/// and its endpoints and notification fit the rest.
+const FIXED_BITS: u8 = 15;
+
+/// How many channels a component may have open as a client, at most. They
+/// aren't reserved: without one, calls go through the kernel.
+const CHANNELS: u64 = 4;
+
+/// A component's overhead account, and what is made from it. Capabilities are
+/// named by their slots.
+pub struct Overhead {
+    /// Its number, by which the component's channels name it.
+    pub id: usize,
+    /// The component's full name, while it is there.
+    component: Option<String>,
+    /// The account, and its control.
+    pub account: usize,
+    control: usize,
+    /// The memory for what every component costs, while it is there: its id
+    /// and slot.
+    fixed: Option<(u64, usize)>,
+    /// Holds the capabilities to the objects of the component's process.
+    process_objects: usize,
+    /// The endpoints of its exports, and its notification.
+    endpoints: Vec<usize>,
+}
+
+impl Overhead {
+    /// An account for the overhead of `component`, a child of the account
+    /// whose control is in slot `payer`, or of the supervisor's own.
+    fn new(id: usize, component: &str, payer: Option<usize>) -> Result<Overhead, StartError> {
+        // The account's own capability, then its control's.
+        let caps = slots::alloc_range(2).ok_or(StartError::Full)?;
+        let fixed = 1 << FIXED_BITS;
+        let limit = fixed + (CHANNELS << channels::CHUNK_BITS);
+        let made = match payer {
+            Some(payer) => {
+                account::child_by_control(payer, fixed, limit, process_slot::CNODE, caps)
+            }
+            None => account::child(
+                process_slot::ACCOUNT,
+                fixed,
+                limit,
+                process_slot::CNODE,
+                caps,
+            ),
+        };
+        if made.is_err() {
+            slots::free_range(caps, 2);
+            return Err(StartError::OverLimit);
+        }
+
+        let mut overhead = Overhead {
+            id,
+            component: Some(component.into()),
+            account: caps,
+            control: caps + 1,
+            fixed: None,
+            process_objects: 0,
+            endpoints: Vec::new(),
+        };
+        if let Err(error) = overhead.make_fixed() {
+            overhead.end();
+            return Err(error);
+        }
+        Ok(overhead)
+    }
+
+    /// Take the memory for what every component costs, and make the CNode.
+    fn make_fixed(&mut self) -> Result<(), StartError> {
+        let memory = new_slot()?;
+        let chunk = account::allocate(self.account, FIXED_BITS, process_slot::CNODE, memory);
+        let Ok(chunk) = chunk else {
+            slots::free(memory);
+            return Err(StartError::OverLimit);
+        };
+        self.fixed = Some((chunk.id, memory));
+        self.process_objects = new_object(memory, object::CNODE, PROCESS_OBJECTS_BITS)?;
+        Ok(())
+    }
+
+    /// Make an endpoint or a notification from it, which goes with the
+    /// component.
+    pub fn make(&mut self, object_type: usize) -> Result<usize, StartError> {
+        let (_, memory) = self.fixed.ok_or(StartError::OverLimit)?;
+        let made = new_object(memory, object_type, 0)?;
+        self.endpoints.push(made);
+        Ok(made)
+    }
+
+    /// Slot `index` of the CNode for the process's objects.
+    pub fn process_object(&self, index: usize) -> SlotRef {
+        SlotRef {
+            root: self.process_objects,
+            index,
+            depth: PROCESS_OBJECTS_BITS,
+        }
+    }
+
+    /// The component is gone for good: free everything but its channels.
+    fn end_component(&mut self) {
+        self.component = None;
+        if let Some((id, memory)) = self.fixed.take() {
+            let _ = account::release(self.account, id);
+            drop_slot(memory);
+        }
+        for endpoint in self.endpoints.drain(..) {
+            drop_slot(endpoint);
+        }
+        if self.process_objects != 0 {
+            drop_slot(self.process_objects);
+            self.process_objects = 0;
+        }
+    }
+
+    /// End the account.
+    fn end(&mut self) {
+        self.end_component();
+        let _ = account::destroy(self.control);
+        for cap in [self.account, self.control] {
+            let _ = slot(cap).delete();
+        }
+        slots::free_range(self.account, 2);
+    }
+}
+
+impl Supervisor {
+    /// Make the overhead account of `component`, by its full name: a child of
+    /// the account whose control is in slot `payer`, or of the supervisor's.
+    pub fn new_overhead(
+        &mut self,
+        component: &str,
+        payer: Option<usize>,
+    ) -> Result<(), StartError> {
+        let overhead = Overhead::new(self.next_overhead, component, payer)?;
+        self.next_overhead += 1;
+        self.overheads.push(overhead);
+        Ok(())
+    }
+
+    /// The overhead of `component`, which was added and isn't gone.
+    pub fn overhead(&mut self, component: &str) -> Result<&mut Overhead, StartError> {
+        let mut overheads = self.overheads.iter_mut();
+        overheads
+            .find(|overhead| overhead.component.as_deref() == Some(component))
+            .ok_or(StartError::BadComponent)
+    }
+
+    /// `component` is gone for good, with its exports.
+    pub fn end_overhead(&mut self, component: &str) {
+        if let Ok(overhead) = self.overhead(component) {
+            overhead.end_component();
+        }
+        self.free_overheads();
+    }
+
+    /// End the overhead accounts nothing uses any more.
+    pub fn free_overheads(&mut self) {
+        let channels = &self.channels;
+        self.overheads.retain_mut(|overhead| {
+            let is_used = overhead.component.is_some()
+                || channels.iter().any(|channel| channel.payer == overhead.id);
+            if !is_used {
+                overhead.end();
+            }
+            is_used
+        });
+    }
+}

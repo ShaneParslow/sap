@@ -5,13 +5,12 @@
 //! (`parent::OPEN_CHANNEL`), then calls the server, which sees a client it
 //! has no channel for and asks for its own end (`parent::ACCEPT_CHANNEL`).
 //!
-//! The supervisor keeps the memory of a channel, and frees it once neither
-//! end uses it any more: were it the client's, the client's end would take
-//! the pages from under the server. An end is done when its process says so
+//! The client pays for a channel, from its overhead (`crate::overhead`), but
+//! only the supervisor can free it, once neither end uses it any more: were
+//! it the client's to free, the client could take the pages from under the
+//! server, and its end would. An end is done when its process says so
 //! (`parent::CLOSE_CHANNEL`) or is gone; the other then hears of it, by the
 //! signal `HANG_UP`.
-//! TODO: charge a channel to its client; until then `MAX_CHANNELS` is what
-//! keeps one client from taking all the supervisor's memory.
 
 use alloc::string::String;
 use alloc::vec;
@@ -28,11 +27,11 @@ use sap_rt::{account, notification, slots, untyped};
 use crate::objects::{drop_slot, slot};
 use crate::supervisor::{Answer, Supervisor};
 
-/// How many channels there are at once, at most.
-const MAX_CHANNELS: usize = 16;
+/// How many channels there are at once, at most: as many as there are slots for.
+const MAX_CHANNELS: usize = 64;
 
 /// log2 of the memory of one: its pages, two CNodes and a notification.
-const CHUNK_BITS: u8 = 16;
+pub const CHUNK_BITS: u8 = 16;
 
 /// What the supervisor keeps of a channel, as places among `Channel::slots`:
 /// the pages of the client's ring to the server, then of the server's to the
@@ -75,7 +74,9 @@ pub struct Channel {
     /// is gone, different for each channel of a server.
     notification: usize,
     hang_up: usize,
-    /// The memory it is made from, by its id and slot.
+    /// The number of the overhead that pays for it, its client's, and the
+    /// memory it is made from, by its id and slot.
+    pub payer: usize,
     chunk: (u64, usize),
     /// The first of its `SLOTS` slots.
     slots: usize,
@@ -137,15 +138,15 @@ impl Channel {
         slot(first + channel::PUT_INTO).copy_from(slot(self.slots + put_into), rights::WRITE)
     }
 
-    /// Give its memory and slots back.
-    fn free(&self) {
+    /// Give its slots back, and its memory to `account`, the overhead's.
+    fn free(&self, account: usize) {
         // Its signals, unlike the rest, aren't all made from its memory.
         for at in self.slots..self.slots + SLOTS {
             let _ = slot(at).delete();
         }
         slots::free_range(self.slots, SLOTS);
         let (id, chunk) = self.chunk;
-        let _ = account::release(process_slot::ACCOUNT, id);
+        let _ = account::release(account, id);
         drop_slot(chunk);
     }
 }
@@ -220,8 +221,8 @@ impl Supervisor {
     }
 
     /// A channel from component `client`, which calls with `badge`, to
-    /// `server`, which waits on `notification`; none if the memory or slots
-    /// for one are missing.
+    /// `server`, which waits on `notification`; none if the client has as many
+    /// as it may, or memory or slots are missing.
     fn new_channel(
         &mut self,
         badge: usize,
@@ -237,20 +238,18 @@ impl Supervisor {
                 let is_its = channel.server == server && channel.server_open;
                 used | if is_its { channel.hang_up } else { 0 }
             });
-        let hang_up = 1 << used.trailing_ones();
+        // None if the server's notification has no bit left.
+        let hang_up = 1usize.checked_shl(used.trailing_ones())?;
 
+        let overhead = self.overhead(&client).ok()?;
+        let (payer, account) = (overhead.id, overhead.account);
         let first = slots::alloc_range(SLOTS)?;
         let Some(chunk) = slots::alloc() else {
             slots::free_range(first, SLOTS);
             return None;
         };
-        let page = account::allocate(
-            process_slot::ACCOUNT,
-            CHUNK_BITS,
-            process_slot::CNODE,
-            chunk,
-        );
-        let Ok(page) = page else {
+        let memory = account::allocate(account, CHUNK_BITS, process_slot::CNODE, chunk);
+        let Ok(memory) = memory else {
             slots::free_range(first, SLOTS);
             slots::free(chunk);
             return None;
@@ -266,11 +265,12 @@ impl Supervisor {
             accepted: false,
             notification,
             hang_up,
-            chunk: (page.id, chunk),
+            payer,
+            chunk: (memory.id, chunk),
             slots: first,
         };
         if make_objects(chunk, first, notification, hang_up).is_err() {
-            channel.free();
+            channel.free(account);
             return None;
         }
         self.next_channel += 1;
@@ -348,14 +348,18 @@ impl Supervisor {
         self.free_channels();
     }
 
-    /// Free the channels neither end uses.
+    /// Free the channels neither end uses, and with the last one of a client
+    /// that is gone, its overhead.
     fn free_channels(&mut self) {
+        let overheads = &self.overheads;
         self.channels.retain(|channel| {
             let is_used = channel.client_open || channel.server_open;
-            if !is_used {
-                channel.free();
+            let payer = overheads.iter().find(|o| o.id == channel.payer);
+            if !is_used && let Some(payer) = payer {
+                channel.free(payer.account);
             }
             is_used
         });
+        self.free_overheads();
     }
 }

@@ -1,10 +1,11 @@
 //! Exports, the endpoints components serve, and their clients.
 //!
-//! The supervisor owns the exports: it makes each one's endpoint before the
-//! component starts, so clients can be given capabilities to it at once,
-//! and it outlives the component's instances. The server gets the receive
-//! side. Each client gets a capability with a badge of its own, and the
-//! server asks which component a badge stands for (`parent::CLIENT`).
+//! The supervisor owns the exports: it makes each one's endpoint, from the
+//! component's overhead (`crate::overhead`), before the component starts, so
+//! clients can be given capabilities to it at once, and it outlives the
+//! component's instances. The server gets the receive side. Each client gets a
+//! capability with a badge of its own, and the server asks which component a
+//! badge stands for (`parent::CLIENT`).
 
 use alloc::string::String;
 use alloc::vec;
@@ -12,12 +13,11 @@ use alloc::vec::Vec;
 
 use sap_interfaces::component_capnp::export;
 use sap_interfaces::supervisor_capnp::component;
-use sap_process::{parent, process_slot};
+use sap_process::parent;
 use sap_rt::abi::object;
-use sap_rt::{account, slots};
 
 use crate::message::text;
-use crate::objects::{new_badged, new_object, new_slot};
+use crate::objects::new_badged;
 use crate::supervisor::{Answer, CLIENT_RIGHTS, StartError, Supervisor};
 
 /// An endpoint a component serves.
@@ -68,6 +68,12 @@ impl Supervisor {
             .position(|e| e.endpoint != 0 && e.component == component && e.name == name)
     }
 
+    /// Whether `component` has any export left.
+    pub fn has_exports(&self, component: &str) -> bool {
+        let mut exports = self.exports.iter();
+        exports.any(|export| export.endpoint != 0 && export.component == component)
+    }
+
     /// Record that `endpoint` is `component`'s export described by `export`,
     /// and `notification` what its clients' channels signal, in the place of
     /// one that is gone if there is any.
@@ -92,35 +98,10 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Make the endpoints of the exports of `component`, one of the
-    /// supervisor's own composition, from the supervisor's own memory.
-    pub fn make_exports(&mut self, component: component::Reader) -> Result<(), StartError> {
-        let owner = text(component.get_name())?;
-        let exports = component.get_exports()?;
-        check_names_differ(exports)?;
-        for export in exports {
-            if self.export(owner, text(export.get_name())?).is_some() {
-                return Err(StartError::BadComponent);
-            }
-        }
-
-        if exports.is_empty() {
-            return Ok(());
-        }
-        let notification = new_object(self.parent.untyped, object::NOTIFICATION, 0)?;
-        for export in exports {
-            let endpoint = new_object(self.parent.untyped, object::ENDPOINT, 0)?;
-            self.add_export(owner, export, endpoint, notification)?;
-        }
-        Ok(())
-    }
-
-    /// Make the endpoints of the exports of `component`, the member of
-    /// runtime composition `c` with full name `name`, from the memory of the
-    /// composition's caller.
-    pub fn make_member_exports(
+    /// Make the endpoints of the exports of `component`, named `name` in full,
+    /// from the memory of its overhead.
+    pub fn make_exports(
         &mut self,
-        c: usize,
         name: &str,
         component: component::Reader,
     ) -> Result<(), StartError> {
@@ -130,34 +111,12 @@ impl Supervisor {
             return Ok(());
         }
 
-        let chunk = self.endpoints_chunk(c)?;
-        let notification = new_object(chunk, object::NOTIFICATION, 0)?;
-        self.composed_mut(c).endpoints.push(notification);
+        let notification = self.overhead(name)?.make(object::NOTIFICATION)?;
         for export in exports {
-            let endpoint = new_object(chunk, object::ENDPOINT, 0)?;
-            self.composed_mut(c).endpoints.push(endpoint);
+            let endpoint = self.overhead(name)?.make(object::ENDPOINT)?;
             self.add_export(name, export, endpoint, notification)?;
         }
         Ok(())
-    }
-
-    /// The untyped memory the endpoints and notifications of composition `c`'s
-    /// members are made from: one page of its caller's account for them all,
-    /// allocated the first time.
-    fn endpoints_chunk(&mut self, c: usize) -> Result<usize, StartError> {
-        if let Some((_, chunk)) = self.composed(c).chunk {
-            return Ok(chunk);
-        }
-
-        let chunk = new_slot()?;
-        let payer = self.instance(self.composed(c).caller).memory.account;
-        let page = account::allocate(payer, 12, process_slot::CNODE, chunk);
-        let Ok(page) = page else {
-            slots::free(chunk);
-            return Err(StartError::OverLimit);
-        };
-        self.composed_mut(c).chunk = Some((page.id, chunk));
-        Ok(chunk)
     }
 
     /// A capability to call export `export` (by index) with a badge of its
@@ -180,8 +139,8 @@ impl Supervisor {
         Ok((cap, client))
     }
 
-    /// Forget the exports of `components`, whose endpoints are about to be
-    /// deleted, and with them every capability to them. The others keep their
+    /// `components` are gone for good: forget their exports, delete the
+    /// endpoints, and with them every capability to them. The others keep their
     /// places in the table, since clients name exports by index; the places
     /// of those gone, which have no clients left, are used again.
     pub fn forget_exports(&mut self, components: &[String]) {
@@ -196,6 +155,9 @@ impl Supervisor {
         let exports = &self.exports;
         self.clients
             .retain(|client| exports[client.export].endpoint != 0);
+        for component in components {
+            self.end_overhead(component);
+        }
     }
 
     /// Answer instance `index`'s question which component `badge` stands

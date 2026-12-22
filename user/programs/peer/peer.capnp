@@ -51,6 +51,16 @@ struct PeerBootstrap $Component.program("peer")
     # write there, and fault while the log has yet to answer. Without a
     # channel it exits instead.
     openAndCrash @21 :Void;
+    # As a component: accept the channels its clients open on `endpoint`, its
+    # export, and let go of none until any other call, which it fails at.
+    keepChannels @22 :Void;
+    # As a component: open a channel to the server `endpoint` calls, and exit
+    # with it open. Exits with 1 if it gets none.
+    openAndExit @23 :Void;
+    # As a component whose `endpoint` is the Supervisor interface: start what
+    # this describes, the words of a call to `Supervisor.start`, wait for it to
+    # end, and exit.
+    startAndExit @24 :Data;
   }
 
   # For the channel modes: two rings of `dataPages` data pages each, this

@@ -2,17 +2,27 @@
 //! check, as a client, opens them to a `peer` the supervisor runs, and to the
 //! log; and what happens to them when either end's process is gone.
 
+use capnp::message::{Builder, SingleSegmentAllocator};
 use sap_interfaces::rpc::{calls, log};
 use sap_interfaces::supervisor_capnp::OnEnd;
+use sap_interfaces::words;
 use sap_process::process_slot;
+use sap_ring::as_bytes_mut;
 use sap_rpc::{Connection, Error, Give, MAX_CAPABILITIES, Object, Stash, Window};
 use sap_rt::abi::fault;
+use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::channels::{self, Room};
+use sap_rt::sys::yield_now;
 use sap_rt::{account, println, slots};
 
 use super::slot;
 use crate::Env;
-use crate::processes::{Component, Ended, Mode, To, peer_bootstrap, start, stop, wait};
+use crate::accounts::used_and_unreserved;
+use crate::components::peer_capnp::peer_bootstrap;
+use crate::processes::{
+    Component, Ended, Mode, To, add, compose, crash, enact, peer_bootstrap, start, start_call,
+    stop, wait,
+};
 
 /// Where check maps its ends.
 const ROOM: usize = 0x3c_0000_0000;
@@ -41,15 +51,160 @@ pub fn check_opened(info: &Env) {
     check_server(info, &room, window);
 
     drop(room);
-    assert_eq!(used(), before, "the memory comes back");
+    wait_until_used(info, before);
     let is_empty = |index| slot(index).identify().is_err();
     assert!((first..first + count).all(is_empty), "nothing is left");
     slots::free_range(first, count);
+
+    check_limit(info);
+    check_kept_channel(info);
+    check_orphaned_channel(info);
     println!(
         "the supervisor makes channels between clients and servers, one for each client; each end \
          hears when the other is gone, a restarted server takes new ones, and nothing is left of \
          them"
     );
+}
+
+/// Wait until check's account has `expected` bytes in use: a server lets go of
+/// a client that is gone in its own time.
+fn wait_until_used(info: &Env, expected: u64) {
+    const TRIES: usize = 100_000;
+    let used = || account::usage(info.account).expect("check's account").used;
+    for _ in 0..TRIES {
+        if used() == expected {
+            return;
+        }
+        yield_now();
+    }
+    assert_eq!(used(), expected, "the memory in use");
+}
+
+/// A client has at most `CHANNELS` channels open, each to another server; the
+/// next is refused until one is done with.
+fn check_limit(info: &Env) {
+    const CHANNELS: usize = 4;
+    let (bootstrap, len) = peer_bootstrap(Mode::ServeOpened, 0);
+    let names = ["server0", "server1", "server2", "server3", "server4"];
+    let servers = names.map(|name| {
+        let serves = Component {
+            routes: &[To::Serve("calls")],
+            exports: &["calls"],
+            reservation: 0,
+            ..Component::new(name, &info.peer_hash, &bootstrap[..len])
+        };
+        start(info, &serves, &[]).expect("start")
+    });
+
+    let first = slots::alloc_range(Room::slots(CHANNELS + 1)).expect("slots");
+    let room = Room::new(first, ROOM, CHANNELS + 1).expect("room for channels");
+    let last = servers[CHANNELS].1;
+    let mut buffers = [[0; 8]; CHANNELS];
+    let mut places = 0..CHANNELS;
+    let mut channels = buffers.each_mut().map(|buffer| {
+        let place = places.next().expect("a place for each");
+        let channel = room.open(place, servers[place].1, buffer);
+        Some(channel.expect("as many as it may"))
+    });
+    let refused = room.open(CHANNELS, last, &mut [0; 8]).map(drop);
+    assert_eq!(refused, Err(channels::Error::Refused), "one too many");
+
+    // The memory is there again once the server lets go of its end, too.
+    channels[0] = None;
+    let mut opened = Err(channels::Error::Refused);
+    while opened.is_err() {
+        yield_now();
+        opened = room.open(CHANNELS, last, &mut [0; 8]).map(drop);
+    }
+
+    drop(channels);
+    drop(room);
+    slots::free_range(first, Room::slots(CHANNELS + 1));
+    for (handle, _) in servers {
+        stop(handle);
+        assert_eq!(wait(handle), Ok(Ended::Stopped));
+        slots::free_range(handle, 2);
+    }
+}
+
+/// What the supervisor takes for a channel.
+const CHANNEL: u64 = 64 << 10;
+
+/// A client that ends, and then the component that started it, while the
+/// server keeps the channel: all their memory comes back but the channel, which
+/// whoever started the second pays for from then on, until the server is gone.
+fn check_orphaned_channel(info: &Env) {
+    let before @ (used_before, _) = used_and_unreserved(info);
+    let (bootstrap, len) = peer_bootstrap(Mode::OpenAndExit, 0);
+    let client = Component {
+        routes: &[To::Client("keeper", "service")],
+        reservation: 0,
+        ..Component::new("client", &info.peer_hash, &bootstrap[..len])
+    };
+    let (call, call_len) = start_call(&client);
+
+    let mut scratch = [0u64; MAX_MESSAGE_LENGTH];
+    let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
+    let mut message = Builder::new(&mut allocator);
+    let mut bootstrap = message.init_root::<peer_bootstrap::Builder>();
+    bootstrap.set_endpoint(0);
+    let mut mode = bootstrap.init_mode();
+    mode.set_start_and_exit(words::bytes(&call[..call_len]));
+    let starter = Component {
+        routes: &[To::Supervisor, To::Client("keeper", "service")],
+        reservation: 3 << 20,
+        ..Component::new(
+            "starter",
+            &info.peer_hash,
+            message.get_segments_for_output()[0],
+        )
+    };
+
+    let (handle, _) = start(info, &starter, &[]).expect("start");
+    assert_eq!(wait(handle), Ok(Ended::Exited(0)), "it had a channel");
+    slots::free(handle);
+    let used = account::usage(info.account).expect("check's account").used;
+    assert_eq!(used, used_before + CHANNEL, "the channel outlives both");
+
+    // The server fails, and with it its end goes.
+    assert!(crash(info.keeper).is_err(), "it answers nothing");
+    wait_until_used(info, used_before);
+    assert_eq!(used_and_unreserved(info), before, "no account is left");
+}
+
+/// A client that ends while its server keeps the channel: the client's memory
+/// comes back, and the channel stays, still paid for by whoever started the
+/// client, until the server is gone.
+fn check_kept_channel(info: &Env) {
+    /// What the supervisor needs for any component, the memory a peer is built
+    /// from, and what the server takes for its reply object.
+    const FIXED: u64 = 32 << 10;
+    const PEER: u64 = 1 << 20;
+    const PAGE: u64 = 4 << 10;
+
+    let used = || account::usage(info.account).expect("check's account").used;
+    let before_all @ (before, _) = used_and_unreserved(info);
+    let (keeps, keeps_len) = peer_bootstrap(Mode::KeepChannels, 0);
+    let (leaves, leaves_len) = peer_bootstrap(Mode::OpenAndExit, 0);
+    let server = Component {
+        routes: &[To::Serve("calls")],
+        exports: &["calls"],
+        ..Component::new("keeps", &info.peer_hash, &keeps[..keeps_len])
+    };
+    let client = Component {
+        routes: &[To::Client("keeps", "calls")],
+        ..Component::new("leaves", &info.peer_hash, &leaves[..leaves_len])
+    };
+
+    let (cap, handle) = compose(info, &[]).expect("compose");
+    assert_eq!((add(cap, &server), add(cap, &client)), (0, 0), "add");
+    assert_eq!(used(), before + 2 * FIXED, "what they cost, not started");
+    assert_eq!(enact(cap), 0, "enact");
+    wait_until_used(info, before + PEER + PAGE + 2 * FIXED + CHANNEL);
+    stop(handle);
+    assert_eq!(wait(handle), Ok(Ended::Stopped));
+    let after = used_and_unreserved(info);
+    assert_eq!(after, before_all, "nothing is left without the server");
 }
 
 /// Clients of the log that fault with a channel open leave neither the log

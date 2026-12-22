@@ -8,7 +8,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use sap_interfaces::rpc;
-use sap_interfaces::supervisor_capnp::{Status, composition};
+use sap_interfaces::supervisor_capnp::{Status, component, composition};
 use sap_loader::Parent;
 use sap_process::parent;
 use sap_rt::abi::message::MAX_EXTRA_CAPS;
@@ -21,8 +21,9 @@ use crate::compose::Scope;
 use crate::composed::Composed;
 use crate::exports::{Client, Export};
 use crate::instance::Instance;
-use crate::message::Kept;
+use crate::message::{Kept, text};
 use crate::objects::{new_object, slot};
+use crate::overhead::{Overhead, PROCESS_OBJECTS};
 use crate::programs::Programs;
 
 /// Badges on an instance's capabilities, each plus the instance's index: its
@@ -46,10 +47,6 @@ pub const MAX_COMPOSED: usize = 16;
 /// How many members the runtime compositions have in all, started or not.
 pub const MAX_MEMBERS: usize = 32;
 const _: () = assert!(MAX_INSTANCES <= BADGE_INDEX + 1 && MAX_COMPOSED <= BADGE_INDEX + 1);
-
-/// Slots in the supervisor's CNode for each instance's objects, while the
-/// loader builds it.
-pub const OBJECT_SLOTS: usize = 256;
 
 /// The rights of a client's capability to an export: call, and pass
 /// capabilities both ways.
@@ -115,6 +112,9 @@ pub struct Supervisor {
     /// What the loader needs of the supervisor to build processes; its
     /// untyped memory is what the supervisor's own objects are made from.
     pub parent: Parent,
+    /// The first of the `PROCESS_OBJECTS` slots a process is loaded in, empty
+    /// otherwise.
+    pub loading: usize,
     /// The programs it can start.
     pub programs: Programs,
 
@@ -129,6 +129,10 @@ pub struct Supervisor {
     /// The badge the next client gets: from `ROUTE_BADGES` up, so neither
     /// unbadged calls nor capabilities a server mints are anybody's route.
     pub next_badge: usize,
+    /// The overhead accounts of the components added, and of those gone that
+    /// left a channel; and the next one's number.
+    pub overheads: Vec<Overhead>,
+    pub next_overhead: usize,
     /// The channels between clients and servers, and the next one's number.
     pub channels: Vec<Channel>,
     pub next_channel: usize,
@@ -154,17 +158,21 @@ impl Supervisor {
             slots::alloc_range(MAX_EXTRA_CAPS).expect("supervisor: slots for the receive window");
         let outgoing =
             slots::alloc_range(MAX_EXTRA_CAPS).expect("supervisor: slots for what it gives");
+        let loading = slots::alloc_range(PROCESS_OBJECTS).expect("supervisor: slots to load in");
         Self {
             endpoint,
             window,
             outgoing,
             parent,
+            loading,
             programs,
             held: Vec::new(),
             grants: Vec::new(),
             exports: Vec::new(),
             clients: Vec::new(),
             next_badge: parent::ROUTE_BADGES,
+            overheads: Vec::new(),
+            next_overhead: 1,
             channels: Vec::new(),
             next_channel: 1,
             instances: (0..MAX_INSTANCES).map(|_| None).collect(),
@@ -201,13 +209,24 @@ impl Supervisor {
     pub fn enact(&mut self, composition: composition::Reader) -> Result<(), StartError> {
         let components = composition.get_components()?;
         for component in components {
-            self.make_exports(component)?;
+            self.add_own(component)?;
         }
 
         for component in components {
             self.start(component)?;
         }
         Ok(())
+    }
+
+    /// Take `component` into the supervisor's own composition, which pays for
+    /// its overhead, and make its exports.
+    pub fn add_own(&mut self, component: component::Reader) -> Result<(), StartError> {
+        let name = text(component.get_name())?;
+        if self.overhead(name).is_ok() {
+            return Err(StartError::BadComponent);
+        }
+        self.new_overhead(name, None)?;
+        self.make_exports(name, component)
     }
 
     /// Handle a message that arrived on the supervisor's endpoint with `badge`:

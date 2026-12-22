@@ -13,14 +13,13 @@ use sap_interfaces::supervisor_capnp::{OnEnd, component, route};
 use sap_process::{parent, process_slot};
 use sap_rt::abi::fault;
 use sap_rt::sys::time;
-use sap_rt::{exit, println, slots};
+use sap_rt::{exit, println};
 
 use crate::memory::Memory;
 use crate::message::{Kept, text};
 use crate::objects::{drop_original, new_badged, slot};
 use crate::supervisor::{
-    API_BADGE, Answer, CLIENT_RIGHTS, INSTANCE_BADGE, MAX_COMPOSED, OBJECT_SLOTS, StartError,
-    Supervisor,
+    API_BADGE, Answer, CLIENT_RIGHTS, INSTANCE_BADGE, MAX_COMPOSED, StartError, Supervisor,
 };
 
 /// How many times in a row an instance may fail within a second of
@@ -35,9 +34,6 @@ pub struct Instance {
     /// Its component, kept to start it again.
     pub component: Kept,
     pub memory: Memory,
-    /// The first of its `OBJECT_SLOTS` slots, for the objects the loader
-    /// makes.
-    pub objects: usize,
     /// The originals of its parent capability, also its fault handler, and
     /// of its capability to the Supervisor interface.
     pub parent_cap: usize,
@@ -120,13 +116,9 @@ impl Supervisor {
         // It gives capabilities in some calls on both, and gets some back.
         let parent_cap = new_badged(self.endpoint, CLIENT_RIGHTS, INSTANCE_BADGE + index);
         let api = new_badged(self.endpoint, CLIENT_RIGHTS, API_BADGE + index);
-        let objects = slots::alloc_range(OBJECT_SLOTS);
-        let (Ok(parent_cap), Ok(api), Some(objects)) = (parent_cap, api, objects) else {
+        let (Ok(parent_cap), Ok(api)) = (parent_cap, api) else {
             for cap in [parent_cap, api].into_iter().flatten() {
                 drop_original(cap);
-            }
-            if let Some(objects) = objects {
-                slots::free_range(objects, OBJECT_SLOTS);
             }
             memory.end();
             return Err(StartError::Full);
@@ -136,7 +128,6 @@ impl Supervisor {
             name,
             component: kept,
             memory,
-            objects,
             parent_cap,
             api,
             on_end,
@@ -268,9 +259,6 @@ impl Supervisor {
         for original in [instance.parent_cap, instance.api] {
             let _ = slot(original).revoke();
         }
-        for object in instance.objects..instance.objects + OBJECT_SLOTS {
-            let _ = slot(object).delete();
-        }
         self.clients.retain(|c| c.component != instance.name);
         Ok(())
     }
@@ -287,9 +275,14 @@ impl Supervisor {
         self.close_channels_of(&instance.name, false);
         let composed = instance.composed;
         let ends_composition = instance.on_end == OnEnd::EndComposition;
+        let name = instance.name.clone();
         self.destroy(instance);
 
+        // A member stays one, with its exports, until its composition ends.
         let Some(c) = composed else {
+            if !self.has_exports(&name) {
+                self.end_overhead(&name);
+            }
             return;
         };
         let mut others = self.instances.iter().flatten();
@@ -323,7 +316,6 @@ impl Supervisor {
         for original in [instance.parent_cap, instance.api] {
             drop_original(original);
         }
-        slots::free_range(instance.objects, OBJECT_SLOTS);
         self.clients.retain(|c| c.component != instance.name);
     }
 }

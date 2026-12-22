@@ -17,6 +17,7 @@ use sap_rt::abi::object;
 use sap_rt::cnode::SlotRef;
 use sap_rt::{account, endpoint, println, slots, untyped};
 
+use crate::accounts::used_and_unreserved;
 use crate::processes::{
     Component, Ended, Mode, To, add, compose, enact, fill, peer_bootstrap, start, stop, wait,
 };
@@ -28,18 +29,20 @@ const MANY: usize = 100;
 
 /// Try them all.
 pub fn check_attacks(info: &Env) {
-    let used = || account::usage(info.account).expect("check's account").used;
-    let before = used();
+    let before = used_and_unreserved(info);
 
     pass_own_endpoint(info);
     take_back_endpoints(info);
     start_many(info);
     add_many(info);
-    send_shared_lists(info);
+    // The first is small enough to read, but too large to keep.
+    send_shared_lists(info, 2);
+    send_shared_lists(info, 6);
 
     let (_, handle) = compose(info, &[]).expect("the supervisor still composes");
     end(handle);
-    assert_eq!(used(), before, "the attacks cost nothing afterwards");
+    let after = used_and_unreserved(info);
+    assert_eq!(after, before, "the attacks cost nothing afterwards");
     println!("a component that starts others can't stop the supervisor or the resolver");
 }
 
@@ -87,8 +90,10 @@ fn take_back_endpoints(info: &Env) {
         exports: &["service"],
         ..Component::new("server", &info.peer_hash, &bootstrap[..length])
     };
+    let (bootstrap, length) = peer_bootstrap(Mode::Exit(0), 0);
     let client = Component {
         routes: &[To::Client("server", "service")],
+        on_end: OnEnd::EndComposition,
         ..Component::new("client", &info.peer_hash, &bootstrap[..length])
     };
     let (cap, handle) = compose(info, &[]).expect("compose");
@@ -98,17 +103,20 @@ fn take_back_endpoints(info: &Env) {
     // Chunks are numbered in order, whoever they are for.
     let chunk = slots::alloc().expect("slot");
     let next = account::allocate(info.account, 12, process_slot::CNODE, chunk).expect("a chunk");
-    let _ = account::release(info.account, next.id - 1);
+    let taken = account::release(info.account, next.id - 1);
+    let none = Err(account::Error::Refused(account::Status::NoSuchChunk));
+    assert_eq!(taken, none, "memory it pays for isn't its own to release");
     account::release(info.account, next.id).expect("release");
     slots::free(chunk);
 
-    // Whether it starts or not, it is answered.
-    enact(cap);
-    end(handle);
+    assert_eq!(enact(cap), ok, "the endpoints are still there");
+    assert_eq!(wait(handle), Ok(Ended::Exited(0)));
 }
 
-/// More instances than the supervisor runs at once.
+/// More instances than the supervisor runs at once: beside those of the boot
+/// request, there is room for `RUNNING`.
 fn start_many(info: &Env) {
+    const RUNNING: usize = 11;
     let (bootstrap, length) = peer_bootstrap(Mode::Restartable, 0);
     let mut handles = Vec::new();
     let refused = (0..MANY).find_map(|index| {
@@ -129,6 +137,7 @@ fn start_many(info: &Env) {
         }
     });
     assert_eq!(refused, Some(Status::Full as usize), "too many instances");
+    assert_eq!(handles.len(), RUNNING, "as many as it says it runs");
     for handle in handles {
         end(handle);
     }
@@ -147,12 +156,11 @@ fn add_many(info: &Env) {
     end(handle);
 }
 
-/// A short message that describes a huge component: lists of pointers in which
-/// every pointer leads to the next list, so following them all reads each list
-/// as often as there are ways to it.
-fn send_shared_lists(info: &Env) {
+/// A short message that describes a huge component: `lists` lists of pointers in
+/// which every pointer leads to the next list, so following them all reads each
+/// list as often as there are ways to it.
+fn send_shared_lists(info: &Env, lists: usize) {
     const LENGTH: usize = 12;
-    const LISTS: usize = 6;
 
     let mut scratch = [0u64; 128];
     let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
@@ -177,10 +185,10 @@ fn send_shared_lists(info: &Env) {
         1 | (list - from - 1) << 2 | OF_POINTERS << 32 | LENGTH << 35
     };
     words[bootstrap] = to_list(bootstrap, end_of_message);
-    for list in 0..LISTS {
+    for list in 0..lists {
         let next = end_of_message + LENGTH;
         // The last list's pointers are null.
-        if list + 1 < LISTS {
+        if list + 1 < lists {
             for at in end_of_message..next {
                 words[at] = to_list(at, next);
             }

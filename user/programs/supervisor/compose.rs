@@ -81,7 +81,7 @@ impl Supervisor {
         let kept = Kept::new(component)?;
         match scope {
             Scope::Root => {
-                self.make_exports(component)?;
+                self.add_own(component)?;
                 self.pending.push(kept);
             }
 
@@ -89,7 +89,9 @@ impl Supervisor {
                 // A member from here on, so that what is made for it goes
                 // with the composition, even if not all of it can be made.
                 self.composed_mut(c).members.push(name.clone());
-                self.make_member_exports(c, &name, component)?;
+                let payer = self.instance(self.composed(c).caller).memory.control;
+                self.new_overhead(&name, Some(payer))?;
+                self.make_exports(&name, component)?;
                 self.composed_mut(c).pending.push(kept);
             }
         }

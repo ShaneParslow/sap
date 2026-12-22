@@ -3,11 +3,11 @@
 //! the supervisor keeps for one, and its beginning and end; its members are
 //! added and started through `crate::compose`.
 //!
-//! A member is named after the caller ("check/helper"). Its memory is a
-//! child of the caller's account, which also pays for the members' exports'
-//! endpoints, so a caller can spend only its own memory. The supervisor
-//! uses the account it made for the caller, not one passed to it: it can't
-//! tell what a capability that isn't its own leads to, and a call on it
+//! A member is named after the caller ("check/helper"). Its memory is a child
+//! of the caller's account, which also pays for its overhead
+//! (`crate::overhead`), so a caller can spend only its own memory. The
+//! supervisor uses the account it made for the caller, not one passed to it: it
+//! can't tell what a capability that isn't its own leads to, and a call on it
 //! might never be answered. A composition ends with its caller.
 
 use alloc::format;
@@ -19,7 +19,7 @@ use sap_interfaces::supervisor_capnp::Status;
 use sap_interfaces::supervisor_capnp::instance::wait_results;
 use sap_interfaces::words;
 use sap_rt::abi::rights;
-use sap_rt::{account, endpoint};
+use sap_rt::endpoint;
 
 use crate::instance::End;
 use crate::message::Kept;
@@ -43,11 +43,7 @@ pub struct Composed {
     /// copy.
     pub passed: Vec<usize>,
 
-    /// The chunk of its account the members' exports' endpoints are made from (its
-    /// id and slot), once a member has exports; the endpoints; the caller's
-    /// capabilities to them, for `start`.
-    pub chunk: Option<(u64, usize)>,
-    pub endpoints: Vec<usize>,
+    /// The caller's capabilities to the exports of its component, for `start`.
     pub callers_caps: Vec<usize>,
 
     /// Every member added, by its full name, and those not started yet,
@@ -67,17 +63,10 @@ impl Composed {
         format!("{}/{name}", self.caller_name)
     }
 
-    /// Give back everything it holds but its handle: its members' endpoints,
-    /// what the caller passed and was given, and the capability to add to
-    /// it. `payer` is the caller's account.
-    fn release(&self, payer: usize) {
-        if let Some((id, chunk)) = self.chunk {
-            let _ = account::release(payer, id);
-            drop_slot(chunk);
-        }
-
-        let caps = self.endpoints.iter();
-        for &cap in caps.chain(&self.callers_caps).chain(&self.passed) {
+    /// Give back everything it holds but its handle: what the caller passed and
+    /// was given, and the capability to add to it.
+    fn release(&self) {
+        for &cap in self.callers_caps.iter().chain(&self.passed) {
             drop_slot(cap);
         }
 
@@ -142,8 +131,6 @@ impl Supervisor {
             handle,
             compositions: 0,
             passed: Vec::new(),
-            chunk: None,
-            endpoints: Vec::new(),
             callers_caps: Vec::new(),
             members: Vec::new(),
             pending: Vec::new(),
@@ -202,8 +189,7 @@ impl Supervisor {
 
         self.stop_members(c);
         self.forget_exports(&composed.members);
-        let caller = self.instance(composed.caller);
-        composed.release(caller.memory.account);
+        composed.release();
 
         if let Some(waiter) = composed.waiter.take() {
             answer_wait(waiter, end);

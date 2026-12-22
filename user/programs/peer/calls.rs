@@ -10,14 +10,14 @@ use sap_interfaces::calls_capnp::calls::{
 };
 use sap_interfaces::rpc::calls::{self, Server};
 use sap_interfaces::rpc::log;
-use sap_process::process_slot;
+use sap_process::{channel as channel_end, parent, process_slot};
 use sap_rpc::{
     ClientChannel, Connection, Exception, Give, Gives, Listener, MAX_CAPABILITIES, NoChannels,
-    Object, Request, Stash, Window,
+    Object, Request, Stash, Window, label,
 };
 use sap_rt::channels::{Acceptor, Room};
 use sap_rt::cnode::SlotRef;
-use sap_rt::tcb;
+use sap_rt::{endpoint, tcb};
 
 use crate::channels::{LANDING, channel, long_buffers};
 use crate::{Peer, reply_object};
@@ -119,6 +119,43 @@ pub fn serve_opened(peer: Peer) {
         }
         calls::serve(&mut service, request, answer)
     });
+}
+
+/// As a component: accept every channel a client opens, and then ignore it, even
+/// when the client is gone. Fails at any other call.
+pub fn keep_channels(peer: Peer) {
+    let reply = reply_object(peer.free);
+    let mut ends = reply + 1;
+    loop {
+        endpoint::set_receive_window(process_slot::CNODE, 0, 0);
+        let message = endpoint::recv(peer.endpoint, reply, &mut []).expect("peer: receive");
+
+        if message.info.label() != label::IN_RING {
+            sap_rt::exit(1);
+        }
+
+        let give_end = parent::ACCEPT_CHANNEL;
+        endpoint::set_receive_window(process_slot::CNODE, ends, channel_end::CAPABILITIES);
+        endpoint::call(
+            process_slot::PARENT,
+            give_end,
+            &[message.badge],
+            &[],
+            &mut [],
+        )
+        .expect("peer: accept a channel");
+        ends += channel_end::CAPABILITIES;
+        let _ = endpoint::reply(reply, label::IN_RING, &[], &[]);
+    }
+}
+
+/// Open a channel to the server `peer.endpoint` calls, and exit with it open;
+/// with 1 if there is none.
+pub fn open_and_exit(peer: Peer) {
+    let room = Room::new(peer.free, CHANNELS, 1).expect("peer: room for a channel");
+    let mut buffer = [0; 8];
+    let opened = room.open(0, peer.endpoint, &mut buffer);
+    sap_rt::exit(opened.is_err() as usize)
 }
 
 /// Open a channel to the log, write a line and wait, so that the log knows

@@ -48,6 +48,8 @@ pub enum Mode {
     ServeCalls,
     ServeOpened,
     OpenAndCrash,
+    KeepChannels,
+    OpenAndExit,
 }
 
 /// A peer's bootstrap message and its length, built in a buffer of its
@@ -76,6 +78,8 @@ pub fn peer_bootstrap(mode: Mode, data_pages: usize) -> ([u8; 256], usize) {
         Mode::ServeCalls => m.set_serve_calls(()),
         Mode::ServeOpened => m.set_serve_opened(()),
         Mode::OpenAndCrash => m.set_open_and_crash(()),
+        Mode::KeepChannels => m.set_keep_channels(()),
+        Mode::OpenAndExit => m.set_open_and_exit(()),
     }
     let mut channel = bootstrap.init_channel();
     channel.set_data_pages(data_pages as u32);
@@ -389,21 +393,24 @@ pub fn fill(mut c: component::Builder, component: &Component) {
     }
 }
 
+/// The words of a call to `Supervisor.start` with `component`, and how many.
+pub fn start_call(component: &Component) -> ([usize; MAX_MESSAGE_LENGTH], usize) {
+    let mut scratch = [0u64; 128];
+    let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
+    let mut message = Builder::new(&mut allocator);
+    let params = message.init_root::<start_params::Builder>();
+    fill(params.init_component(), component);
+
+    let mut words = [0usize; MAX_MESSAGE_LENGTH];
+    let len = words::pack(&message, &mut words).expect("start: the request fits a message");
+    (words, len)
+}
+
 /// `Supervisor.start` with `component`, which check's account pays for, with
 /// `passed` (copied); the handle's slot and the first of its exports'
 /// capabilities, or the reply's label.
 pub fn start(info: &Env, component: &Component, passed: &[usize]) -> Result<(usize, usize), usize> {
-    let mut scratch = [0u64; 128];
-    let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
-    let mut message = Builder::new(&mut allocator);
-    fill(
-        message
-            .init_root::<start_params::Builder>()
-            .init_component(),
-        component,
-    );
-    let mut words = [0usize; 120];
-    let len = words::pack(&message, &mut words).expect("start: the request fits a message");
+    let (words, len) = start_call(component);
     let caps: Vec<_> = passed
         .iter()
         .map(|&cap| endpoint::Give::copy(cap))
@@ -439,7 +446,7 @@ pub fn count(cap: usize) -> Result<u64, usize> {
 }
 
 /// `Restartable.crash` on `cap`: the call's error, as it never returns.
-fn crash(cap: usize) -> Result<(), usize> {
+pub fn crash(cap: usize) -> Result<(), usize> {
     endpoint::call(cap, restartable::CRASH, &[], &[], &mut [])
         .map(drop)
         .map_err(|e| e.0)

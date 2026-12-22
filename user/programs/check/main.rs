@@ -91,6 +91,8 @@ struct Env {
     log: usize,
     /// A service restarted when it fails.
     restartable: usize,
+    /// A server that keeps the channels opened to it until it fails.
+    keeper: usize,
     /// The process's memory account.
     account: usize,
     /// Untyped memory, chunks of the account in consecutive slots,
@@ -152,6 +154,7 @@ fn env(startup: &'static Startup) -> Result<Env, capnp::Error> {
         cheri: startup.flags & startup_flags::CHERI != 0,
         log: import(imports.get_log()),
         restartable: import(imports.get_restartable()),
+        keeper: import(imports.get_keeper()),
         account: process_slot::ACCOUNT,
         untyped,
         untyped_list,

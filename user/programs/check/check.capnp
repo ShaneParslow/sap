@@ -25,4 +25,7 @@ struct CheckBootstrap $Component.program("check")
   counterHash @5 :Data $Component.programHash("counter");
   # The resolver, to fill compositions.
   resolver @6 :UInt32 $Component.interface("system/resolver.capnp:Resolver");
+  # A server that keeps the channels opened to it (`peer`'s `keepChannels`),
+  # which serves nothing else.
+  keeper @7 :UInt32 $Component.interface("test/restartable.capnp:Restartable");
 }

@@ -4,19 +4,21 @@
 //! (`sap_loader`) builds the process from the instance's memory.
 
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use sap_interfaces::component_capnp::limits;
 use sap_interfaces::supervisor_capnp::{component, export_ref, held, route};
 use sap_loader::{self as loader, Give, Launch, Parent, Slots};
-use sap_rt::abi::rights;
+use sap_rt::abi::{error, rights};
 use sap_rt::{println, tcb};
 
 use crate::exports::Client;
 use crate::instance::Instance;
 use crate::message::text;
-use crate::objects::drop_slot;
+use crate::objects::{drop_slot, slot};
+use crate::overhead::PROCESS_OBJECTS;
 use crate::programs::Hash;
-use crate::supervisor::{OBJECT_SLOTS, StartError, Supervisor};
+use crate::supervisor::{StartError, Supervisor};
 
 /// Where a capability for one import comes from.
 enum Source {
@@ -50,8 +52,8 @@ impl Imports {
 
 impl Supervisor {
     /// Build and start a process of `component` for `instance`, from its
-    /// memory. If it fails, what was built is left in the instance's memory
-    /// and object slots, for the caller to clear.
+    /// memory. If it fails, what was built is left in the instance's memory,
+    /// for the caller to clear.
     pub fn launch(
         &mut self,
         component: component::Reader,
@@ -90,19 +92,20 @@ impl Supervisor {
             ..self.parent
         };
         let mut slots = Slots {
-            next: instance.objects,
-            end: instance.objects + OBJECT_SLOTS,
+            next: self.loading,
+            end: self.loading + PROCESS_OBJECTS,
         };
         let started = loader::load(image, &parent, &mut slots, &launch).and_then(|process| {
             tcb::set_fault_handler(process.tcb, Some(instance.parent_cap))?;
             Ok(process.start()?)
         });
+        let kept = self.keep_objects(&instance.name, self.loading..slots.next);
 
         // Moved capabilities are gone from what the supervisor holds either
         // way, and the clients' capabilities from the supervisor's slots.
         self.held.retain(|(_, cap)| !imports.moved.contains(cap));
         imports.drop_clients();
-        if started.is_err() {
+        if started.is_err() || kept.is_err() {
             return Err(StartError::LoadFailed);
         }
 
@@ -110,6 +113,27 @@ impl Supervisor {
         self.clients.extend(clients);
         report(&instance.name, image, limits);
         Ok(())
+    }
+
+    /// Move the capabilities to the objects of `component`'s process out of the
+    /// slots it was loaded in, `loaded`, into the CNode its overhead pays for.
+    /// They stay there, unused, as the objects go with the last capability to
+    /// them. The slots are empty afterwards.
+    fn keep_objects(&mut self, component: &str, loaded: Range<usize>) -> Result<(), StartError> {
+        let overhead = self.overhead(component)?;
+        let mut kept = Ok(());
+        for (index, from) in loaded.enumerate() {
+            match overhead.process_object(index).move_from(slot(from)) {
+                Ok(()) => {}
+                // Empty: the loader gave the process that one.
+                Err(error) if error.0 == error::FAILED_LOOKUP => {}
+                Err(_) => {
+                    let _ = slot(from).delete();
+                    kept = Err(StartError::LoadFailed);
+                }
+            }
+        }
+        kept
     }
 
     /// Where each import of `component` comes from, for `instance`, in

@@ -33,12 +33,13 @@ mod channels;
 
 use capnp::message::{Builder, Reader, ReaderOptions, SegmentArray, SingleSegmentAllocator};
 use components::peer_capnp::peer_bootstrap;
-use components::peer_capnp::peer_bootstrap::mode::Which as Mode;
-use sap_interfaces::methods::restartable;
+use components::peer_capnp::peer_bootstrap::mode::{self, Which as Mode};
+use sap_interfaces::methods::{instance, restartable, supervisor};
 use sap_interfaces::restartable_capnp::restartable::count_results;
 use sap_interfaces::words;
 use sap_process::{Startup, process_slot};
 use sap_ring::as_bytes_mut;
+use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::object;
 use sap_rt::address::mapped;
 use sap_rt::cnode::SlotRef;
@@ -86,11 +87,11 @@ impl From<capnp::NotInSchema> for BadBootstrap {
     }
 }
 
-/// Read the bootstrap message: the mode and its capabilities.
-fn bootstrap(startup: &'static Startup) -> Result<(Mode, Peer), BadBootstrap> {
-    let segments = [startup::bootstrap(startup)];
-    let reader = Reader::new(SegmentArray::new(&segments), ReaderOptions::new());
-    let bootstrap = reader.get_root::<peer_bootstrap::Reader>()?;
+/// What the bootstrap message says: the mode, and the capabilities it needs.
+fn read<'a>(
+    bootstrap: peer_bootstrap::Reader<'a>,
+    startup: &'static Startup,
+) -> Result<(mode::WhichReader<'a>, Peer), BadBootstrap> {
     let import = |index: u32| startup::import(startup, index).ok_or(BadBootstrap::NoImport(index));
     let mode = bootstrap.get_mode().which()?;
     let nothing = Peer {
@@ -106,13 +107,17 @@ fn bootstrap(startup: &'static Startup) -> Result<(Mode, Peer), BadBootstrap> {
     let channel = bootstrap.get_channel();
     let peer = match mode {
         Mode::Exit(_) | Mode::Crash(()) => nothing,
-        Mode::Call(()) | Mode::Restartable(()) | Mode::ServeOpened(()) | Mode::OpenAndCrash(()) => {
-            Peer {
-                endpoint: import(bootstrap.get_endpoint())?,
-                free: startup.free.start,
-                ..nothing
-            }
-        }
+        Mode::Call(())
+        | Mode::Restartable(())
+        | Mode::ServeOpened(())
+        | Mode::OpenAndCrash(())
+        | Mode::KeepChannels(())
+        | Mode::OpenAndExit(())
+        | Mode::StartAndExit(_) => Peer {
+            endpoint: import(bootstrap.get_endpoint())?,
+            free: startup.free.start,
+            ..nothing
+        },
         Mode::EchoWords(())
         | Mode::ServeEcho(())
         | Mode::Misbehave(())
@@ -139,7 +144,11 @@ fn bootstrap(startup: &'static Startup) -> Result<(Mode, Peer), BadBootstrap> {
 fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     // SAFETY: the loader started this process with its startup record.
     let startup = unsafe { startup::record(a0) };
-    let (mode, peer) = bootstrap(startup).expect("peer: bootstrap message");
+    let segments = [startup::bootstrap(startup)];
+    let reader = Reader::new(SegmentArray::new(&segments), ReaderOptions::new());
+    let bootstrap = reader.get_root().expect("peer: bootstrap message");
+    let (mode, peer) = read(bootstrap, startup).expect("peer: bootstrap message");
+
     match mode {
         Mode::Call(()) => call_parent(peer.endpoint),
         Mode::EchoWords(()) => channels::echo_words(peer),
@@ -159,6 +168,9 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
             calls::write_to_log(peer);
             crash();
         }
+        Mode::KeepChannels(()) => calls::keep_channels(peer),
+        Mode::OpenAndExit(()) => calls::open_and_exit(peer),
+        Mode::StartAndExit(call) => start_and_exit(peer, call.expect("peer: a call")),
         Mode::Exit(code) => sap_rt::exit(code as usize),
         Mode::Crash(()) => crash(),
         Mode::Restartable(()) => restartable(peer),
@@ -171,6 +183,23 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
 fn crash() {
     // SAFETY: deliberately reads an address nothing is mapped at.
     let _ = unsafe { core::ptr::read_volatile(mapped::<usize>(0x1000)) };
+}
+
+/// Start the component that `call` describes, the words of a call to
+/// `Supervisor.start`, wait for it to end, and exit: with 0 if both worked.
+fn start_and_exit(peer: Peer, call: &[u8]) {
+    let mut words = [0usize; MAX_MESSAGE_LENGTH];
+    for (word, bytes) in words.iter_mut().zip(call.chunks_exact(8)) {
+        *word = usize::from_le_bytes(bytes.try_into().expect("8 bytes"));
+    }
+    let words = &words[..call.len() / 8];
+
+    let handle = peer.free;
+    endpoint::set_receive_window(process_slot::CNODE, handle, 1);
+    let started = endpoint::call(peer.endpoint, supervisor::START, words, &[], &mut []);
+    let ended = endpoint::call(handle, instance::WAIT, &[], &[], &mut [0; 8]);
+    let is_ok = |reply: Result<endpoint::Received, _>| reply.is_ok_and(|r| r.info.label() == 0);
+    sap_rt::exit(!(is_ok(started) && is_ok(ended)) as usize)
 }
 
 /// Make a reply object, from a page of this process's account, with the two

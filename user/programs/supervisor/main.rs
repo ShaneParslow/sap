@@ -11,7 +11,8 @@
 //! - A *component* is a description: a program (`programs`), its limits, and
 //!   where its imports come from (`message` reads and keeps them). An
 //!   *instance* is one running (`instance`: starting, restarting, ending),
-//!   its process built by `launch` from its `memory`.
+//!   its process built by `launch` from its `memory`. What the supervisor
+//!   itself needs to run it is its `overhead`, on an account of its own.
 //! - A component's *exports* are the endpoints it serves, which the
 //!   supervisor owns, and their *clients* the components given capabilities
 //!   to them (`exports`). A client may ask for a *channel* to its server
@@ -49,6 +50,7 @@ mod launch;
 mod memory;
 mod message;
 mod objects;
+mod overhead;
 mod programs;
 mod supervisor;
 
@@ -81,8 +83,8 @@ const HEAP: core::ops::Range<usize> = 0x08_0000_0000..0x08_4000_0000;
 /// Where the loader fills pages for the processes the supervisor starts.
 const SCRATCH: usize = 0x38_0000_0000;
 /// log2 of the untyped memory the supervisor's own objects are made from:
-/// its endpoint, those of its composition's exports, and reply objects.
-const OBJECTS_BITS: u8 = 16;
+/// its endpoint and reply objects.
+const OBJECTS_BITS: u8 = 12;
 
 /// The supervisor's entry point: start its composition, then serve its
 /// instances until the composition ends.

@@ -7,7 +7,7 @@ use sap_process::process_slot;
 use sap_rt::abi::{error, identify, object};
 use sap_rt::account::{self, Error, Status, Usage};
 use sap_rt::cnode::SlotRef;
-use sap_rt::{println, untyped};
+use sap_rt::{println, slots, untyped};
 
 const KIB: u64 = 1 << 10;
 const MIB: u64 = 1 << 20;
@@ -19,6 +19,40 @@ fn refused(status: Status) -> Error {
 /// Whether slot `s` is empty.
 fn empty(s: usize) -> bool {
     slot(s).identify().map_err(|e| e.0) == Err(error::FAILED_LOOKUP)
+}
+
+/// What check's account has in use, and how much of its reservation it could
+/// still give a child. An account that was never ended shows only in the second.
+pub fn used_and_unreserved(info: &Env) -> (u64, u64) {
+    const PAGE: u64 = 4 * KIB;
+    let Usage {
+        used,
+        reservation,
+        limit,
+    } = account::usage(info.account).expect("check's own account");
+
+    let caps = slots::alloc_range(2).expect("slots");
+    let can_give = |pages: u64| {
+        let child = account::child(info.account, pages * PAGE, limit, process_slot::CNODE, caps);
+        if child.is_ok() {
+            account::destroy(caps + 1).expect("destroy");
+        }
+        child.is_ok()
+    };
+
+    // The most it can give is at least `least`, and less than `too_many`.
+    let mut least = 0;
+    let mut too_many = reservation / PAGE + 1;
+    while too_many - least > 1 {
+        let middle = (least + too_many) / 2;
+        if can_give(middle) {
+            least = middle;
+        } else {
+            too_many = middle;
+        }
+    }
+    slots::free_range(caps, 2);
+    (used, least * PAGE)
 }
 
 pub fn check_accounts(info: &Env) {
