@@ -13,7 +13,7 @@ const composer :Composer.ComposerBootstrap = (
   request = (
     components = [
       (name = "counter", program = "counter", onEnd = endComposition,
-       routes = [(field = "log", component = "log", export = "log")]),
+       routes = [(field = "log", export = (component = "log", name = "log"))]),
     ],
   ),
 );
@@ -21,7 +21,7 @@ const composer :Composer.ComposerBootstrap = (
 const request :Resolver.Request = (
   components = [
     (name = "composer", program = "composer", settingsConstant = "composer", onEnd = endComposition,
-     routes = [(field = "resolver", component = "resolver", export = "resolver")]),
+     routes = [(field = "resolver", export = (component = "resolver", name = "resolver"))]),
   ],
   grants = [
     (component = "composer", held = "supervisor"),

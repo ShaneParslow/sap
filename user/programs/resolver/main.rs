@@ -4,7 +4,8 @@
 //! wanted, it finds a provider for every import a component declares by
 //! interface: an export the request binds it to by hand, an instance
 //! already planned that exports it, or else the one program that does,
-//! which it plans too, so dependencies pull themselves in. It builds each
+//! which it plans too, so dependencies pull themselves in. A component's
+//! arguments it only passes on from the request. It builds each
 //! component's bootstrap (the request's settings, the import indices,
 //! program hashes) and adds the components to a composition
 //! (`Compositions`), which checks every route against its own authority:

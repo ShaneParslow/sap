@@ -15,8 +15,9 @@ interface Resolver {
   # the call: its authority is the capability passed, and the request's
   # grants mean nothing to a composition that isn't the supervisor's own.
   # Capabilities in: `compositions`.
-  # Status: `badRequest` (malformed, or settings that aren't a canonical
-  # message of the program's struct), `noSuchProgram`, `unresolved` (an
+  # Status: `badRequest` (malformed, settings that aren't a canonical
+  # message of the program's struct, or an argument left out),
+  # `noSuchProgram`, `unresolved` (an
   # import nothing, or more than one thing, serves), `refused` (the
   # composition refused a component; nothing after it was added).
   resolve @0 (request :Request, compositions :Supervisor.Compositions) -> ();
@@ -52,18 +53,30 @@ struct Wanted {
   settings @2 :Data;
   onEnd @3 :Supervisor.OnEnd;
   settingsConstant @4 :Text;
-  # Imports bound by hand rather than by the resolver: for an export that
-  # isn't planned (one the composition's caller has, or a component
-  # already running), or to choose among several.
+  # Its arguments, which only the request can give, and imports bound by
+  # hand rather than by the resolver: to an export that isn't planned (one
+  # the composition's caller has, or a component already running), or to
+  # choose among several.
   routes @5 :List(Binding);
 }
 
-# Import `field` of a wanted component is export `export` of `component`:
-# one of the request's, or else one outside it.
+# What import `field` of a wanted component is.
 struct Binding {
   field @0 :Text;
-  component @1 :Text;
-  export @2 :Text;
+  union {
+    # Export `name` of `component`: one of the request's components, or
+    # else one outside it.
+    export :group {
+      component @1 :Text;
+      name @2 :Text;
+    }
+    # The capability with this index among those its caller passed when it
+    # made the composition (`Supervisor.compose`). The resolver only names
+    # it, and never holds it.
+    # TODO: check it against the declared interface, once a capability
+    # says what it serves (M6).
+    passed @3 :UInt32;
+  }
 }
 
 struct Grant {

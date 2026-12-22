@@ -23,4 +23,6 @@ struct CheckBootstrap $Component.program("check")
   restartable @4 :UInt32 $Component.interface("test/restartable.capnp:Restartable");
   # The hash of `counter`, for composing with it.
   counterHash @5 :Data $Component.programHash("counter");
+  # The resolver, to fill compositions.
+  resolver @6 :UInt32 $Component.interface("system/resolver.capnp:Resolver");
 }

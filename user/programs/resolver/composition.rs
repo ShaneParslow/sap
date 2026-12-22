@@ -115,6 +115,7 @@ fn describe_route(mut entry: route::Builder, route: &Route, planned: &[Planned])
         } => set_client(component, name, *interface),
 
         Route::Serve(name) => entry.set_serve(name.as_str()),
+        Route::Passed(index) => entry.set_passed(*index),
         Route::Held(name) => entry.init_held().set_name(name.as_str()),
         Route::Supervisor => entry.set_supervisor(()),
     }

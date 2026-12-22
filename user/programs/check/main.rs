@@ -22,6 +22,7 @@ mod accounts;
 mod channels;
 mod cheri;
 mod processes;
+mod resolver;
 mod rt;
 
 /// Generated from the component schemas of `check`, `peer`
@@ -47,6 +48,7 @@ use channels::{check_capnp, check_echo_service, check_ring, measure_transfer};
 use cheri::check_cheri;
 use components::check_capnp::check_bootstrap;
 use processes::{check_compose, check_instances, check_log, check_process, check_restart};
+use resolver::check_arguments;
 use rt::check_heap;
 use sap_process::{Startup, process_slot, startup_flags};
 use sap_rt::abi::SlotRange;
@@ -77,6 +79,7 @@ struct Env {
     supervisor: usize,
     peer_hash: [u8; 32],
     counter_hash: [u8; 32],
+    resolver: usize,
     /// Whether user mode may use CHERI capabilities.
     cheri: bool,
     log: usize,
@@ -139,6 +142,7 @@ fn env(startup: &'static Startup) -> Result<Env, capnp::Error> {
             .get_counter_hash()?
             .try_into()
             .expect("check: the counter's hash is 32 bytes"),
+        resolver: import(imports.get_resolver()),
         cheri: startup.flags & startup_flags::CHERI != 0,
         log: import(imports.get_log()),
         restartable: import(imports.get_restartable()),
@@ -188,6 +192,7 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     check_compose(info);
     check_log(info);
     check_restart(info);
+    check_arguments(info);
     check_accounts(info);
     check_cheri(info);
     println!("all checks passed");

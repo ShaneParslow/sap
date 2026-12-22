@@ -1,5 +1,5 @@
 //! Builds every program the system boots with and writes the bootstrap
-//! messages of the two the root task starts, for `images.rs` to include:
+//! messages of the two the root task starts, for `main.rs` to include:
 //! the memory manager's, and the supervisor's, which holds the programs the
 //! supervisor can start (each named by the BLAKE3 hash of its image) and,
 //! through the resolver's, their manifests and the boot request
@@ -13,7 +13,9 @@ include!("../../build_program.rs");
 
 /// The programs the supervisor can start, by crate name under
 /// user/programs/.
-const PROGRAMS: [&str; 6] = ["check", "composer", "counter", "log", "peer", "resolver"];
+const PROGRAMS: [&str; 7] = [
+    "check", "composer", "counter", "log", "peer", "probe", "resolver",
+];
 
 /// The schema files under `dir`, recursively.
 fn schemas(dir: &Path, out: &mut Vec<PathBuf>) {

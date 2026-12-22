@@ -10,7 +10,8 @@ const restartable :Peer.PeerBootstrap = (mode = (restartable = void));
 
 const request :Resolver.Request = (
   components = [
-    (name = "check", program = "check", onEnd = endComposition),
+    (name = "check", program = "check", onEnd = endComposition,
+     routes = [(field = "resolver", export = (component = "resolver", name = "resolver"))]),
     (name = "restartable", program = "peer", settingsConstant = "restartable", onEnd = restart),
   ],
   grants = [

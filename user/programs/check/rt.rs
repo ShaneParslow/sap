@@ -254,7 +254,8 @@ pub fn check_heap(info: &Env) {
         "the woken thread should have taken the lock"
     );
     println!(
-        "heap grows, aligns, reuses memory and serves two threads ({} KiB mapped); a mutex sleeps and wakes",
+        "heap grows, aligns, reuses memory and serves two threads ({} KiB mapped); a mutex \
+         sleeps and wakes",
         heap::mapped() / 1024
     );
 }

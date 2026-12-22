@@ -293,7 +293,8 @@ pub fn check_process(info: &Env) {
     );
     expect("revoke", slot(parent_untyped).revoke(), Ok(()));
     println!(
-        "a second process, calls between address spaces, isolation and a bootstrap of several pages behave"
+        "a second process, calls between address spaces, isolation and a bootstrap of several \
+         pages behave"
     );
 }
 
@@ -405,7 +406,7 @@ fn start(info: &Env, component: &Component, passed: &[usize]) -> Result<(usize, 
 
 /// `Restartable.count` on `cap`: how many calls the serving process has
 /// answered; or the call's error.
-fn count(cap: usize) -> Result<u64, usize> {
+pub fn count(cap: usize) -> Result<u64, usize> {
     let mut out = [0usize; 4];
     let reply = endpoint::call(cap, restartable::COUNT, &[], &[], &mut out).map_err(|e| e.0)?;
     assert_eq!(reply.info.label(), 0, "count");
@@ -426,7 +427,7 @@ fn crash(cap: usize) -> Result<(), usize> {
 
 /// How an instance ended, as `wait` reports it.
 #[derive(Debug, PartialEq)]
-enum Ended {
+pub enum Ended {
     Exited(u64),
     Faulted(u64),
     Stopped,
@@ -435,7 +436,7 @@ enum Ended {
 /// `wait` on `handle`: how the instance ended, or the reply's label if it
 /// isn't `ok`. The kernel answers a call through an empty slot with the
 /// label `FAILED_LOOKUP`.
-fn wait(handle: usize) -> Result<Ended, usize> {
+pub fn wait(handle: usize) -> Result<Ended, usize> {
     let mut out = [0usize; 8];
     let reply = endpoint::call(handle, instance::WAIT, &[], &[], &mut out).expect("wait: call");
     if reply.info.label() != Status::Ok as usize {
@@ -454,24 +455,22 @@ fn wait(handle: usize) -> Result<Ended, usize> {
     })
 }
 
-fn stop(handle: usize) {
+pub fn stop(handle: usize) {
     let reply = endpoint::call(handle, instance::STOP, &[], &[], &mut []).expect("stop: call");
     assert_eq!(reply.info.label(), Status::Ok as usize, "stop");
 }
 
-/// `Supervisor.compose`, paid from check's account: the capability to add
-/// to the composition and its handle, or the reply's label.
-fn compose(info: &Env) -> Result<(usize, usize), usize> {
+/// `Supervisor.compose`, paid from check's account, with `passed` (copied):
+/// the capability to add to the composition and its handle, or the reply's
+/// label.
+pub fn compose(info: &Env, passed: &[usize]) -> Result<(usize, usize), usize> {
+    let mut caps = vec![endpoint::Give::copy(info.account)];
+    caps.extend(passed.iter().map(|&cap| endpoint::Give::copy(cap)));
+
     let back = slots::alloc_range(2).expect("slots");
     endpoint::set_receive_window(process_slot::CNODE, back, 2);
-    let reply = endpoint::call(
-        info.supervisor,
-        supervisor::COMPOSE,
-        &[],
-        &[endpoint::Give::copy(info.account)],
-        &mut [],
-    )
-    .expect("compose: call");
+    let reply = endpoint::call(info.supervisor, supervisor::COMPOSE, &[], &caps, &mut [])
+        .expect("compose: call");
     match reply.info.label() {
         0 => Ok((back, back + 1)),
         label => Err(label),
@@ -496,7 +495,7 @@ fn add(cap: usize, component: &Component) -> usize {
 }
 
 /// `Compositions.enact` on `cap`: the reply's label.
-fn enact(cap: usize) -> usize {
+pub fn enact(cap: usize) -> usize {
     endpoint::call(cap, compositions::ENACT, &[], &[], &mut [])
         .expect("enact: call")
         .info
@@ -527,7 +526,7 @@ fn counter(calls: u32) -> ([u8; 128], usize) {
 pub fn check_compose(info: &Env) {
     let used = || account::usage(info.account).expect("check's account").used;
     let before = used();
-    let (cap, handle) = compose(info).expect("compose");
+    let (cap, handle) = compose(info, &[]).expect("compose");
     let (server_bootstrap, server_len) = peer_bootstrap(Mode::Restartable, 0);
     let server = Component {
         routes: &[To::Serve("service")],
@@ -585,7 +584,7 @@ pub fn check_compose(info: &Env) {
     // server: nothing starts if one names an export that isn't a member's
     // or the caller's.
     for (component, export) in [("nobody", "service"), ("memory", "account")] {
-        let (cap, handle) = compose(info).expect("compose");
+        let (cap, handle) = compose(info, &[]).expect("compose");
         let orphan = Component {
             routes: &[To::Client(component, export), To::Client("log", "log")],
             ..client
@@ -602,14 +601,15 @@ pub fn check_compose(info: &Env) {
     assert_eq!(used(), before, "refused compositions cost nothing");
 
     // Stopped before it ends.
-    let (cap, handle) = compose(info).expect("compose");
+    let (cap, handle) = compose(info, &[]).expect("compose");
     assert_eq!(add(cap, &server), ok, "a server");
     assert_eq!(enact(cap), ok, "enact");
     stop(handle);
     assert_eq!(wait(handle), Ok(Ended::Stopped));
     assert_eq!(used(), before, "a stopped composition's memory comes back");
     println!(
-        "compositions made at runtime route their members to each other and to the caller's imports, end with the member that ends them, and give the memory back"
+        "compositions made at runtime route their members to each other and to the caller's \
+         imports, end with the member that ends them, and give the memory back"
     );
 }
 
@@ -831,7 +831,9 @@ pub fn check_instances(info: &Env) {
 
     expect("revoke", slot(region).revoke(), Ok(()));
     println!(
-        "the Supervisor interface starts components with the caller's memory and capabilities, restarts them behind their exports, reports exits, faults and stops, and gives the memory back"
+        "the Supervisor interface starts components with the caller's memory and capabilities, \
+         restarts them behind their exports, reports exits, faults and stops, and gives the \
+         memory back"
     );
 }
 
@@ -867,7 +869,8 @@ pub fn check_log(info: &Env) {
         "the supervisor should name clients only to their server"
     );
     println!(
-        "the log refuses unknown methods and malformed text; the supervisor names a client only to its server"
+        "the log refuses unknown methods and malformed text; the supervisor names a client only \
+         to its server"
     );
 }
 

@@ -6,13 +6,17 @@
 //! serves the interface; else to the one program that does, which is planned
 //! too, so dependencies pull themselves in. More than one candidate is an
 //! error, not a choice.
+//!
+//! An argument is one particular capability that whoever starts the component
+//! means, so only the request can say what it is: one it leaves out is an
+//! error, even if something serves its interface.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use sap_interfaces::component_capnp::import;
-use sap_interfaces::resolver_capnp::{catalog_entry, wanted};
+use sap_interfaces::resolver_capnp::{binding, catalog_entry, wanted};
 use sap_interfaces::supervisor_capnp::OnEnd;
 
 use crate::catalog::{self, export_serving, manifest_of, name_of};
@@ -32,12 +36,41 @@ pub struct Planned<'a> {
     pub routes: Vec<Route>,
 }
 
-/// An import bound by hand: `field` of the bootstrap struct is the export
-/// `export` of `component`.
+/// An import bound by hand: `field` of the bootstrap struct is `target`.
 struct Binding {
     field: String,
-    component: String,
-    export: String,
+    target: Target,
+}
+
+/// What the request binds an import to.
+enum Target {
+    /// The export `name` of `component`.
+    Export { component: String, name: String },
+    /// A capability the composition's caller passed, by index.
+    Passed(u32),
+}
+
+impl Binding {
+    /// The binding `binding` describes.
+    fn from_request(binding: binding::Reader) -> Result<Self, Refused> {
+        let read = |field| {
+            text(field)
+                .map(String::from)
+                .ok_or_else(|| malformed("a route"))
+        };
+
+        let target = match binding.which().map_err(|_| malformed("a route"))? {
+            binding::Export(export) => Target::Export {
+                component: read(export.get_component())?,
+                name: read(export.get_name())?,
+            },
+            binding::Passed(index) => Target::Passed(index),
+        };
+        Ok(Binding {
+            field: read(binding.get_field())?,
+            target,
+        })
+    }
 }
 
 /// What an import is bound to.
@@ -57,6 +90,8 @@ pub enum Route {
     },
     /// The component's own export with this name, to serve.
     Serve(String),
+    /// A capability the composition's caller passed, by index.
+    Passed(u32),
     /// What the supervisor holds under this name.
     Held(String),
     /// The Supervisor interface.
@@ -96,16 +131,7 @@ impl<'a> Planned<'a> {
     ) -> Result<Self, Refused> {
         let mut bindings = Vec::new();
         for binding in wanted.get_routes().map_err(|_| malformed("routes"))? {
-            let read = |field| {
-                text(field)
-                    .map(String::from)
-                    .ok_or_else(|| malformed("a route"))
-            };
-            bindings.push(Binding {
-                field: read(binding.get_field())?,
-                component: read(binding.get_component())?,
-                export: read(binding.get_export())?,
-            });
+            bindings.push(Binding::from_request(binding)?);
         }
 
         let name = text(wanted.get_name()).ok_or_else(|| malformed("a name"))?;
@@ -133,16 +159,19 @@ impl<'a> Planned<'a> {
         }
     }
 
-    /// Check that every binding names an import the program declares by
-    /// interface: the only kind that can be bound by hand.
+    /// Check that every binding names an argument of the program or an import
+    /// it declares by interface: the kinds that can be bound by hand.
     fn check_bindings(
         &self,
         imports: capnp::struct_list::Reader<'a, import::Owned>,
     ) -> Result<(), Refused> {
         for Binding { field, .. } in &self.bindings {
             let declared = imports.iter().any(|import| {
-                let by_interface = matches!(import.which(), Ok(import::Interface(_)));
-                text(import.get_field()) == Some(field) && by_interface
+                let bindable = matches!(
+                    import.which(),
+                    Ok(import::Interface(_) | import::Argument(_))
+                );
+                text(import.get_field()) == Some(field) && bindable
             });
             if !declared {
                 let why = format!("{}: no import {field} to bind", self.name);
@@ -169,9 +198,17 @@ fn bind_imports<'a>(
     for import in imports {
         let field = text(import.get_field()).unwrap_or("?");
         let route = match import.which().map_err(|_| malformed("an import"))? {
-            import::Interface(interface) => {
-                bind_interface(planned, programs, index, field, interface)?
-            }
+            import::Interface(interface) => match bind_by_hand(planned, index, field, interface) {
+                Some(route) => route,
+                None => bind_interface(planned, programs, index, field, interface)?,
+            },
+
+            import::Argument(interface) => bind_by_hand(planned, index, field, interface)
+                .ok_or_else(|| {
+                    let name = &planned[index].name;
+                    let why = format!("{name}.{field}: an argument the request doesn't give");
+                    refused(Status::BadRequest, why)
+                })?,
 
             import::Serves(export) => {
                 let export = text(export).ok_or_else(|| malformed("an export"))?;
@@ -188,9 +225,34 @@ fn bind_imports<'a>(
     Ok(routes)
 }
 
-/// Bind the import `field` of `planned[index]`, declared by `interface`: to
-/// the export the request names, or to whatever serves the interface, which
-/// is added to `planned` if it isn't there.
+/// What the request says the import `field` of `planned[index]` is, if it
+/// says so; an export has to serve `interface`.
+fn bind_by_hand(planned: &[Planned], index: usize, field: &str, interface: u64) -> Option<Route> {
+    let mut bindings = planned[index].bindings.iter();
+    let binding = bindings.find(|binding| binding.field == field)?;
+
+    let (component, name) = match &binding.target {
+        Target::Passed(index) => return Some(Route::Passed(*index)),
+        Target::Export { component, name } => (component, name.clone()),
+    };
+    let provider = planned.iter().position(|p| p.name == *component);
+    Some(match provider {
+        Some(provider) => Route::Export {
+            provider,
+            name,
+            interface,
+        },
+        None => Route::External {
+            component: component.clone(),
+            name,
+            interface,
+        },
+    })
+}
+
+/// Bind the import `field` of `planned[index]`, declared by `interface`, to
+/// whatever serves the interface, which is added to `planned` if it isn't
+/// there.
 fn bind_interface<'a>(
     planned: &mut Vec<Planned<'a>>,
     programs: &[catalog_entry::Reader<'a>],
@@ -198,27 +260,6 @@ fn bind_interface<'a>(
     field: &str,
     interface: u64,
 ) -> Result<Route, Refused> {
-    let by_hand = planned[index].bindings.iter().find(|b| b.field == field);
-    if let Some(Binding {
-        component, export, ..
-    }) = by_hand
-    {
-        let name = export.clone();
-        let provider = planned.iter().position(|p| p.name == *component);
-        return Ok(match provider {
-            Some(provider) => Route::Export {
-                provider,
-                name,
-                interface,
-            },
-            None => Route::External {
-                component: component.clone(),
-                name,
-                interface,
-            },
-        });
-    }
-
     match find_provider(planned, programs, interface, index) {
         Ok(Provider::Planned(provider, export)) => Ok(Route::Export {
             provider,

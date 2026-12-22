@@ -12,13 +12,14 @@ use crate::component_capnp::{declared_export, limits, manifest};
 use crate::flat;
 
 /// The annotations of `component.capnp`, by name.
-const ANNOTATIONS: [&str; 7] = [
+const ANNOTATIONS: [&str; 8] = [
     "program",
     "exports",
     "defaultLimits",
     "interface",
     "serves",
     "held",
+    "argument",
     "programHash",
 ];
 
@@ -215,6 +216,8 @@ fn write_fields(
             "interface" => out.set_interface(schemas.interface(value)),
             "serves" => out.set_serves(value.as_str()),
             "held" => out.set_held(value.as_str()),
+            "argument" if value.is_empty() => out.set_argument(0),
+            "argument" => out.set_argument(schemas.interface(value)),
             _ => panic!("{display}.{name}: ${annotation} isn't for a field"),
         }
     }
