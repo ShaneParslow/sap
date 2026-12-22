@@ -11,7 +11,6 @@ use sap_abi::message::{MAX_EXTRA_CAPS, MAX_MESSAGE_LENGTH, MESSAGE_REGISTERS, Me
 use sap_abi::syscall::recv_source;
 use sap_abi::syscall::register::ipc::{BADGE, ERROR, FIRST_MESSAGE, INFO, SOURCE};
 
-use crate::cap::Cap;
 use crate::thread::{self, Tcb};
 use crate::{cspace, slots};
 
