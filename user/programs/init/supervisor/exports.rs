@@ -63,19 +63,24 @@ impl Supervisor {
             .position(|e| e.endpoint != 0 && e.component == component && e.name == name)
     }
 
-    /// Record that `endpoint` is `component`'s export described by `export`.
+    /// Record that `endpoint` is `component`'s export described by `export`,
+    /// in the place of one that is gone if there is any.
     fn add_export(
         &mut self,
         component: &str,
         export: export::Reader,
         endpoint: usize,
     ) -> Result<(), StartError> {
-        self.exports.push(Export {
+        let export = Export {
             component: component.into(),
             name: text(export.get_name())?.into(),
             endpoint,
             interface: export.get_interface(),
-        });
+        };
+        match self.exports.iter_mut().find(|e| e.endpoint == 0) {
+            Some(gone) => *gone = export,
+            None => self.exports.push(export),
+        }
         Ok(())
     }
 
@@ -160,10 +165,9 @@ impl Supervisor {
     }
 
     /// Forget the exports of `components`, whose endpoints are about to be
-    /// deleted, and with them every capability to them. An export keeps its
-    /// place in the table, since clients name exports by index.
-    /// TODO: reuse the places of exports that are gone: the table grows with
-    /// every runtime composition that has exports.
+    /// deleted, and with them every capability to them. The others keep their
+    /// places in the table, since clients name exports by index; the places
+    /// of those gone, which have no clients left, are used again.
     pub(super) fn forget_exports(&mut self, components: &[String]) {
         for export in &mut self.exports {
             if components.contains(&export.component) {
