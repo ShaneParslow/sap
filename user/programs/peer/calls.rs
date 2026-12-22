@@ -9,13 +9,18 @@ use sap_interfaces::calls_capnp::calls::{
     take_results, who_am_i_params, who_am_i_results,
 };
 use sap_interfaces::rpc::calls::{self, Server};
+use sap_interfaces::rpc::log;
 use sap_process::process_slot;
-use sap_rpc::{ClientChannel, Exception, Give, Gives, Listener, MAX_CAPABILITIES, Request, Window};
+use sap_rpc::{
+    ClientChannel, Connection, Exception, Give, Gives, Listener, MAX_CAPABILITIES, NoChannels,
+    Object, Request, Stash, Window,
+};
+use sap_rt::channels::{Acceptor, Room};
 use sap_rt::cnode::SlotRef;
 use sap_rt::tcb;
 
-use crate::Peer;
 use crate::channels::{LANDING, channel, long_buffers};
+use crate::{Peer, reply_object};
 
 /// The longest text `reverse` takes, in bytes.
 const LONGEST: usize = 1800;
@@ -26,6 +31,10 @@ const ANSWER_WORDS: usize = 250;
 
 /// Room for a call that comes through the channel, in words.
 const CALL_WORDS: usize = 1000;
+
+/// Where channels opened to it, or by it, are mapped: addresses nothing else
+/// here uses.
+const CHANNELS: usize = 0x3c_0000_0000;
 
 /// A slot of this process.
 fn slot(index: usize) -> SlotRef {
@@ -65,13 +74,80 @@ pub fn serve(peer: Peer) {
     })];
 
     let answer = &mut answer[..ANSWER_WORDS];
-    listener.run(&mut clients, answer, |request, answer| {
+    listener.run(&mut clients, &mut NoChannels, answer, |request, answer| {
         // Whoever asked it to stop has its answer.
         if service.stopped {
             sap_rt::exit(0);
         }
         calls::serve(&mut service, request, answer)
     });
+}
+
+/// As a component, for clients that open channels, `PLACES` of them at once.
+pub fn serve_opened(peer: Peer) {
+    const PLACES: usize = 2;
+    let kept = peer.free;
+    let reply = reply_object(kept + 1);
+    let window = Window {
+        space: process_slot::CNODE,
+        first: reply + 1,
+        count: MAX_CAPABILITIES,
+    };
+    let listener = Listener {
+        endpoint: peer.endpoint,
+        reply,
+        space: process_slot::CNODE,
+        window,
+    };
+    let mut service = Service {
+        kept,
+        stopped: false,
+    };
+
+    let room = Room::new(window.first + window.count, CHANNELS, PLACES);
+    let room = room.expect("peer: room for channels");
+    let [buffer, answer] = long_buffers();
+    let (first, second) = buffer.split_at_mut(CALL_WORDS);
+    let mut acceptor = Acceptor::new(&room, [first, &mut second[..CALL_WORDS]]);
+    let mut clients = [const { None }; PLACES];
+
+    let answer = &mut answer[..ANSWER_WORDS];
+    listener.run(&mut clients, &mut acceptor, answer, |request, answer| {
+        // Whoever asked it to stop has its answer. It fails, to be restarted.
+        if service.stopped {
+            sap_rt::exit(1);
+        }
+        calls::serve(&mut service, request, answer)
+    });
+}
+
+/// Open a channel to the log, write a line and wait, so that the log knows
+/// this client, then one much longer than a kernel call without waiting.
+pub fn write_to_log(peer: Peer) {
+    let room = Room::new(peer.free, CHANNELS, 1).expect("peer: room for a channel");
+    let [buffer, words] = long_buffers();
+    let Ok(channel) = room.open(0, peer.endpoint, buffer) else {
+        sap_rt::exit(1);
+    };
+    let server = Object {
+        capability: peer.endpoint,
+        window: Window::NONE,
+    };
+    let mut log = log::Client(Connection::new(channel, server, Stash::none()));
+
+    let written = log.write(words, |mut params, _| params.set_text("peer: opened\n"));
+    written.map(drop).expect("peer: write");
+    let line = [b'.'; 1500];
+    let line = core::str::from_utf8(&line).expect("peer: ASCII");
+    let started = log.start_write(words, |params, _| {
+        let mut text = params.init_text(line.len() as u32 + 1);
+        text.push_str(line);
+        text.push_str("\n");
+    });
+    started.map(drop).expect("peer: start a write");
+    // Its end is this process's: nothing closes the channel.
+    core::mem::forget(log);
+    core::mem::forget(room);
 }
 
 impl Server for Service {

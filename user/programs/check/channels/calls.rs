@@ -18,7 +18,7 @@ use sap_rpc::{
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::{object, rights};
 use sap_rt::cnode::SlotRef;
-use sap_rt::{endpoint, println, untyped};
+use sap_rt::{endpoint, notification, println, untyped};
 
 use super::hostile::Random;
 use super::measure::{microseconds, time};
@@ -70,11 +70,38 @@ pub fn check_calls(info: &Env) {
         }
         disconnect(&parent, slots);
     }
+    check_gone_client(info, &mut buffer);
     println!(
         "calls come back with their results, capabilities or an exception, through the kernel, a \
          channel and both; a server refuses {refused} of 3000 damaged calls and serves on, and a \
          reply that makes no sense is an error"
     );
+}
+
+/// What a client sent before it was gone is served, even if the server hears
+/// that it is gone first.
+fn check_gone_client(info: &Env, buffer: &mut [u64]) {
+    let (parent, mut slots) = channel_resources(info);
+    let peer = connect_peer(&parent, &mut slots, Mode::ServeCalls, 1, buffer);
+    let test = Test::new(&parent, &mut slots, peer.ep);
+    let given = test.make(0, 60);
+
+    let connection = Connection::new(peer.channel, test.server(Way::Channel), Stash::none());
+    let mut client = calls::Client(connection);
+    // The server waits by now: it hears this as it wakes, and only then looks
+    // into the ring.
+    let mut direct = calls::Client(test.object);
+    direct.add(&mut words(), |_, _| ()).map(drop).expect("add");
+    notification::signal(peer.hang_up).expect("hang up");
+    let stored = client.start_store(&mut words(), |mut params, gives| {
+        params.give_capability(gives, Give::moved(given));
+    });
+    stored.map(drop).expect("start");
+
+    let taken = direct.take(&mut words(), |_, _| ()).map(drop);
+    taken.expect("what a client that is gone had stored");
+    drop(client);
+    disconnect(&parent, slots);
 }
 
 /// How calls reach the peer.

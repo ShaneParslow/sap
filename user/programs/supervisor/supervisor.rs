@@ -14,6 +14,7 @@ use sap_rt::abi::{object, rights};
 use sap_rt::endpoint::Give;
 use sap_rt::slots;
 
+use crate::channels::Channel;
 use crate::compose::Scope;
 use crate::composed::Composed;
 use crate::exports::{Client, Export};
@@ -103,6 +104,9 @@ pub struct Supervisor {
     pub endpoint: usize,
     /// Where received capabilities arrive: `MAX_EXTRA_CAPS` slots.
     pub window: usize,
+    /// Where capabilities made for a reply wait for it: as many. The reply
+    /// moves them out.
+    pub outgoing: usize,
     /// What the loader needs of the supervisor to build processes; its
     /// untyped memory is what the supervisor's own objects are made from.
     pub parent: Parent,
@@ -120,6 +124,9 @@ pub struct Supervisor {
     /// The badge the next client gets: from `ROUTE_BADGES` up, so neither
     /// unbadged calls nor capabilities a server mints are anybody's route.
     pub next_badge: usize,
+    /// The channels between clients and servers, and the next one's number.
+    pub channels: Vec<Channel>,
+    pub next_channel: usize,
 
     /// `MAX_INSTANCES` entries, on the heap: the stack is small.
     pub instances: Vec<Option<Instance>>,
@@ -140,9 +147,12 @@ impl Supervisor {
     pub fn new(endpoint: usize, parent: Parent, programs: Programs) -> Self {
         let window =
             slots::alloc_range(MAX_EXTRA_CAPS).expect("supervisor: slots for the receive window");
+        let outgoing =
+            slots::alloc_range(MAX_EXTRA_CAPS).expect("supervisor: slots for what it gives");
         Self {
             endpoint,
             window,
+            outgoing,
             parent,
             programs,
             held: Vec::new(),
@@ -150,6 +160,8 @@ impl Supervisor {
             exports: Vec::new(),
             clients: Vec::new(),
             next_badge: parent::ROUTE_BADGES,
+            channels: Vec::new(),
+            next_channel: 1,
             instances: (0..MAX_INSTANCES).map(|_| None).collect(),
             pending: Vec::new(),
             composed: (0..MAX_COMPOSED).map(|_| None).collect(),
@@ -208,7 +220,9 @@ impl Supervisor {
         let index = badge & BADGE_INDEX;
         let composed = self.composed.get(index).and_then(Option::as_ref);
         let answer = match badge & !BADGE_INDEX {
-            INSTANCE_BADGE if self.is_running(index) => self.serve_parent(index, label, words),
+            INSTANCE_BADGE if self.is_running(index) => {
+                self.serve_parent(index, label, words, caps)
+            }
             API_BADGE if self.is_running(index) => self.serve_api(index, label, words, caps),
             HANDLE_BADGE if composed.is_some() => self.serve_handle(index, label, reply),
 

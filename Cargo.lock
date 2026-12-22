@@ -347,8 +347,10 @@ version = "0.1.0"
 dependencies = [
  "capnp 0.27.2",
  "linked_list_allocator",
+ "sap-channel",
  "sap-interfaces",
  "sap-process",
+ "sap-ring",
  "sap-rpc",
  "sap-sys",
 ]
@@ -391,6 +393,7 @@ dependencies = [
  "blake3",
  "capnp 0.27.2",
  "capnpc",
+ "sap-channel",
  "sap-interfaces",
  "sap-loader",
  "sap-process",

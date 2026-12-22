@@ -27,8 +27,7 @@
 //! is described by `End`. It also reports a death: a notification can't tell
 //! that nobody is left to signal it, so whoever hears that a process ended
 //! signals the other end's notification with the badge `signal::HANG_UP`.
-//! TODO: the supervisor does this, when it makes channels between components
-//! (M6).
+//! The supervisor does both for its components (`sap_rt::channels`).
 //!
 //! **How a message travels.** One of up to half the ring is one record of the
 //! ring. A longer one is cut into pieces, records in a row with its kind and
@@ -140,6 +139,19 @@ pub enum Error {
     Corrupt,
 }
 
+/// What to do once a channel isn't used any more, for whoever mapped it: call
+/// `run` with `with`. Dropping this does it.
+pub struct Release {
+    pub run: fn([usize; 2]),
+    pub with: [usize; 2],
+}
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        (self.run)(self.with);
+    }
+}
+
 /// One end of a channel.
 pub struct Channel<'b> {
     outbound: Producer,
@@ -151,6 +163,8 @@ pub struct Channel<'b> {
     hung_up: bool,
     /// How often this end slept, waiting for a message or for room.
     pub sleeps: usize,
+    /// Last, so that it is dropped last: nothing uses the rings after it.
+    release: Option<Release>,
 }
 
 impl<'b> Channel<'b> {
@@ -177,7 +191,20 @@ impl<'b> Channel<'b> {
             outbox: end.capabilities.as_ref().map(Outbox::new),
             hung_up: false,
             sleeps: 0,
+            release: None,
         }
+    }
+
+    /// With `release` to run when the channel is dropped, for example to unmap
+    /// its rings.
+    pub fn releasing(mut self, release: Release) -> Self {
+        self.release = Some(release);
+        self
+    }
+
+    /// End the channel, for the buffer it received into.
+    pub fn into_buffer(self) -> &'b mut [u64] {
+        self.inbox.into_buffer()
     }
 
     /// Send a message, waiting while the ring lacks room for it. `kind` is

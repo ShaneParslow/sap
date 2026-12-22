@@ -138,8 +138,9 @@ fn check_reply(i: u64, blob_len: usize, body: &[u8]) {
 pub fn check_echo_service(info: &Env) {
     let (parent, mut slots) = channel_resources(info);
     let mut buffer = [0u64; 512];
-    let Connection { mut channel, ep } =
-        connect_peer(&parent, &mut slots, Mode::ServeEcho, 2, &mut buffer);
+    let Connection {
+        mut channel, ep, ..
+    } = connect_peer(&parent, &mut slots, Mode::ServeEcho, 2, &mut buffer);
 
     let mut scratch_words = [0u64; 512];
     let mut scratch = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch_words));

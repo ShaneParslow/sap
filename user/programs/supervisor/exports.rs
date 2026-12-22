@@ -26,6 +26,11 @@ pub struct Export {
     pub name: String,
     /// The endpoint's slot; 0 once it is gone.
     pub endpoint: usize,
+    /// The slot of its component's notification, which the channels of its
+    /// clients signal (`crate::channels`). It outlives the component's
+    /// instances, as the endpoint does; one for all the component's exports,
+    /// since a thread that waits for calls can wait for only one.
+    pub notification: usize,
     /// The interface's type id; 0 for unchecked.
     pub interface: u64,
 }
@@ -64,17 +69,20 @@ impl Supervisor {
     }
 
     /// Record that `endpoint` is `component`'s export described by `export`,
-    /// in the place of one that is gone if there is any.
+    /// and `notification` what its clients' channels signal, in the place of
+    /// one that is gone if there is any.
     fn add_export(
         &mut self,
         component: &str,
         export: export::Reader,
         endpoint: usize,
+        notification: usize,
     ) -> Result<(), StartError> {
         let export = Export {
             component: component.into(),
             name: text(export.get_name())?.into(),
             endpoint,
+            notification,
             interface: export.get_interface(),
         };
         match self.exports.iter_mut().find(|e| e.endpoint == 0) {
@@ -96,10 +104,15 @@ impl Supervisor {
             }
         }
 
+        if exports.is_empty() {
+            return Ok(());
+        }
+        let notification = new_object(self.parent.untyped, object::NOTIFICATION, 0)
+            .expect("supervisor: a component's notification");
         for export in exports {
             let endpoint = new_object(self.parent.untyped, object::ENDPOINT, 0)
                 .expect("supervisor: an export's endpoint");
-            self.add_export(owner, export, endpoint)?;
+            self.add_export(owner, export, endpoint, notification)?;
         }
         Ok(())
     }
@@ -120,18 +133,21 @@ impl Supervisor {
         }
 
         let chunk = self.endpoints_chunk(c)?;
+        let notification =
+            new_object(chunk, object::NOTIFICATION, 0).map_err(|_| StartError::OverLimit)?;
+        self.composed_mut(c).endpoints.push(notification);
         for export in exports {
             let endpoint =
                 new_object(chunk, object::ENDPOINT, 0).map_err(|_| StartError::OverLimit)?;
             self.composed_mut(c).endpoints.push(endpoint);
-            self.add_export(name, export, endpoint)?;
+            self.add_export(name, export, endpoint, notification)?;
         }
         Ok(())
     }
 
-    /// The untyped memory the endpoints of composition `c`'s members are
-    /// made from: one page of its payer's account for them all, allocated
-    /// the first time.
+    /// The untyped memory the endpoints and notifications of composition `c`'s
+    /// members are made from: one page of its payer's account for them all,
+    /// allocated the first time.
     fn endpoints_chunk(&mut self, c: usize) -> Result<usize, StartError> {
         let composed = self.composed_mut(c);
         if let Some((_, chunk)) = composed.chunk {
@@ -169,6 +185,9 @@ impl Supervisor {
     /// places in the table, since clients name exports by index; the places
     /// of those gone, which have no clients left, are used again.
     pub fn forget_exports(&mut self, components: &[String]) {
+        for component in components {
+            self.close_channels_of(component, false);
+        }
         for export in &mut self.exports {
             if components.contains(&export.component) {
                 export.endpoint = 0;

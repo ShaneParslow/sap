@@ -23,6 +23,8 @@ pub mod label {
     /// In a reply: the call wasn't taken, because answers from before it wait
     /// for room in the ring.
     pub const BUSY: usize = 0x7272;
+    /// In a reply to `IN_RING`: the server has no channel to this caller.
+    pub const NO_CHANNEL: usize = 0x7273;
 }
 
 /// The question of a call that is answered by the kernel's REPLY: there is no

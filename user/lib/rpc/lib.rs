@@ -52,7 +52,7 @@ pub use capabilities::{Capabilities, Gives, Window};
 pub use connection::{Connection, OPEN_CALLS, Question, Stash};
 pub use direct::{Object, label};
 pub use exception::{Exception, Kind};
-pub use listener::{ClientChannel, Listener};
+pub use listener::{Channels, ClientChannel, Listener, NoChannels};
 pub use message::{
     Answer, Answered, CALL_WORDS, CAPABILITY_WORDS, Method, RETURN_WORDS, Reply, Request,
 };

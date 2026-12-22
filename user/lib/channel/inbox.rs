@@ -50,6 +50,10 @@ impl<'b> Inbox<'b> {
         }
     }
 
+    pub fn into_buffer(self) -> &'b mut [u64] {
+        self.buffer
+    }
+
     /// An error if the other end broke the rules.
     pub fn check(&self) -> Result<(), Error> {
         match self.state {

@@ -217,6 +217,7 @@ impl Supervisor {
             if is_member {
                 self.stop_started_by(index);
                 let instance = self.instances[index].take().expect("supervisor: a member");
+                self.close_channels_of(&instance.name, false);
                 self.destroy(instance);
             }
         }

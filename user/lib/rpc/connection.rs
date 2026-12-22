@@ -246,10 +246,12 @@ impl Caller for Connection<'_> {
 
         self.send(question, &words[..len], &gives)?;
         let reply = direct::ask(&self.server, label::IN_RING, words, 0, &none)?;
-        if reply.label != label::IN_RING {
-            return Err(Error::Kernel(sap_sys::sys::Error(reply.label)));
+        match reply.label {
+            label::IN_RING => self.answer(question, words),
+            // The server is another process than the one that had the channel.
+            label::NO_CHANNEL => Err(Error::Closed),
+            error => Err(Error::Kernel(sap_sys::sys::Error(error))),
         }
-        self.answer(question, words)
     }
 }
 

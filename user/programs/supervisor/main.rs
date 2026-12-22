@@ -14,7 +14,8 @@
 //!   its process built by `launch` from its `memory`.
 //! - A component's *exports* are the endpoints it serves, which the
 //!   supervisor owns, and their *clients* the components given capabilities
-//!   to them (`exports`).
+//!   to them (`exports`). A client may ask for a *channel* to its server
+//!   (`channels`).
 //! - The supervisor's own composition is the one in its bootstrap message.
 //!   Components join it at runtime through the `Compositions` interface
 //!   (`compose`), which the resolver uses. When it ends, the supervisor
@@ -39,6 +40,7 @@
 extern crate alloc;
 
 mod api;
+mod channels;
 mod compose;
 mod composed;
 mod exports;
@@ -70,7 +72,7 @@ use sap_rt::abi::object;
 use sap_rt::runtime::{self, Memory, Resources};
 use sap_rt::{account, endpoint, println, startup};
 
-use crate::objects::{new_object, new_slot};
+use crate::objects::{new_object, new_slot, slot};
 use crate::programs::Programs;
 use crate::supervisor::{Answer, Supervisor};
 
@@ -180,6 +182,10 @@ fn serve(mut supervisor: Supervisor, endpoint: usize) -> ! {
         match supervisor.handle(badge, label, words, message.info.extra_caps(), reply) {
             Some(Answer::Reply(label, words, caps)) => {
                 let _ = endpoint::reply(reply, label, &words, &caps);
+                // Those the caller had no room for go.
+                for give in caps.iter().filter(|give| give.moved) {
+                    let _ = slot(give.cptr).delete();
+                }
             }
             Some(Answer::Later) => reply = supervisor.fresh_reply(),
             Some(Answer::Nothing) => {}

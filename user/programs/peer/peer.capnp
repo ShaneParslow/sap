@@ -44,6 +44,13 @@ struct PeerBootstrap $Component.program("peer")
     # Serve `Calls` (`interfaces/test/calls.capnp`) on `endpoint`, with the
     # reply object of `channel`.
     serveCalls @19 :Void;
+    # As a component: serve `Calls` on `endpoint`, its export, to clients that
+    # may open channels (`sap_rt::channels`), and fail when asked to stop.
+    serveOpened @20 :Void;
+    # As a component whose `endpoint` calls the log: open a channel to it,
+    # write there, and fault while the log has yet to answer. Without a
+    # channel it exits instead.
+    openAndCrash @21 :Void;
   }
 
   # For the channel modes: two rings of `dataPages` data pages each, this

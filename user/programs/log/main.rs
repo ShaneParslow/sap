@@ -5,6 +5,9 @@
 //! its route, says which component a badge is (`parent::CLIENT`). The
 //! service asks once per client and remembers.
 //!
+//! Clients that open a channel to it (`sap_rt::channels`) can send longer
+//! texts, and go on before they are written.
+//!
 //! It runs without a heap.
 //! TODO: own the console (the UART, from the device supervisor) instead of
 //! the debug syscall; levels, a ring of recent lines, readers (I6).
@@ -34,13 +37,22 @@ use sap_process::{Startup, parent, process_slot};
 use sap_rpc::{Exception, Gives, Listener, Request, Window};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::object;
+use sap_rt::channels::{Acceptor, Room};
 use sap_rt::cnode::SlotRef;
 use sap_rt::print::Console;
 use sap_rt::{account, endpoint, startup, untyped};
 
-/// How many clients the service remembers the names of; later ones are
-/// asked about on every call.
+/// How many clients the service remembers the names of. One more takes the
+/// place of the one that came first.
 const MAX_CLIENTS: usize = 16;
+
+/// How many clients have a channel at once, and the longest call they make
+/// through one, in words.
+const MAX_CHANNELS: usize = 4;
+const CALL_WORDS: usize = 512;
+
+/// Where the channels are mapped: addresses nothing else here uses.
+const CHANNELS: usize = 0x3c_0000_0000;
 
 struct Client {
     badge: usize,
@@ -128,19 +140,30 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
         // No call on a log brings capabilities.
         window: Window::NONE,
     };
+    let room = Room::new(reply + 1, CHANNELS, MAX_CHANNELS).expect("log: room for channels");
+    let mut buffers = [[0; CALL_WORDS]; MAX_CHANNELS];
+    let mut acceptor = Acceptor::new(&room, buffers.each_mut().map(|buffer| &mut buffer[..]));
+    let mut channels = [const { None }; MAX_CHANNELS];
+
     let mut service = Service {
         clients: [const { None }; MAX_CLIENTS],
+        next: 0,
     };
     let mut answer = [0; MAX_MESSAGE_LENGTH];
-    let error = listener.run(&mut [], &mut answer, |request, answer| {
-        log::serve(&mut service, request, answer)
-    });
+    let error = listener.run(
+        &mut channels,
+        &mut acceptor,
+        &mut answer,
+        |request, answer| log::serve(&mut service, request, answer),
+    );
     panic!("log: receive: {error:?}");
 }
 
 /// The log, as every client has it.
 struct Service {
     clients: [Option<Client>; MAX_CLIENTS],
+    /// The place of the next one, in turn.
+    next: usize,
 }
 
 impl log::Server for Service {
@@ -160,9 +183,8 @@ impl log::Server for Service {
 
         let mut client = Client::ask(badge).ok_or_else(|| Exception::failed("not a client"))?;
         client.write(text);
-        if let Some(free) = self.clients.iter_mut().find(|c| c.is_none()) {
-            *free = Some(client);
-        }
+        self.clients[self.next] = Some(client);
+        self.next = (self.next + 1) % MAX_CLIENTS;
         Ok(())
     }
 }

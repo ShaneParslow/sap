@@ -46,6 +46,8 @@ pub enum Mode {
     AnswerThenCrash,
     AnswerCalls,
     ServeCalls,
+    ServeOpened,
+    OpenAndCrash,
 }
 
 /// A peer's bootstrap message and its length, built in a buffer of its
@@ -72,6 +74,8 @@ pub fn peer_bootstrap(mode: Mode, data_pages: usize) -> ([u8; 256], usize) {
         Mode::AnswerThenCrash => m.set_answer_then_crash(()),
         Mode::AnswerCalls => m.set_answer_calls(()),
         Mode::ServeCalls => m.set_serve_calls(()),
+        Mode::ServeOpened => m.set_serve_opened(()),
+        Mode::OpenAndCrash => m.set_open_and_crash(()),
     }
     let mut channel = bootstrap.init_channel();
     channel.set_data_pages(data_pages as u32);
@@ -316,7 +320,7 @@ pub fn check_process(info: &Env) {
 
 /// A route of a component started through the Supervisor interface.
 #[derive(Clone, Copy)]
-enum To<'a> {
+pub enum To<'a> {
     Passed(u32),
     Client(&'a str, &'a str),
     Serve(&'a str),
@@ -326,18 +330,18 @@ enum To<'a> {
 
 /// A component to start through the Supervisor interface: `program` in a 2 MiB
 /// account, built from 1 MiB of it.
-struct Component<'a> {
-    name: &'a str,
-    program: &'a [u8],
-    bootstrap: &'a [u8],
-    routes: &'a [To<'a>],
-    exports: &'a [&'a str],
-    on_end: OnEnd,
-    reservation: u64,
+pub struct Component<'a> {
+    pub name: &'a str,
+    pub program: &'a [u8],
+    pub bootstrap: &'a [u8],
+    pub routes: &'a [To<'a>],
+    pub exports: &'a [&'a str],
+    pub on_end: OnEnd,
+    pub reservation: u64,
 }
 
 impl<'a> Component<'a> {
-    fn new(name: &'a str, program: &'a [u8], bootstrap: &'a [u8]) -> Self {
+    pub fn new(name: &'a str, program: &'a [u8], bootstrap: &'a [u8]) -> Self {
         Self {
             name,
             program,
@@ -366,7 +370,7 @@ fn fill(mut c: component::Builder, component: &Component) {
     terms.set_limit(component.reservation.max(2 << 20));
     terms.set_process_bits(20);
     limits.set_priority(255);
-    limits.set_cnode_bits(6);
+    limits.set_cnode_bits(8);
     limits.set_stack_pages(4);
     let mut routes = c.init_imports(component.routes.len() as u32);
     for (i, &to) in component.routes.iter().enumerate() {
@@ -388,7 +392,7 @@ fn fill(mut c: component::Builder, component: &Component) {
 /// `Supervisor.start` with `component`, paid from check's account, with
 /// `passed` (copied); the handle's slot and the first of its exports'
 /// capabilities, or the reply's label.
-fn start(info: &Env, component: &Component, passed: &[usize]) -> Result<(usize, usize), usize> {
+pub fn start(info: &Env, component: &Component, passed: &[usize]) -> Result<(usize, usize), usize> {
     let mut scratch = [0u64; 128];
     let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
     let mut message = Builder::new(&mut allocator);

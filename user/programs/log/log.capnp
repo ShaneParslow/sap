@@ -8,7 +8,7 @@ using Component = import "/system/component.capnp";
 struct LogBootstrap $Component.program("log")
     $Component.exports([(name = "log", interface = "system/log.capnp:Log")])
     $Component.defaultLimits((memory = (reservation = 2097152, limit = 2097152, processBits = 20),
-                              priority = 255, cnodeBits = 6, stackPages = 4)) {
+                              priority = 255, cnodeBits = 8, stackPages = 12)) {
   # The receive side of the service's export.
   endpoint @0 :UInt32 $Component.serves("log");
 }

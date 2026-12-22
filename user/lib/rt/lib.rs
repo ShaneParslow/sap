@@ -1,7 +1,8 @@
 //! The runtime for sap user programs: the entry point, text output (to the
 //! log, or the kernel's debug console), the panic handler, a slot
 //! allocator, locks, and (with the `heap` feature, on by default) a heap
-//! for `alloc`; calls on memory accounts (`account`). A program provides
+//! for `alloc`; calls on memory accounts (`account`); channels to servers and
+//! clients (`channels`). A program provides
 //! `sap_main`, and starts the runtime with `runtime::start` before it uses
 //! slots, locks or the heap.
 //!
@@ -21,6 +22,7 @@
 
 mod arch;
 pub mod account;
+pub mod channels;
 pub mod print;
 #[cfg(feature = "heap")]
 pub mod heap;

@@ -87,8 +87,9 @@ fn time_channel(info: &Env, data: &[u8], data_pages: usize) -> [u64; SIZES.len()
 fn time_transfer(info: &Env, data: &[u8]) -> [u64; SIZES.len()] {
     let (parent, mut slots) = channel_resources(info);
     let mut buffer = [0u64; 1];
-    let Connection { mut channel, ep } =
-        connect_peer(&parent, &mut slots, Mode::SumBytes, 1, &mut buffer);
+    let Connection {
+        mut channel, ep, ..
+    } = connect_peer(&parent, &mut slots, Mode::SumBytes, 1, &mut buffer);
     let (mut sender, first) = transfer_sender(&parent, &mut slots);
     print_page_costs(info, first);
 
@@ -196,8 +197,9 @@ const SHORT: [usize; 5] = [1, 4, 16, 64, MAX_MESSAGE_LENGTH];
 fn time_calls(info: &Env, label: usize) -> [u64; SHORT.len()] {
     let (parent, mut slots) = channel_resources(info);
     let mut buffer = [0u64; MAX_MESSAGE_LENGTH];
-    let Connection { mut channel, ep } =
-        connect_peer(&parent, &mut slots, Mode::AnswerCalls, 4, &mut buffer);
+    let Connection {
+        mut channel, ep, ..
+    } = connect_peer(&parent, &mut slots, Mode::AnswerCalls, 4, &mut buffer);
 
     let words: [usize; MAX_MESSAGE_LENGTH] = core::array::from_fn(|i| i * 3 + 1);
     let as_u64 = words.map(|word| word as u64);

@@ -4,7 +4,8 @@
 //! - `call`: a call over an endpoint and an isolation check;
 //! - `echoWords`, `serveEcho`, `misbehave`, `sumBytes`, `echoMessages`,
 //!   `exchange`, `answerThenCrash`: the other end of a channel (`channels`);
-//! - `serveCalls`: a server of `Calls` (`calls`);
+//! - `serveCalls`, `serveOpened`: a server of `Calls` (`calls`);
+//! - `openAndCrash`: a client that faults with calls on their way;
 //! - `exit` and `crash`: exit with a code, or fault, for checking how a
 //!   process manager hears of either;
 //! - `restartable`: serve an export until asked to fault, for checking that
@@ -105,11 +106,13 @@ fn bootstrap(startup: &'static Startup) -> Result<(Mode, Peer), BadBootstrap> {
     let channel = bootstrap.get_channel();
     let peer = match mode {
         Mode::Exit(_) | Mode::Crash(()) => nothing,
-        Mode::Call(()) | Mode::Restartable(()) => Peer {
-            endpoint: import(bootstrap.get_endpoint())?,
-            free: startup.free.start,
-            ..nothing
-        },
+        Mode::Call(()) | Mode::Restartable(()) | Mode::ServeOpened(()) | Mode::OpenAndCrash(()) => {
+            Peer {
+                endpoint: import(bootstrap.get_endpoint())?,
+                free: startup.free.start,
+                ..nothing
+            }
+        }
         Mode::EchoWords(())
         | Mode::ServeEcho(())
         | Mode::Misbehave(())
@@ -151,6 +154,11 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
         }
         Mode::AnswerCalls(()) => channels::answer_calls(peer),
         Mode::ServeCalls(()) => calls::serve(peer),
+        Mode::ServeOpened(()) => calls::serve_opened(peer),
+        Mode::OpenAndCrash(()) => {
+            calls::write_to_log(peer);
+            crash();
+        }
         Mode::Exit(code) => sap_rt::exit(code as usize),
         Mode::Crash(()) => crash(),
         Mode::Restartable(()) => restartable(peer),
@@ -165,19 +173,25 @@ fn crash() {
     let _ = unsafe { core::ptr::read_volatile(mapped::<usize>(0x1000)) };
 }
 
-/// Serve `Restartable` on `peer.endpoint`, for checking restart: `count`
-/// answers how many calls this process has answered, `crash` faults. Its
-/// supervisor starts it again with a count of 0.
-fn restartable(peer: Peer) {
-    let (page, answer) = (peer.free, peer.free + 1);
-    account::allocate(process_slot::ACCOUNT, 12, process_slot::CNODE, page)
+/// Make a reply object, from a page of this process's account, with the two
+/// slots from `free`; its slot, the second.
+fn reply_object(free: usize) -> usize {
+    account::allocate(process_slot::ACCOUNT, 12, process_slot::CNODE, free)
         .expect("peer: a page of its account");
     let root = SlotRef {
         root: process_slot::CNODE,
         index: 0,
         depth: 0,
     };
-    untyped::retype(page, object::REPLY, 0, root, answer, 1).expect("peer: reply object");
+    untyped::retype(free, object::REPLY, 0, root, free + 1, 1).expect("peer: reply object");
+    free + 1
+}
+
+/// Serve `Restartable` on `peer.endpoint`, for checking restart: `count`
+/// answers how many calls this process has answered, `crash` faults. Its
+/// supervisor starts it again with a count of 0.
+fn restartable(peer: Peer) {
+    let answer = reply_object(peer.free);
     let mut answered = 0;
     loop {
         let message = endpoint::recv(peer.endpoint, answer, &mut []).expect("peer: receive");

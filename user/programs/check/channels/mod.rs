@@ -2,8 +2,8 @@
 //! words and Cap'n Proto over them, `messages` their length, their order and
 //! their end, `capabilities` the capabilities that come with them, `hostile`
 //! what a process that breaks the rules can do, and `measure` what a round
-//! trip costs, beside page transfer. `calls` checks calls (`sap-rpc`), and
-//! `capnp` Cap'n Proto on its own.
+//! trip costs, beside page transfer. `calls` checks calls (`sap-rpc`),
+//! `opened` channels the supervisor makes, and `capnp` Cap'n Proto on its own.
 //! This file sets a channel up with a `peer`.
 
 mod calls;
@@ -13,6 +13,7 @@ mod echo;
 mod hostile;
 mod measure;
 mod messages;
+mod opened;
 
 pub use calls::{check_calls, measure_methods};
 pub use capabilities::check_capabilities;
@@ -21,6 +22,7 @@ pub use echo::{check_echo_service, check_word_echo};
 pub use hostile::check_hostile;
 pub use measure::{measure_calls, measure_transfer};
 pub use messages::check_messages;
+pub use opened::check_opened;
 
 use sap_channel::{Capabilities, Channel, End, MAX_CAPABILITIES, SLOT_BITS, signal};
 use sap_loader::{self as loader, Give, LAUNCH, Launch, Parent, Slots};
@@ -54,6 +56,8 @@ const SLOTS: usize = 640;
 struct Connection<'b> {
     channel: Channel<'b>,
     ep: usize,
+    /// Tells the peer that check is gone.
+    hang_up: usize,
 }
 
 /// Load a peer in `mode` and connect it by a channel of two rings with
@@ -117,6 +121,12 @@ fn connect_peer<'b>(
     expect(
         "hang-up signal",
         slot(hang_up).mint_from(slot(mine), rights::WRITE, signal::HANG_UP),
+        Ok(()),
+    );
+    let hang_up_theirs = take();
+    expect(
+        "the other hang-up signal",
+        slot(hang_up_theirs).mint_from(slot(theirs), rights::WRITE, signal::HANG_UP),
         Ok(()),
     );
 
@@ -237,7 +247,11 @@ fn connect_peer<'b>(
     // SAFETY: both rings are mapped here with the rights each end needs,
     // and this is the only channel made of them.
     let channel = unsafe { Channel::new(end, buffer) };
-    Connection { channel, ep }
+    Connection {
+        channel,
+        ep,
+        hang_up: hang_up_theirs,
+    }
 }
 
 /// A thread, `thread` its TCB, that hangs a channel up when its peer ends:

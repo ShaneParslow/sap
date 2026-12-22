@@ -54,11 +54,50 @@ pub mod parent {
     /// isn't a client of the caller's exports.
     pub const CLIENT: usize = 0x101;
     pub const NO_SUCH_CLIENT: usize = 1;
+    /// A call for a channel to the server of an export: with it goes the
+    /// capability the process calls that server with, which its parent gave
+    /// it. The reply's label is 0, its word 0 the channel's number, and its
+    /// capabilities the process's end of it (`channel`); or its label is
+    /// `NO_CHANNEL`, if the parent won't make one, or not a second one. The
+    /// server then has to hear of it, by a call (`sap_rpc::label::IN_RING`).
+    pub const OPEN_CHANNEL: usize = 0x102;
+    /// A call for the other end, by the server: word 0 is the badge its
+    /// client calls with. The reply is that of `OPEN_CHANNEL`, and its word 1
+    /// the bit of the server's notification that says that the client is
+    /// gone. All the server's channels signal the same notification.
+    pub const ACCEPT_CHANNEL: usize = 0x103;
+    pub const NO_CHANNEL: usize = 1;
+    /// A call that says that the process doesn't use its end of a channel
+    /// any more, once nothing of it is mapped: word 0 is its number. The
+    /// other end hears that this one is gone.
+    pub const CLOSE_CHANNEL: usize = 0x104;
     /// The longest name a `CLIENT` reply carries.
     pub const MAX_NAME: usize = 64;
     /// Clients' badges on a supervisor's exports start here; a server
     /// minting capabilities to its own export uses badges below.
     pub const ROUTE_BADGES: usize = 1 << 32;
+}
+
+/// An end of a channel (`sap-channel`) as a parent gives it to a process:
+/// what each capability is, by its place among those of the reply to
+/// `parent::OPEN_CHANNEL` and `parent::ACCEPT_CHANNEL`.
+pub mod channel {
+    /// The data pages of each of the two rings, and all pages of one, in the
+    /// order of `sap_ring::Layout`. Each is a frame to map, with no more
+    /// rights than this end should have.
+    pub const DATA_PAGES: usize = 4;
+    pub const RING_PAGES: usize = DATA_PAGES + 2;
+    /// The first page of the ring this end reads, and of the one it writes.
+    pub const INBOUND: usize = 0;
+    pub const OUTBOUND: usize = RING_PAGES;
+    /// This end's notification, to wait on, and the signal to the other's.
+    pub const NOTIFICATION: usize = 2 * RING_PAGES;
+    pub const DOORBELL: usize = NOTIFICATION + 1;
+    /// The CNode that capabilities to this end travel through, and the one it
+    /// may only put them into.
+    pub const TAKE_FROM: usize = NOTIFICATION + 2;
+    pub const PUT_INTO: usize = NOTIFICATION + 3;
+    pub const CAPABILITIES: usize = NOTIFICATION + 4;
 }
 
 /// `Startup::flags`.

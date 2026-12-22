@@ -11,7 +11,7 @@ use alloc::string::String;
 
 use sap_interfaces::supervisor_capnp::{OnEnd, component, route};
 use sap_process::{parent, process_slot};
-use sap_rt::abi::{fault, rights};
+use sap_rt::abi::fault;
 use sap_rt::sys::time;
 use sap_rt::{exit, println, slots};
 
@@ -117,7 +117,8 @@ impl Supervisor {
             return Err(StartError::BadComponent);
         };
 
-        let parent_rights = rights::WRITE | rights::GRANT;
+        // It gives capabilities in some calls, and gets some back.
+        let parent_rights = CLIENT_RIGHTS;
         let instance = Instance {
             name,
             component: kept,
@@ -138,15 +139,25 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Handle a message from instance `index` on its parent capability: a
-    /// question about a client of its exports, its exit, or a fault. The
-    /// last two end the instance, or restart it if it failed and its
-    /// component says so.
-    pub fn serve_parent(&mut self, index: usize, label: usize, words: &[usize]) -> Answer {
+    /// Handle a message from instance `index` on its parent capability, with
+    /// `caps` capabilities in the receive window: a question about a client of
+    /// its exports, a request about a channel, its exit, or a fault. The last
+    /// two end the instance, or restart it if it failed and its component says
+    /// so.
+    pub fn serve_parent(
+        &mut self,
+        index: usize,
+        label: usize,
+        words: &[usize],
+        caps: usize,
+    ) -> Answer {
         let first = words.first().copied().unwrap_or(0);
         let name = &self.instance(index).name;
         let (success, end) = match label {
             parent::CLIENT => return self.name_client(index, first),
+            parent::OPEN_CHANNEL => return self.open_channel(index, caps),
+            parent::ACCEPT_CHANNEL => return self.accept_channel(index, first),
+            parent::CLOSE_CHANNEL => return self.close_channel(index, first),
 
             parent::EXIT => {
                 if first == 0 {
@@ -196,6 +207,8 @@ impl Supervisor {
     fn restart(&mut self, index: usize, end: End) {
         // What it started goes with it: its account's children do.
         self.stop_started_by(index);
+        let name = self.instance(index).name.clone();
+        self.close_channels_of(&name, true);
         let mut instance = self.instances[index]
             .take()
             .expect("supervisor: no such instance");
@@ -257,6 +270,7 @@ impl Supervisor {
         let Some(instance) = self.instances[index].take() else {
             return;
         };
+        self.close_channels_of(&instance.name, false);
         let composed = instance.composed;
         let ends_composition = instance.on_end == OnEnd::EndComposition;
         self.destroy(instance);
