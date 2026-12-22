@@ -13,7 +13,7 @@ use sap_abi::args::{asid_pool_assign, frame_get_address, frame_map, page_table_m
 use sap_abi::{attr, error, label, rights};
 
 use super::caps::{ArchCap, PtMapping};
-use super::paging::{self, Entry, MapError, USER_END};
+use super::paging::{self, MapError, USER_END};
 use crate::cap::Cap;
 use crate::global::Global;
 use crate::invocation::{Message, Result};
@@ -361,28 +361,23 @@ pub fn finalise(cap: ArchCap, last: bool) {
     }
 }
 
-/// Clear the entry at `level` for `va` in address space `asid`, if it still
-/// points at `pa`.
+/// Unmap the page or table at physical `pa` from `va` in address space
+/// `asid`, if the entry at `level` still points at it.
 fn unmap(asid: u16, va: usize, level: usize, pa: usize) {
     let Some(root) = asid_root(asid) else {
         return;
     };
     // SAFETY: the ASID table names live roots.
-    let Some(place) = (unsafe { paging::entry_at(root, va, level) }) else {
+    let cleared = unsafe { paging::clear_entry(root, va, level, pa) };
+    if !cleared {
         return;
-    };
+    }
 
-    // SAFETY: entry_at's pointer, used at once.
-    let entry = unsafe { *place };
-    if entry.is_valid() && entry.pa() == pa {
-        // SAFETY: as above.
-        unsafe { *place = Entry::EMPTY };
-        // A table entry covers more than one page; flush the whole space.
-        if level == 0 {
-            paging::flush_page(asid, va);
-        } else {
-            paging::flush_asid(asid);
-        }
+    // A table entry covers more than one page; flush the whole space.
+    if level == 0 {
+        paging::flush_page(asid, va);
+    } else {
+        paging::flush_asid(asid);
     }
 }
 
@@ -416,12 +411,7 @@ pub mod audit {
 
         let level = (size_bits as usize - 12) / 9;
         // SAFETY: the ASID table names live roots.
-        let place = unsafe { paging::entry_at(root, va, level) };
-        place.is_some_and(|e| {
-            // SAFETY: entry_at's pointer, read at once.
-            let entry = unsafe { *e };
-            entry.is_valid() && entry.pa() == pa
-        })
+        unsafe { paging::points_at(root, va, level, pa) }
     }
 
     /// Check every address space the ASID table names: its root and every

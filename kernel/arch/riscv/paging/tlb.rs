@@ -1,0 +1,83 @@
+//! Which address space is active, and the translations the hardware caches.
+//!
+//! The `satp` register names the active address space: its root table and an
+//! address-space identifier (ASID). The TLB caches translations tagged with
+//! the ASID, so switching needs no flush, but an entry changed or removed
+//! must be flushed (`sfence.vma`) before the kernel relies on the change.
+//! Hardware may implement fewer ASID bits than the kernel hands out, or
+//! none: address spaces whose ASID doesn't fit run as ASID 0, and are
+//! flushed by flushing everything.
+
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+use riscv::register::satp;
+
+/// How many ASID bits the hardware implements (0 to 16), found at boot.
+static ASID_BITS: AtomicUsize = AtomicUsize::new(0);
+
+/// Find how many ASID bits `satp` implements: write all ones and read back
+/// what sticks (the privileged specification's method).
+///
+/// Called once at boot, in the kernel's address space, before any other is
+/// active. Until then every address space runs as ASID 0.
+pub(super) fn probe_asid_bits() -> usize {
+    let saved = satp::read();
+    // SAFETY: same root and mode, only the ASID changes; the kernel's
+    // mappings are global, so they stay valid under any ASID.
+    unsafe { satp::set(satp::Mode::Sv39, 0xffff, saved.ppn()) };
+    let bits = satp::read().asid().count_ones() as usize;
+    // SAFETY: restores the previous value.
+    unsafe { satp::set(satp::Mode::Sv39, saved.asid(), saved.ppn()) };
+
+    ASID_BITS.store(bits, Ordering::Relaxed);
+    bits
+}
+
+/// Whether the hardware can tell address space `asid` apart by its
+/// identifier.
+fn hardware_asid(asid: u16) -> bool {
+    (asid as usize) < 1 << ASID_BITS.load(Ordering::Relaxed)
+}
+
+/// Switch to the address space rooted at physical address `root` with
+/// identifier `asid`, unless it is already active. With hardware ASIDs the
+/// TLB keeps every space's entries apart, so switching flushes nothing;
+/// without them, every switch flushes the TLB.
+pub fn activate_root(root: usize, asid: u16) {
+    let current = satp::read();
+    let hardware = if hardware_asid(asid) {
+        asid as usize
+    } else {
+        0
+    };
+    if current.ppn() == root >> 12 && current.asid() == hardware {
+        return;
+    }
+
+    // SAFETY: user address spaces share the kernel's upper half, so the
+    // kernel stays mapped across the switch.
+    unsafe { satp::set(satp::Mode::Sv39, hardware, root >> 12) };
+    if hardware == 0 {
+        riscv::asm::sfence_vma_all();
+    }
+}
+
+/// Flush the TLB entry for `va` in address space `asid`.
+pub(in crate::arch) fn flush_page(asid: u16, va: usize) {
+    if hardware_asid(asid) {
+        riscv::asm::sfence_vma(asid as usize, va);
+    } else {
+        riscv::asm::sfence_vma_all();
+    }
+}
+
+/// Flush every TLB entry of address space `asid` (before it is reused).
+pub(in crate::arch) fn flush_asid(asid: u16) {
+    if hardware_asid(asid) {
+        // SAFETY: sfence.vma only invalidates TLB entries; rs1 = zero
+        // means every address.
+        unsafe { core::arch::asm!("sfence.vma zero, {}", in(reg) asid as usize, options(nostack)) };
+    } else {
+        riscv::asm::sfence_vma_all();
+    }
+}
