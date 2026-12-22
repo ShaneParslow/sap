@@ -5,7 +5,7 @@
 # capability was made for (`supervisor.capnp`), so a program can't write
 # as another.
 #
-# Calls follow the convention in `README.md`.
+# Calls are Cap'n Proto RPC over kernel calls (`user/lib/rpc`).
 # TODO: levels, a ring of recent lines, readers, keeping it in the store
 # (design/userspace.md).
 

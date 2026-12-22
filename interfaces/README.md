@@ -20,7 +20,7 @@ A call on an interface is one kernel message on a capability to the server,
 whose badge says which object it is, and for which client. Interfaces are
 moving from the second form to the first:
 
-**Cap'n Proto RPC** (the test interface `Calls`). The message is a
+**Cap'n Proto RPC** (`Log`, and the test interface `Calls`). The message is a
 `Call` or `Return` of `system/rpc.capnp`, a single segment without a segment
 table, with the label `sap_rpc::LABEL`; capability fields are indices into its
 table of capabilities. `user/lib/rpc` implements it, and programs use the
@@ -42,6 +42,6 @@ A call on a capability that isn't an endpoint is answered by the kernel
 instead, with its error code as the label. An RPC reply can't be mistaken for
 that; the labels of the plain form can (design/kernel.md in sap-docs).
 
-TODO: move the log's, the supervisor's and the resolver's interfaces to RPC; memory
+TODO: move the supervisor's and the resolver's interfaces to RPC; memory
 accounts stay plain, since the heap grows through them. own/borrow
 annotations, and promises.

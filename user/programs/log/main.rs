@@ -28,10 +28,10 @@ use core::fmt::Write;
 
 use capnp::message::{Reader, ReaderOptions, SegmentArray};
 use components::log_capnp::log_bootstrap;
-use sap_interfaces::log_capnp::log::write_params;
-use sap_interfaces::{methods, words};
+use sap_interfaces::log_capnp::log::{write_params, write_results};
+use sap_interfaces::rpc::log;
 use sap_process::{Startup, parent, process_slot};
-use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
+use sap_rpc::{Exception, Gives, Listener, Request, Window};
 use sap_rt::abi::object;
 use sap_rt::cnode::SlotRef;
 use sap_rt::print::Console;
@@ -40,10 +40,6 @@ use sap_rt::{account, endpoint, startup, untyped};
 /// How many clients the service remembers the names of; later ones are
 /// asked about on every call.
 const MAX_CLIENTS: usize = 16;
-
-/// Reply labels.
-const OK: usize = 0;
-const BAD_REQUEST: usize = 1;
 
 struct Client {
     badge: usize,
@@ -124,42 +120,45 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     };
     untyped::retype(page, object::REPLY, 0, root, reply, 1).expect("log: reply object");
 
-    let mut clients: [Option<Client>; MAX_CLIENTS] = [const { None }; MAX_CLIENTS];
-    let mut words = [0usize; MAX_MESSAGE_LENGTH];
-    loop {
-        let message = endpoint::recv(endpoint, reply, &mut words).expect("log: receive");
-        let words = &words[..message.info.length()];
-        let label = if message.info.label() == methods::log::WRITE {
-            write(&mut clients, message.badge, words)
-        } else {
-            BAD_REQUEST
-        };
-        let _ = endpoint::reply(reply, label, &[], &[]);
-    }
+    let listener = Listener {
+        endpoint,
+        reply,
+        space: process_slot::CNODE,
+        // No call on a log brings capabilities.
+        window: Window::NONE,
+    };
+    let mut service = Service {
+        clients: [const { None }; MAX_CLIENTS],
+    };
+    let error = listener.run(|request, answer| log::serve(&mut service, request, answer));
+    panic!("log: receive: {error:?}");
 }
 
-/// Serve a `write` from the client with `badge`; the reply's label.
-fn write(clients: &mut [Option<Client>; MAX_CLIENTS], badge: usize, words: &[usize]) -> usize {
-    let segment = [words::bytes(words)];
-    let reader = words::reader(&segment);
-    let Some(text) = reader
-        .get_root::<write_params::Reader>()
-        .and_then(|t| t.get_text())
-        .ok()
-        .and_then(|t| t.to_str().ok())
-    else {
-        return BAD_REQUEST;
-    };
-    if let Some(client) = clients.iter_mut().flatten().find(|c| c.badge == badge) {
+/// The log, as every client has it.
+struct Service {
+    clients: [Option<Client>; MAX_CLIENTS],
+}
+
+impl log::Server for Service {
+    fn write(
+        &mut self,
+        request: &Request,
+        params: write_params::Reader,
+        _: write_results::Builder,
+        _: &mut Gives,
+    ) -> Result<(), Exception> {
+        let text = params.get_text()?.to_str()?;
+        let badge = request.badge;
+        if let Some(client) = self.clients.iter_mut().flatten().find(|c| c.badge == badge) {
+            client.write(text);
+            return Ok(());
+        }
+
+        let mut client = Client::ask(badge).ok_or_else(|| Exception::failed("not a client"))?;
         client.write(text);
-        return OK;
+        if let Some(free) = self.clients.iter_mut().find(|c| c.is_none()) {
+            *free = Some(client);
+        }
+        Ok(())
     }
-    let Some(mut client) = Client::ask(badge) else {
-        return BAD_REQUEST;
-    };
-    client.write(text);
-    if let Some(free) = clients.iter_mut().find(|c| c.is_none()) {
-        *free = Some(client);
-    }
-    OK
 }

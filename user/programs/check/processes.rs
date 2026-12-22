@@ -8,8 +8,10 @@ use crate::{Env, expect, slot, untyped_at_least};
 use alloc::vec;
 use alloc::vec::Vec;
 use capnp::message::{Builder, SingleSegmentAllocator};
-use sap_interfaces::methods::{compositions, instance, log, restartable, supervisor};
+use sap_interfaces::log_capnp::log::{write_params, write_results};
+use sap_interfaces::methods::{compositions, instance, restartable, supervisor};
 use sap_interfaces::restartable_capnp::restartable::count_results;
+use sap_interfaces::rpc::log;
 use sap_interfaces::supervisor_capnp::compositions::add_params;
 use sap_interfaces::supervisor_capnp::instance::wait_results;
 use sap_interfaces::supervisor_capnp::supervisor::start_params;
@@ -18,6 +20,8 @@ use sap_interfaces::words;
 use sap_loader::{self as loader, Give, LAUNCH, Launch, LoadError, Parent, Slots};
 use sap_process::{parent, process_slot};
 use sap_ring::as_bytes_mut;
+use sap_rpc::{Caller, Kind, Method, Object};
+use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::{attr, error, fault, object, rights};
 use sap_rt::cnode::SlotRef;
 use sap_rt::sys::Error;
@@ -854,26 +858,38 @@ pub fn check_instances(info: &Env) {
 /// server it is a client of, so `check`, which serves nothing, learns
 /// nobody's name.
 pub fn check_log(info: &Env) {
-    let mut out = [0usize; 8];
-    let label = |r: Result<endpoint::Received, Error>| r.expect("a call").info.label();
+    let mut log = Object::new(info.log);
+    let mut words = [0; MAX_MESSAGE_LENGTH];
+    let unknown = Method {
+        interface: log::INTERFACE,
+        ordinal: 7,
+    };
+    let answer = log
+        .call::<write_params::Owned, write_results::Owned>(unknown, &mut words, |_, _| ())
+        .map(drop);
+    let kind = match answer {
+        Err(sap_rpc::Error::Exception(exception)) => Some(exception.kind),
+        _ => None,
+    };
     assert_eq!(
-        label(endpoint::call(info.log, 7, &[], &[], &mut out)),
-        1,
+        kind,
+        Some(Kind::Unimplemented),
         "the log should refuse an unknown method"
     );
-    // A struct whose text pointer runs far past the message.
-    let malformed = [1 << 48, 1 | (2 << 32) | (1000 << 35)];
-    assert_eq!(
-        label(endpoint::call(
-            info.log,
-            log::WRITE,
-            &malformed,
-            &[],
-            &mut out
-        )),
-        1,
-        "the log should refuse malformed text"
+
+    // Text that isn't UTF-8.
+    let answer = log::Client(log)
+        .write(&mut words, |mut params, _| {
+            params.set_text(capnp::text::Reader(b"\xff\xfe"));
+        })
+        .map(drop);
+    assert!(
+        matches!(answer, Err(sap_rpc::Error::Exception(e)) if e.kind == Kind::Failed),
+        "the log should refuse what isn't text"
     );
+
+    let label = |r: Result<endpoint::Received, Error>| r.expect("a call").info.label();
+    let mut out = [0usize; 8];
     let asked = endpoint::call(process_slot::PARENT, parent::CLIENT, &[1], &[], &mut out);
     assert_eq!(
         label(asked),
@@ -881,7 +897,7 @@ pub fn check_log(info: &Env) {
         "the supervisor should name clients only to their server"
     );
     println!(
-        "the log refuses unknown methods and malformed text; the supervisor names a client only \
+        "the log refuses unknown methods and what isn't text; the supervisor names a client only \
          to its server"
     );
 }
