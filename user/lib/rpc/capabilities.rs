@@ -46,28 +46,54 @@ impl Window {
     };
 }
 
-/// The capabilities one message brought, in a window; deleted when dropped.
+/// The capabilities one message brought, in slots of the root CNode `space`;
+/// deleted when dropped.
 pub(crate) struct Arrived {
-    window: Window,
-    count: usize,
+    space: usize,
+    received: Received,
 }
 
 impl Arrived {
     /// The `count` capabilities the kernel says it delivered into `window`.
     pub fn new(window: Window, count: usize) -> Self {
         let count = count.min(window.count).min(MAX_CAPABILITIES);
-        Arrived { window, count }
+        Arrived {
+            space: window.space,
+            received: Received::all(window.first, count),
+        }
+    }
+
+    /// None.
+    pub fn none() -> Self {
+        Arrived {
+            space: 0,
+            received: Received::default(),
+        }
+    }
+
+    /// Those in slots of the root CNode `space` already.
+    pub fn kept(received: Received, space: usize) -> Self {
+        Arrived { space, received }
+    }
+
+    /// Those a channel `received`, moved into `window` before the channel's
+    /// next message replaces them. Those that don't fit are left behind.
+    pub fn moved(received: Received, window: Window) -> Self {
+        Arrived {
+            space: window.space,
+            received: received.moved(window.space, window.first, window.count),
+        }
     }
 
     pub fn received(&self) -> Received {
-        Received::all(self.window.first, self.count)
+        self.received
     }
 }
 
 impl Drop for Arrived {
     fn drop(&mut self) {
-        for i in 0..self.count {
-            let _ = SlotRef::new(self.window.space, self.window.first + i).delete();
+        for slot in (0..self.received.len()).filter_map(|i| self.received.get(i)) {
+            let _ = SlotRef::new(self.space, slot).delete();
         }
     }
 }

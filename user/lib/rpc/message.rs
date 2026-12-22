@@ -108,16 +108,29 @@ pub(crate) fn write_call<P: Owned>(
     }
 }
 
+/// A message's words as bytes, for a channel.
+pub(crate) fn as_bytes(words: &[u64]) -> &[u8] {
+    // SAFETY: any bytes are valid `u8`s, and the slice covers exactly the
+    // words' memory, which it borrows.
+    unsafe { core::slice::from_raw_parts(words.as_ptr().cast(), size_of_val(words)) }
+}
+
+/// The words of a message a channel delivered, which start on a word
+/// boundary; none if they aren't whole.
+pub(crate) fn as_words(body: &[u8]) -> &[u64] {
+    // SAFETY: any bits are a valid `u64`.
+    match unsafe { body.align_to::<u64>() } {
+        ([], words, []) => words,
+        _ => &[],
+    }
+}
+
 /// The words of a received message.
 struct Words<'m>(&'m [u64]);
 
 impl ReaderSegments for Words<'_> {
     fn get_segment(&self, index: u32) -> Option<&[u8]> {
-        // SAFETY: any bytes are valid `u8`s, and the slice covers exactly the
-        // words' memory, which it borrows.
-        (index == 0).then(|| unsafe {
-            core::slice::from_raw_parts(self.0.as_ptr().cast(), size_of_val(self.0))
-        })
+        (index == 0).then(|| as_bytes(self.0))
     }
 }
 

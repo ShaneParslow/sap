@@ -15,14 +15,20 @@
 //!   REPLY, on a capability to the object: `Object` for the caller, `Listener`
 //!   for the server.
 //!
+//! - `connection` carries calls in a channel's ring (`sap-channel`), with
+//!   their answers, for messages of any length and several calls at once; a
+//!   short one goes in the kernel's CALL all the same when the caller waits
+//!   for it anyway.
+//! - `listener` is the server's side of both.
+//!
 //! What differs from Cap'n Proto RPC between machines, all of it allowed by
 //! the protocol: a kernel capability in a message is a descriptor of kind
-//! `none` whose `attachedFd` is its place beside the message, and a call on
-//! an object's own capability has question 0 and target `importedCap` 0.
+//! `none` whose `attachedFd` is its place beside the message; the object a
+//! call is on is always `importedCap` 0, the one its capability is to; and
+//! a call answered by the kernel's REPLY has question 0.
 //!
-//! TODO: calls over a channel (`sap-channel`), for messages longer than a
-//! kernel call takes and several calls at once; objects that are ids of a
-//! connection; giving a call up; pipelining.
+//! TODO: objects that are numbers of a connection; giving a call up;
+//! pipelining.
 
 #![no_std]
 #![feature(strict_provenance_lints)]
@@ -30,8 +36,10 @@
 #![deny(implicit_provenance_casts, integer_to_ptr_transmutes)]
 
 mod capabilities;
+mod connection;
 mod direct;
 mod exception;
+mod listener;
 mod message;
 
 /// Generated from `interfaces/system/rpc.capnp`.
@@ -41,8 +49,10 @@ mod rpc_capnp {
 }
 
 pub use capabilities::{Capabilities, Gives, Window};
-pub use direct::{LABEL, Listener, Object};
+pub use connection::{Connection, OPEN_CALLS, Question, Stash};
+pub use direct::{Object, label};
 pub use exception::{Exception, Kind};
+pub use listener::{ClientChannel, Listener};
 pub use message::{
     Answer, Answered, CALL_WORDS, CAPABILITY_WORDS, Method, RETURN_WORDS, Reply, Request,
 };
@@ -62,6 +72,10 @@ pub enum Error {
     Malformed,
     /// The reply is longer than the memory given for it.
     TooLong,
+    /// The connection's server is gone.
+    Closed,
+    /// As many calls as a connection takes are open (`OPEN_CALLS`).
+    TooManyOpen,
 }
 
 /// What can be called: an object, whichever way calls reach it.
@@ -76,4 +90,46 @@ pub trait Caller {
         words: &'m mut [u64],
         build: impl FnOnce(P::Builder<'_>, &mut Gives),
     ) -> Result<Reply<'m, R>, Error>;
+}
+
+/// What calls can be started on without waiting for each.
+pub trait Start {
+    /// Start calling `method`. `words` is only used to write the call.
+    fn start<P: Owned, R: Owned>(
+        &mut self,
+        method: Method,
+        words: &mut [u64],
+        build: impl FnOnce(P::Builder<'_>, &mut Gives),
+    ) -> Result<Question<R>, Error>;
+}
+
+impl<C: Caller> Caller for &mut C {
+    fn call<'m, P: Owned, R: Owned>(
+        &mut self,
+        method: Method,
+        words: &'m mut [u64],
+        build: impl FnOnce(P::Builder<'_>, &mut Gives),
+    ) -> Result<Reply<'m, R>, Error> {
+        (**self).call::<P, R>(method, words, build)
+    }
+}
+
+impl<C: Start> Start for &mut C {
+    fn start<P: Owned, R: Owned>(
+        &mut self,
+        method: Method,
+        words: &mut [u64],
+        build: impl FnOnce(P::Builder<'_>, &mut Gives),
+    ) -> Result<Question<R>, Error> {
+        (**self).start::<P, R>(method, words, build)
+    }
+}
+
+impl From<sap_channel::Error> for Error {
+    fn from(error: sap_channel::Error) -> Self {
+        match error {
+            sap_channel::Error::Closed => Error::Closed,
+            sap_channel::Error::Corrupt => Error::Malformed,
+        }
+    }
 }

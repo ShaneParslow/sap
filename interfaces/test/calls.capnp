@@ -2,6 +2,9 @@
 # An interface with a method of each kind, for checking calls (`sap-rpc`):
 # `peer` serves it in its `serveCalls` mode, `check` calls it.
 
+# The badge `check` calls `peer` with.
+const badge :UInt64 = 0x51;
+
 interface Calls {
   add @0 (a :UInt32, b :UInt32) -> (sum :UInt64);
 

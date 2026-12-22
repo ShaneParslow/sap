@@ -23,6 +23,10 @@ use crate::Peer;
 const RING_BASE: usize = 0x20_0000_0000;
 const TRANSFER_BASE: usize = RING_BASE + 0x10_0000;
 
+/// Where the capabilities of the channel land, after the slots of page
+/// transfers, among the empty slots of this process.
+pub const LANDING: usize = MAX_PAGES;
+
 /// The rings: inbound from the parent, then outbound.
 fn layouts(peer: Peer) -> (Layout, Layout) {
     let inbound = Layout::new(RING_BASE, peer.data_pages);
@@ -31,7 +35,7 @@ fn layouts(peer: Peer) -> (Layout, Layout) {
 }
 
 /// This process's end of the channel, receiving into `buffer`.
-fn channel(peer: Peer, buffer: &mut [u64]) -> Channel<'_> {
+pub fn channel(peer: Peer, buffer: &mut [u64]) -> Channel<'_> {
     let (inbound, outbound) = layouts(peer);
     let end = End {
         inbound,
@@ -42,7 +46,7 @@ fn channel(peer: Peer, buffer: &mut [u64]) -> Channel<'_> {
             space: process_slot::CNODE,
             inbound: peer.take_from,
             outbound: peer.put_into,
-            landing: peer.free + MAX_PAGES,
+            landing: peer.free + LANDING,
         }),
     };
     // SAFETY: the parent mapped both rings this way before starting this
@@ -57,7 +61,7 @@ unsafe impl Sync for Buffers {}
 static BUFFERS: Buffers = Buffers(UnsafeCell::new([[0; echo::EXCHANGE_WORDS]; 2]));
 
 /// The two buffers. Each mode calls it at most once.
-fn long_buffers() -> &'static mut [[u64; echo::EXCHANGE_WORDS]; 2] {
+pub fn long_buffers() -> &'static mut [[u64; echo::EXCHANGE_WORDS]; 2] {
     // SAFETY: one mode runs, once, on this process's only thread, and calls
     // this once, so this is the only reference.
     unsafe { &mut *BUFFERS.0.get() }
@@ -279,7 +283,7 @@ pub fn exchange(peer: Peer) {
     let mut channel = channel(peer, buffer);
     let mut good = None;
     channel
-        .send_receiving(BYTES, 1, as_bytes(mine), |message| {
+        .send_receiving(BYTES, 1, as_bytes(mine), &[], |message| {
             good = Some(is_parents(message.body));
         })
         .expect("peer: send");

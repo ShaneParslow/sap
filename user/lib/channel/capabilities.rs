@@ -62,6 +62,23 @@ impl Received {
         }
     }
 
+    /// Move them into the `room` empty slots from `first` of the root CNode
+    /// `space`: those that fit, each at the same place among them.
+    pub fn moved(&self, space: usize, first: usize, room: usize) -> Self {
+        let mut present = 0;
+        for i in 0..self.count.min(room) {
+            if let Some(slot) = self.get(i) {
+                let moved = SlotRef::new(space, first + i).move_from(SlotRef::new(space, slot));
+                present |= u32::from(moved.is_ok()) << i;
+            }
+        }
+        Received {
+            first,
+            count: self.count,
+            present,
+        }
+    }
+
     /// How many the sender sent, counting those that didn't arrive.
     pub fn len(&self) -> usize {
         self.count

@@ -14,7 +14,7 @@ mod hostile;
 mod measure;
 mod messages;
 
-pub use calls::check_calls;
+pub use calls::{check_calls, measure_methods};
 pub use capabilities::check_capabilities;
 pub use capnp::check_capnp;
 pub use echo::{check_echo_service, check_word_echo};

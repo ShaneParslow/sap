@@ -101,7 +101,7 @@ fn check_exchange(info: &Env) {
     let is_theirs = |message: Message| message.body == Some(as_bytes(&theirs));
     let mut good = None;
     channel
-        .send_receiving(echo::BYTES, 2, as_bytes(&mine), |message| {
+        .send_receiving(echo::BYTES, 2, as_bytes(&mine), &[], |message| {
             // The peer's verdict can't come before all of this message.
             good = Some(is_theirs(message));
         })

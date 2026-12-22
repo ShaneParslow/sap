@@ -5,13 +5,15 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
+use sap_channel::Channel;
+use sap_interfaces::calls_capnp::BADGE;
 use sap_interfaces::calls_capnp::calls::{add_params, add_results};
 use sap_interfaces::rpc::{calls, log};
 use sap_loader::{Parent, Slots};
 use sap_process::process_slot;
 use sap_rpc::{
-    CALL_WORDS, CAPABILITY_WORDS, Caller, Error, Give, Kind, LABEL, MAX_CAPABILITIES, Method,
-    Object, RETURN_WORDS, Window,
+    CALL_WORDS, CAPABILITY_WORDS, Caller, Connection, Error, Give, Kind, MAX_CAPABILITIES, Method,
+    OPEN_CALLS, Object, RETURN_WORDS, Stash, Window, label,
 };
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::{object, rights};
@@ -19,37 +21,122 @@ use sap_rt::cnode::SlotRef;
 use sap_rt::{endpoint, println, untyped};
 
 use super::hostile::Random;
+use super::measure::{microseconds, time};
 use super::{channel_resources, connect_peer, disconnect};
 use crate::processes::Mode;
 use crate::rt::{SPAWN_SLOTS, spawn};
 use crate::{Env, expect, slot};
 
-/// The badge check calls the peer with.
-const BADGE: usize = 0x51;
-
 /// Where the puppet's stack is.
 const PUPPET: usize = 0x31_0000_0000;
+
+/// Room for the longest answer that arrives through a channel, and for as
+/// many as can be open at once.
+const BUFFER_WORDS: usize = 256;
+const STASH_WORDS: usize = OPEN_CALLS * BUFFER_WORDS;
 
 /// Memory for the messages of one call.
 type Words = [u64; MAX_MESSAGE_LENGTH];
 
-pub fn check_calls(info: &Env) {
-    let (parent, mut slots) = channel_resources(info);
-    let mut buffer = [0u64; 64];
-    let connection = connect_peer(&parent, &mut slots, Mode::ServeCalls, 1, &mut buffer);
-    let test = Test::new(&parent, &mut slots, connection.ep);
-    check_results(&test);
-    check_failures(&test);
-    check_capability_fields(&test);
-    let refused = check_bad_calls(&test);
-    check_bad_replies(&test);
+/// The longest text the peer reverses.
+const LONGEST: usize = 1800;
 
-    test.client().stop(&mut words(), |_, _| ()).expect("stop");
-    disconnect(&parent, slots);
+pub fn check_calls(info: &Env) {
+    let mut buffer = [0u64; BUFFER_WORDS];
+    let mut refused = 0;
+
+    // Through the kernel alone; through a channel to a server that listens
+    // for both; and through a channel alone.
+    for way in [Way::Kernel, Way::Both, Way::Channel] {
+        let (parent, mut slots) = channel_resources(info);
+        let peer = connect_peer(&parent, &mut slots, Mode::ServeCalls, 1, &mut buffer);
+        let test = Test::new(&parent, &mut slots, peer.ep);
+        if way == Way::Kernel {
+            let mut client = calls::Client(test.object);
+            check_methods(&test, &mut client);
+            check_without_room(&test);
+            refused += check_bad_calls(&test);
+            check_bad_replies(&test);
+            check_bad_channel(&test, peer.channel);
+            client.stop(&mut words(), |_, _| ()).expect("stop");
+        } else {
+            check_connection(&test, peer.channel, way);
+            let is_empty = |index| slot(index).identify().is_err();
+            let mut stash = test.stash..test.stash + OPEN_CALLS;
+            assert!(
+                test.is_window_empty() && stash.all(is_empty),
+                "nothing is left"
+            );
+        }
+        disconnect(&parent, slots);
+    }
     println!(
-        "calls come back with their results, capabilities or an exception; a server refuses \
-         {refused} of 3000 damaged calls and serves on, and a reply that makes no sense is an error"
+        "calls come back with their results, capabilities or an exception, through the kernel, a \
+         channel and both; a server refuses {refused} of 3000 damaged calls and serves on, and a \
+         reply that makes no sense is an error"
     );
+}
+
+/// How calls reach the peer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Way {
+    Kernel,
+    Both,
+    Channel,
+}
+
+/// Time a call with two numbers and one with a long text, each way, through
+/// generated client and server.
+pub fn measure_methods(info: &Env) {
+    let mut buffer = [0u64; BUFFER_WORDS];
+    let [direct, both, channel] = [Way::Kernel, Way::Both, Way::Channel].map(|way| {
+        let (parent, mut slots) = channel_resources(info);
+        let peer = connect_peer(&parent, &mut slots, Mode::ServeCalls, 1, &mut buffer);
+        let test = Test::new(&parent, &mut slots, peer.ep);
+        let times = match way {
+            Way::Kernel => time_methods(info, &mut calls::Client(test.object), 100),
+            _ => {
+                let server = test.server(way);
+                let connection = Connection::new(peer.channel, server, Stash::none());
+                time_methods(info, &mut calls::Client(connection), LONGEST)
+            }
+        };
+        disconnect(&parent, slots);
+        times
+    });
+
+    println!(
+        "a call of a method, with two numbers: by the kernel {}, on a connection {}, on one over \
+         a channel alone {}; with {LONGEST} bytes of text both ways: {}, {}",
+        microseconds(direct.0),
+        microseconds(both.0),
+        microseconds(channel.0),
+        microseconds(both.1),
+        microseconds(channel.1)
+    );
+}
+
+/// The times of `add`, and of `reverse` on `len` bytes.
+fn time_methods(info: &Env, client: &mut calls::Client<impl Caller>, len: usize) -> (u64, u64) {
+    let text = [b'x'; LONGEST];
+    let text = core::str::from_utf8(&text[..len]).unwrap();
+    let mut memory = [0; BUFFER_WORDS];
+    let add = time(info, |id| {
+        let sum = client.add(&mut memory, |mut params, _| params.set_a(id as u32));
+        assert_eq!(sum.unwrap().get().unwrap().get_sum(), id);
+    });
+    let reverse = time(info, |_| {
+        let reversed = client.reverse(&mut memory, |mut params, _| params.set_text(text));
+        reversed.map(drop).expect("reverse");
+    });
+    (add, reverse)
+}
+
+/// What every way of calling has to do.
+fn check_methods(test: &Test, client: &mut calls::Client<impl Caller>) {
+    check_results(client);
+    check_failures(client);
+    check_capability_fields(test, client);
 }
 
 fn words() -> Words {
@@ -63,6 +150,8 @@ struct Test {
     endpoint: usize,
     /// Empty slots.
     scratch: usize,
+    /// Empty slots for capabilities in a connection's stash.
+    stash: usize,
     puppet: Puppet,
 }
 
@@ -83,7 +172,7 @@ impl Test {
 
         let capability = take(1);
         let rights = rights::WRITE | rights::GRANT | rights::GRANT_REPLY;
-        let minted = slot(capability).mint_from(slot(ep), rights, BADGE);
+        let minted = slot(capability).mint_from(slot(ep), rights, BADGE as usize);
         expect("the peer's object", minted, Ok(()));
 
         let window = Window {
@@ -95,12 +184,21 @@ impl Test {
             object: Object { capability, window },
             endpoint,
             scratch: take(4),
+            stash: take(OPEN_CALLS),
             puppet: Puppet::new(parent, slots, window),
         }
     }
 
-    fn client(&self) -> calls::Client<Object> {
-        calls::Client(self.object)
+    /// What a connection calls to reach the peer this way.
+    fn server(&self, way: Way) -> Object {
+        let capability = match way {
+            Way::Channel => process_slot::NULL,
+            _ => self.object.capability,
+        };
+        Object {
+            capability,
+            ..self.object
+        }
     }
 
     /// Make a capability with `badge` in scratch slot `i`.
@@ -126,8 +224,7 @@ impl Test {
 
 /// Numbers and text there and back, up to the longest message, in memory just
 /// large enough.
-fn check_results(test: &Test) {
-    let mut client = test.client();
+fn check_results(client: &mut calls::Client<impl Caller>) {
     let mut memory = words();
     let sum = client
         .add(&mut memory, |mut params, _| {
@@ -138,7 +235,7 @@ fn check_results(test: &Test) {
     assert_eq!(sum.get().unwrap().get_sum(), u64::from(u32::MAX) + 2);
 
     let badge = client.who_am_i(&mut memory, |_, _| ()).expect("who");
-    assert_eq!(badge.get().unwrap().get_badge(), BADGE as u64);
+    assert_eq!(badge.get().unwrap().get_badge(), BADGE);
 
     // The struct takes a word for its pointer, the text its length and a zero.
     for len in [0, 1, 7, 8, 100, 500] {
@@ -155,8 +252,7 @@ fn check_results(test: &Test) {
 }
 
 /// Every way a call fails, and that the next one is fine.
-fn check_failures(test: &Test) {
-    let mut client = test.client();
+fn check_failures(client: &mut calls::Client<impl Caller>) {
     let mut memory = words();
     let result = client.fail(&mut memory, |mut params, _| {
         params.set_reason("because");
@@ -172,15 +268,15 @@ fn check_failures(test: &Test) {
     // A method the server doesn't have, one the interface doesn't, and
     // another interface.
     let missing = client.missing(&mut memory, |_, _| ()).map(drop);
-    let mut object = test.object;
     let unknown = Method {
         interface: calls::INTERFACE,
         ordinal: 99,
     };
-    let unknown = object
+    let unknown = client
+        .0
         .call::<add_params::Owned, add_results::Owned>(unknown, &mut words(), |_, _| ())
         .map(drop);
-    let other = log::Client(test.object)
+    let other = log::Client(&mut client.0)
         .write(&mut words(), |mut params, _| params.set_text("hello"))
         .map(drop);
     for result in [missing, unknown, other] {
@@ -193,8 +289,8 @@ fn check_failures(test: &Test) {
 
     // No object at all, and one that isn't an endpoint: the kernel answers.
     for capability in [process_slot::NULL, process_slot::TCB] {
-        let mut client = calls::Client(Object::new(capability));
-        let result = client.add(&mut memory, |_, _| ()).map(drop);
+        let mut nothing = calls::Client(Object::new(capability));
+        let result = nothing.add(&mut memory, |_, _| ()).map(drop);
         assert!(matches!(result, Err(Error::Kernel(_))), "{result:?}");
     }
 
@@ -204,8 +300,7 @@ fn check_failures(test: &Test) {
 
 /// Capability fields: which is which, moved and copied, missing ones, and
 /// that a reply's are deleted with it unless taken.
-fn check_capability_fields(test: &Test) {
-    let mut client = test.client();
+fn check_capability_fields(test: &Test, client: &mut calls::Client<impl Caller>) {
     let mut memory = words();
     let (first, second) = (test.make(0, 10), test.make(1, 11));
 
@@ -260,13 +355,19 @@ fn check_capability_fields(test: &Test) {
     drop(taken);
     let again = client.take(&mut memory, |_, _| ()).map(drop);
     assert!(matches!(again, Err(Error::Exception(_))), "only once");
+}
 
-    // A caller with no room for it: the capability is gone all the same.
+/// A caller with no room for the capability in its results: the call is fine,
+/// the capability missing, and gone from the server all the same.
+fn check_without_room(test: &Test) {
+    let mut client = calls::Client(test.object);
+    let mut memory = words();
     let given = test.make(2, 22);
     let stored = client.store(&mut memory, |mut params, gives| {
         params.give_capability(gives, Give::moved(given));
     });
     stored.map(drop).expect("store");
+
     let mut without = calls::Client(Object::new(test.object.capability));
     let taken = without.take(&mut memory, |_, _| ()).expect("take");
     let index = taken.get().unwrap().capability_slot(&taken.capabilities());
@@ -274,6 +375,176 @@ fn check_capability_fields(test: &Test) {
     drop(taken);
     let again = client.take(&mut memory, |_, _| ()).map(drop);
     assert!(matches!(again, Err(Error::Exception(_))), "not kept");
+}
+
+/// Calls through a channel: all that calls do, and several open at once.
+fn check_connection(test: &Test, channel: Channel<'_>, way: Way) {
+    let server = test.server(way);
+    let mut kept = [0; STASH_WORDS];
+    let stash = Stash {
+        words: &mut kept,
+        window: Window {
+            space: process_slot::CNODE,
+            first: test.stash,
+            count: OPEN_CALLS,
+        },
+    };
+    let mut client = calls::Client(Connection::new(channel, server, stash));
+    check_methods(test, &mut client);
+
+    check_open_calls(&mut client);
+    check_order(test, &mut client);
+    check_long_answers(test, &mut client);
+    check_kept_capabilities(test, &mut client);
+
+    // The server ends: calls fail, now and later. Not by CALL: nothing here
+    // destroys a process that ended, as a supervisor does, so its caller
+    // would never hear (`check_restart` checks that).
+    let _ = client.stop(&mut words(), |_, _| ());
+    if way == Way::Channel {
+        for _ in 0..2 {
+            let result = client.add(&mut words(), |_, _| ()).map(drop);
+            assert_eq!(result, Err(Error::Closed));
+        }
+    }
+}
+
+/// The answers to several calls, waited for in another order than they were
+/// made, with a call that is waited for in between.
+fn check_open_calls(client: &mut calls::Client<Connection<'_>>) {
+    let mut memory = words();
+    let start = |client: &mut calls::Client<Connection<'_>>, number: usize| {
+        client.start_add(&mut words(), |mut params, _| {
+            params.set_a(number as u32);
+            params.set_b(1000);
+        })
+    };
+    let mut questions: [_; OPEN_CALLS] =
+        core::array::from_fn(|i| Some(start(client, i).expect("start")));
+    let result = start(client, 0).map(|_| ());
+    assert_eq!(result, Err(Error::TooManyOpen));
+
+    let sum = client
+        .add(&mut memory, |mut params, _| params.set_a(5))
+        .expect("a call while others are open");
+    assert_eq!(sum.get().unwrap().get_sum(), 5);
+
+    for i in [3, 0, 7, 1, 2, 6, 5, 4] {
+        let question = questions[i].take().unwrap();
+        let sum = client.0.wait(question, &mut memory).expect("wait");
+        assert_eq!(sum.get().unwrap().get_sum(), 1000 + i as u64);
+    }
+}
+
+/// Calls are served in the order they were made, whichever way they went: the
+/// ones started go through the ring, the last perhaps in the CALL.
+fn check_order(test: &Test, client: &mut calls::Client<Connection<'_>>) {
+    for round in 0..20 {
+        let mut memory = words();
+        let badges = [100 + round, 200 + round, 300 + round];
+        let mut stores = [const { None }; 3];
+        for (i, badge) in badges.into_iter().enumerate() {
+            let given = test.make(0, badge);
+            let question = client.start_store(&mut memory, |mut params, gives| {
+                params.give_capability(gives, Give::moved(given));
+            });
+            stores[i] = Some(question.expect("start"));
+        }
+
+        let taken = client.take(&mut memory, |_, _| ()).expect("take");
+        let results = taken.get().unwrap();
+        let index = results.capability_slot(&taken.capabilities());
+        let badge = index.and_then(|index| test.badge(index));
+        assert_eq!(badge, Some(badges[2]), "the one stored last");
+        drop(taken);
+        for question in stores.into_iter().flatten() {
+            let stored = client.0.wait(question, &mut memory).map(drop);
+            stored.expect("store");
+        }
+    }
+}
+
+/// More answers than the ring holds, each as long as they get, before any is
+/// read: the server waits with the rest, also when a call comes by CALL.
+fn check_long_answers(test: &Test, client: &mut calls::Client<Connection<'_>>) {
+    let text = [b'x'; LONGEST];
+    let text = core::str::from_utf8(&text).unwrap();
+    let mut memory = [0; 300];
+    let mut questions: [_; OPEN_CALLS - 1] = core::array::from_fn(|_| {
+        let question = client.start_reverse(&mut memory, |mut params, _| params.set_text(text));
+        Some(question.expect("start"))
+    });
+
+    // The last two depend on their order.
+    let given = test.make(0, 50);
+    let stored = client.start_store(&mut memory, |mut params, gives| {
+        params.give_capability(gives, Give::moved(given));
+    });
+    let stored = stored.expect("start");
+    let taken = client.take(&mut memory, |_, _| ()).map(drop);
+    taken.expect("a call behind them");
+    client.0.wait(stored, &mut memory).map(drop).expect("store");
+    for question in &mut questions {
+        let question = question.take().unwrap();
+        let reversed = client.0.wait(question, &mut memory).expect("wait");
+        let reversed = reversed.get().unwrap().get_text().unwrap();
+        assert!(reversed.as_bytes() == text.as_bytes(), "whole");
+    }
+
+    // One the server refuses, for its length, and one that fits.
+    let too_long = client.reverse(&mut memory, |mut params, _| {
+        params.set_text(core::str::from_utf8(&[b'y'; LONGEST + 1]).unwrap());
+    });
+    assert!(matches!(too_long.map(drop), Err(Error::Exception(_))));
+    let long = client.reverse(&mut memory, |mut params, _| params.set_text(text));
+    long.map(drop).expect("the longest");
+}
+
+/// Capabilities in an answer that waits in the stash; one never waited for is
+/// deleted with the connection (`check_calls` looks).
+fn check_kept_capabilities(test: &Test, client: &mut calls::Client<Connection<'_>>) {
+    let mut memory = words();
+    for badge in [30, 31] {
+        let given = test.make(0, badge);
+        let stored = client.store(&mut memory, |mut params, gives| {
+            params.give_capability(gives, Give::moved(given));
+        });
+        stored.map(drop).expect("store");
+        let question = client.start_take(&mut memory, |_, _| ()).expect("start");
+        // Arrives after it, so the other is in the stash.
+        client.add(&mut memory, |_, _| ()).map(drop).expect("add");
+        if badge == 31 {
+            continue;
+        }
+        let taken = client.0.wait(question, &mut memory).expect("wait");
+        let results = taken.get().unwrap();
+        let index = results.capability_slot(&taken.capabilities());
+        assert_eq!(index.and_then(|index| test.badge(index)), Some(30));
+    }
+}
+
+/// A client that breaks the rules of its channel, after sending calls that
+/// aren't: each is refused, then the server closes that channel, and serves
+/// others.
+fn check_bad_channel(test: &Test, mut channel: Channel<'_>) {
+    let mut random = Random(13);
+    for id in 0..200u64 {
+        let len = random.below(300);
+        let mut body = [0u8; 300];
+        body.fill_with(|| random.next() as u8);
+        channel.send(1, id, &body[..len]).expect("send");
+        let answer = channel.receive().expect("an answer");
+        assert_eq!((answer.kind, answer.id), (1, id));
+    }
+
+    // Not an RPC message at all: no answer, and no more.
+    channel.send(2, 0, &[]).expect("send");
+    channel.send(1, 1, &[]).expect("send");
+    let sum = calls::Client(test.object)
+        .add(&mut words(), |mut params, _| params.set_a(1))
+        .map(|sum| sum.get().unwrap().get_sum());
+    assert_eq!(sum, Ok(1), "others are served");
+    assert_eq!(channel.try_receive(), Ok(None), "it isn't any more");
 }
 
 /// Calls that a client can send without `sap-rpc`: noise, and a good call
@@ -310,16 +581,22 @@ fn check_bad_calls(test: &Test) -> usize {
         let gives = [Give::copy(test.endpoint)];
         let gives = &gives[..round / 3 % 2];
         let capability = test.object.capability;
-        let reply = endpoint::call(capability, LABEL, &message[..len], gives, &mut answer);
+        let reply = endpoint::call(
+            capability,
+            label::MESSAGE,
+            &message[..len],
+            gives,
+            &mut answer,
+        );
         let reply = reply.expect("the server answers");
-        assert_eq!(reply.info.label(), LABEL);
+        assert_eq!(reply.info.label(), label::MESSAGE);
         // The return's first word, after those that lead to it, ends in its
         // kind: 1 for an exception.
         refused += usize::from(answer[3] >> 48 == 1);
     }
 
     let mut memory = words();
-    let sum = test.client().add(&mut memory, |mut params, _| {
+    let sum = calls::Client(test.object).add(&mut memory, |mut params, _| {
         params.set_a(1);
         params.set_b(1);
     });
@@ -402,10 +679,10 @@ impl Puppet {
         &self,
         call: impl FnOnce(calls::Client<Object>),
     ) -> ([usize; MAX_MESSAGE_LENGTH], usize) {
-        REPLY.set(LABEL, &[]);
+        REPLY.set(label::MESSAGE, &[]);
         call(calls::Client(self.object));
-        let (label, words, len) = RECEIVED.get();
-        assert_eq!(label, LABEL);
+        let (received, words, len) = RECEIVED.get();
+        assert_eq!(received, label::MESSAGE);
         (words, len)
     }
 }
@@ -435,7 +712,13 @@ fn check_bad_replies(test: &Test) {
     });
     let mut good = [0usize; MAX_MESSAGE_LENGTH];
     let capability = test.object.capability;
-    let reply = endpoint::call(capability, LABEL, &call[..call_len], &[], &mut good);
+    let reply = endpoint::call(
+        capability,
+        label::MESSAGE,
+        &call[..call_len],
+        &[],
+        &mut good,
+    );
     let good_len = reply.expect("the peer's reply").info.length();
 
     let client = calls::Client(test.puppet.object);
@@ -445,21 +728,21 @@ fn check_bad_replies(test: &Test) {
         let is_good = text.to_str() == Ok("ylper doog");
         Ok(is_good)
     };
-    REPLY.set(LABEL, &good[..good_len]);
+    REPLY.set(label::MESSAGE, &good[..good_len]);
     assert_eq!(ask(&mut words()), Ok(true));
 
     // Another kind of message, none at all, one too long for the caller's
     // memory, and an answer to another question.
     let mut other_question = good;
     other_question[3] ^= 1;
-    REPLY.set(LABEL, &call[..call_len]);
+    REPLY.set(label::MESSAGE, &call[..call_len]);
     assert_eq!(ask(&mut words()), Err(Error::Malformed), "a call");
-    REPLY.set(LABEL, &[]);
+    REPLY.set(label::MESSAGE, &[]);
     assert_eq!(ask(&mut words()), Err(Error::Malformed), "nothing");
-    REPLY.set(LABEL, &[0; MAX_MESSAGE_LENGTH]);
+    REPLY.set(label::MESSAGE, &[0; MAX_MESSAGE_LENGTH]);
     let mut memory = [0; CALL_WORDS + 1];
     assert_eq!(ask(&mut memory), Err(Error::TooLong));
-    REPLY.set(LABEL, &other_question[..good_len]);
+    REPLY.set(label::MESSAGE, &other_question[..good_len]);
     assert_eq!(ask(&mut words()), Err(Error::Malformed), "another question");
 
     let mut random = Random(11);
@@ -474,7 +757,7 @@ fn check_bad_replies(test: &Test) {
             1 => message[random.below(good_len)] ^= 1 << random.below(64),
             _ => len = random.below(good_len),
         }
-        REPLY.set(LABEL, &message[..len]);
+        REPLY.set(label::MESSAGE, &message[..len]);
         let _ = ask(&mut words());
         assert!(test.is_window_empty(), "nothing is kept");
     }

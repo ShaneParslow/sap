@@ -18,6 +18,7 @@ fn interface(interface: &Interface) -> String {
         methods,
     } = interface;
     let calls: String = methods.iter().enumerate().map(client_method).collect();
+    let starts: String = methods.iter().enumerate().map(start_method).collect();
     let served: String = methods.iter().map(server_method).collect();
     let arms: String = methods.iter().enumerate().map(serve_arm).collect();
 
@@ -26,7 +27,8 @@ fn interface(interface: &Interface) -> String {
 /// `{display_name}`.
 #[allow(clippy::all, unused)]
 pub mod {name} {{
-    use sap_rpc::{{Answer, Answered, Caller, Error, Exception, Gives, Method, Reply, Request}};
+    use sap_rpc::{{Answer, Answered, Caller, Error, Exception, Gives, Method, Question, Reply}};
+    use sap_rpc::{{Request, Start}};
 
     /// The interface's id.
     pub const INTERFACE: u64 = {id:#x};
@@ -38,6 +40,10 @@ pub mod {name} {{
     pub struct Client<C>(pub C);
 
     impl<C: Caller> Client<C> {{{calls}
+    }}
+
+    /// Each method without waiting for its answer (`Connection::wait`).
+    impl<C: Start> Client<C> {{{starts}
     }}
 
     /// An object with this interface. A method not given answers that it
@@ -79,6 +85,25 @@ fn client_method((ordinal, method): (usize, &Method)) -> String {
         ) -> Result<Reply<'m, {results}::Owned>, Error> {{
             let method = Method {{ interface: INTERFACE, ordinal: {ordinal} }};
             self.0.call::<{params}::Owned, {results}::Owned>(method, words, build)
+        }}"
+    )
+}
+
+fn start_method((ordinal, method): (usize, &Method)) -> String {
+    let Method {
+        name,
+        params,
+        results,
+    } = method;
+    format!(
+        "
+        pub fn start_{name}(
+            &mut self,
+            words: &mut [u64],
+            build: impl FnOnce({params}::Builder<'_>, &mut Gives),
+        ) -> Result<Question<{results}::Owned>, Error> {{
+            let method = Method {{ interface: INTERFACE, ordinal: {ordinal} }};
+            self.0.start::<{params}::Owned, {results}::Owned>(method, words, build)
         }}"
     )
 }

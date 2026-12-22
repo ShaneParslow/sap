@@ -46,7 +46,7 @@ use accounts::check_accounts;
 use capnp::message::{Reader, ReaderOptions, SegmentArray};
 use channels::{
     check_calls, check_capabilities, check_capnp, check_echo_service, check_hostile,
-    check_messages, check_word_echo, measure_calls, measure_transfer,
+    check_messages, check_word_echo, measure_calls, measure_methods, measure_transfer,
 };
 use cheri::check_cheri;
 use components::check_capnp::check_bootstrap;
@@ -195,6 +195,7 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     check_calls(info);
     measure_transfer(info);
     measure_calls(info);
+    measure_methods(info);
     check_capnp();
     check_instances(info);
     check_compose(info);

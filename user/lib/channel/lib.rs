@@ -205,15 +205,16 @@ impl<'b> Channel<'b> {
 
     /// Send a message, and hand each message that arrives while the ring
     /// lacks room for it to `arrived`, so two ends can send to each other at
-    /// the same time.
+    /// the same time. `gives` as for `send_with`.
     pub fn send_receiving(
         &mut self,
         kind: u32,
         id: u64,
         body: &[u8],
+        gives: &[Give],
         mut arrived: impl FnMut(Message),
     ) -> Result<(), Error> {
-        self.send_pieces(kind, id, body, &[], Some(&mut arrived))
+        self.send_pieces(kind, id, body, gives, Some(&mut arrived))
     }
 
     fn send_pieces(
@@ -309,6 +310,56 @@ impl<'b> Channel<'b> {
         Ok(())
     }
 
+    /// Whether a message of `len` bytes, with any capabilities, can be sent
+    /// without waiting. Never, if it is longer than half the ring.
+    pub fn has_room(&self, len: usize) -> bool {
+        if len > self.outbound.max_body() || !self.outbound.has(Space::Record(len)) {
+            return false;
+        }
+        let outbox = self.outbox.as_ref();
+        let slots = outbox.and_then(|outbox| outbox.needs(MAX_CAPABILITIES));
+        slots.is_none_or(|space| self.outbound.has(space))
+    }
+
+    /// For an end that waits for several channels at once, with a wait of its
+    /// own: say that it is about to sleep until there is a message here and
+    /// room to send one of `len` bytes, so that the other end signals. False
+    /// if there are both already, or the other end is gone: don't sleep.
+    /// Either way, call `woke` afterwards, and `hang_up` if a signal said so.
+    pub fn prepare_to_sleep(&mut self, len: usize) -> bool {
+        if self.hung_up {
+            return false;
+        }
+        // Room only grows until this end sends, so if there is enough, no
+        // signal is needed when there is more.
+        if !self.has_room(len) {
+            self.outbound.prepare_to_wait(Space::Record(len));
+        }
+        let empty = self.inbound.prepare_to_wait();
+        empty || !self.has_room(len)
+    }
+
+    /// Say that this end is awake.
+    pub fn woke(&mut self) {
+        self.outbound.done_waiting();
+        self.inbound.done_waiting();
+    }
+
+    /// The other end's process is gone: what it sent whole still arrives.
+    pub fn hang_up(&mut self) {
+        self.hung_up = true;
+    }
+
+    /// Whether the other end's process is gone, as far as this end heard.
+    pub fn is_hung_up(&self) -> bool {
+        self.hung_up
+    }
+
+    /// How many messages the ring can hold at once, at most.
+    pub fn max_messages(&self) -> usize {
+        self.inbound.max_records()
+    }
+
     /// Receive the next message, waiting for it.
     pub fn receive(&mut self) -> Result<Message<'_>, Error> {
         while !self.inbox.is_ready() {
@@ -399,7 +450,6 @@ impl<'b> Channel<'b> {
             let badges = notification::wait(self.notification).unwrap_or(signal::HANG_UP);
             self.hung_up |= badges & signal::HANG_UP != 0;
         }
-        self.outbound.done_waiting();
-        self.inbound.done_waiting();
+        self.woke();
     }
 }

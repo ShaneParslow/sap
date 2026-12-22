@@ -33,7 +33,7 @@ fn tenths(info: &Env, ticks: u64) -> u64 {
     ticks * 10_000_000 / info.timer_hz / ROUNDS
 }
 
-fn microseconds(tenths: u64) -> String {
+pub(super) fn microseconds(tenths: u64) -> String {
     format!("{}.{} us", tenths / 10, tenths % 10)
 }
 
@@ -52,7 +52,7 @@ fn checksum(bytes: &[u8]) -> u64 {
 }
 
 /// Time `round_trip(id)`, after one to warm up: tenths of a microsecond.
-fn time(info: &Env, mut round_trip: impl FnMut(u64)) -> u64 {
+pub(super) fn time(info: &Env, mut round_trip: impl FnMut(u64)) -> u64 {
     round_trip(0);
     let start = sys::time();
     for id in 0..ROUNDS {

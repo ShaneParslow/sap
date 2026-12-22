@@ -32,6 +32,7 @@ use sap_interfaces::log_capnp::log::{write_params, write_results};
 use sap_interfaces::rpc::log;
 use sap_process::{Startup, parent, process_slot};
 use sap_rpc::{Exception, Gives, Listener, Request, Window};
+use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::object;
 use sap_rt::cnode::SlotRef;
 use sap_rt::print::Console;
@@ -130,7 +131,10 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     let mut service = Service {
         clients: [const { None }; MAX_CLIENTS],
     };
-    let error = listener.run(|request, answer| log::serve(&mut service, request, answer));
+    let mut answer = [0; MAX_MESSAGE_LENGTH];
+    let error = listener.run(&mut [], &mut answer, |request, answer| {
+        log::serve(&mut service, request, answer)
+    });
     panic!("log: receive: {error:?}");
 }
 
