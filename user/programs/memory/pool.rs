@@ -5,163 +5,277 @@
 //! The pool keeps the original capability of every chunk, and whoever holds
 //! the chunk gets a copy, so taking it back is one revoke of the original,
 //! which destroys the copy and everything made from it. Who holds which chunk
-//! is `crate::accounts`' to know; the pool only records it.
-
-use alloc::vec::Vec;
+//! is `crate::accounts`' to know; the pool only records it, with each account's
+//! chunks in a list.
+//!
+//! TODO: finding a free block looks at every block. Keep the free ones in a list
+//! per size once machines have so many that it shows (more than ~10,000).
 
 use sap_interfaces::memory_capnp::Status;
 use sap_rt::abi::object;
-use sap_rt::{slots, untyped};
+use sap_rt::cnode::SlotRef;
+use sap_rt::slots::slot;
+use sap_rt::untyped;
 
-use crate::slot;
+use crate::hand::Hand;
+use crate::table::{Key, Table};
+
+/// Where the records of the pairs are mapped.
+const PAIRS: usize = 0x0a_0000_0000;
+
+/// A block of RAM, by the pair it is in and which half of it it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Block(Key);
+
+impl Block {
+    pub fn new(pair: usize, half: usize) -> Block {
+        Block(Key::new(pair * 2 + half))
+    }
+
+    pub fn pair(self) -> usize {
+        self.0.index() / 2
+    }
+
+    pub fn half(self) -> usize {
+        self.0.index() % 2
+    }
+}
 
 /// What a block of RAM is at the moment.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum State {
     Free,
-    /// Retyped into two halves, by index.
-    Split([usize; 2]),
-    /// A chunk that account `account` holds, by the name `id`.
+    /// Retyped into two halves, by the pair they are.
+    Split(Key),
+    /// A chunk that `account` holds, by the name `id`, in the list of its chunks.
     Out {
-        account: usize,
+        account: Key,
+        next: Option<Block>,
+        previous: Option<Block>,
         id: u64,
     },
-    /// Merged back into its whole; the entry is unused.
-    Gone,
+    /// There is no such half: a region the root task gave is the first of a pair
+    /// of its own.
+    Absent,
 }
 
-/// A block of RAM of 2^`bits` bytes.
-pub struct Block {
-    /// The manager's capability to it: the original of every chunk's copy.
-    pub slot: usize,
-    pub bits: u8,
-    pub paddr: u64,
-    /// The block it is half of.
-    parent: Option<usize>,
-    pub state: State,
+/// The two halves of a block, or a region. The original capability to each is in
+/// the entry's slot of the same number.
+pub struct Pair {
+    pub halves: [State; 2],
+    /// Where the first half is; the second is right after it.
+    paddr: u64,
+    /// The block they are halves of.
+    whole: Option<Block>,
+    /// log2 of the size of each.
+    bits: u8,
 }
 
-/// All blocks, named by index.
+impl Pair {
+    /// log2 of the size of each half.
+    pub fn bits(&self) -> u8 {
+        self.bits
+    }
+}
+
 pub struct Pool {
-    pub blocks: Vec<Block>,
+    pub pairs: Table<Pair>,
+    pub hand: Hand,
     /// How much RAM there is, and how much of it nobody holds, in bytes.
     pub total: u64,
     pub free: u64,
 }
 
 impl Pool {
-    /// A pool of nothing.
-    pub fn new() -> Self {
+    /// A pool of nothing, and with no room for records yet.
+    pub fn new(hand: Hand) -> Self {
         Pool {
-            blocks: Vec::new(),
+            pairs: Table::new(PAIRS),
+            hand,
             total: 0,
             free: 0,
         }
     }
 
     /// Add a region of RAM of 2^`bits` bytes at `paddr`: the untyped
-    /// capability in slot `slot`.
-    pub fn add_region(&mut self, slot: usize, bits: u8, paddr: u64) {
-        self.blocks.push(Block {
-            slot,
-            bits,
+    /// capability in slot `region`.
+    pub fn add_region(&mut self, region: usize, bits: u8, paddr: u64) {
+        let pair = Pair {
+            halves: [State::Free, State::Absent],
             paddr,
-            parent: None,
-            state: State::Free,
-        });
+            whole: None,
+            bits,
+        };
+        let pair = self.pairs.insert(pair).expect("memory: room for a region");
+        let moved = self.pairs.slot(pair, 0).move_from(slot(region));
+        moved.expect("memory: a region's capability");
         self.total += 1 << bits;
         self.free += 1 << bits;
     }
 
-    /// The chunks out, by index, with the account that holds each and its id.
-    pub fn chunks(&self) -> impl Iterator<Item = (usize, usize, u64)> + '_ {
-        let blocks = self.blocks.iter().enumerate();
-        blocks.filter_map(|(index, block)| match block.state {
-            State::Out { account, id } => Some((index, account, id)),
-            _ => None,
-        })
+    pub fn state(&self, block: Block) -> State {
+        self.pairs[block.pair()].halves[block.half()]
     }
 
-    /// Hand out a block of exactly `bits` to `account` as chunk `id`, splitting
-    /// a larger one if need be.
-    pub fn take(&mut self, bits: u8, account: usize, id: u64) -> Result<usize, Status> {
-        let fits = |block: &Block| block.state == State::Free && block.bits >= bits;
-        let mut block = (0..self.blocks.len())
-            .filter(|&index| fits(&self.blocks[index]))
-            .min_by_key(|&index| self.blocks[index].bits)
-            .ok_or(Status::OutOfMemory)?;
-        while self.blocks[block].bits > bits {
-            block = self.split(block)?;
-        }
+    pub fn set_state(&mut self, block: Block, state: State) {
+        self.pairs[block.pair()].halves[block.half()] = state;
+    }
 
-        self.blocks[block].state = State::Out { account, id };
+    /// The size of `block`, in bytes.
+    pub fn size(&self, block: Block) -> u64 {
+        1 << self.pairs[block.pair()].bits
+    }
+
+    pub fn paddr(&self, block: Block) -> u64 {
+        let first = self.pairs[block.pair()].paddr;
+        first + block.half() as u64 * self.size(block)
+    }
+
+    /// The slot of the original capability to `block`.
+    pub fn slot(&self, block: Block) -> SlotRef {
+        self.pairs.slot(block.pair(), block.half())
+    }
+
+    /// Take a free block of exactly `bits` out of the pool, splitting a larger one
+    /// if need be. The caller says what it is then.
+    pub fn take(&mut self, bits: u8) -> Result<Block, Status> {
+        let mut block = self.smallest_free(bits).ok_or(Status::OutOfMemory)?;
+        while self.pairs[block.pair()].bits > bits {
+            match self.split(block) {
+                Ok(half) => block = half,
+                Err(status) => {
+                    self.merge(block);
+                    return Err(status);
+                }
+            }
+        }
         self.free -= 1 << bits;
         Ok(block)
     }
 
-    /// Retype `block` into two halves; the first.
-    fn split(&mut self, block: usize) -> Result<usize, Status> {
-        let bits = self.blocks[block].bits - 1;
-        let paddr = self.blocks[block].paddr;
-        let first = slots::alloc_range(2).ok_or(Status::Full)?;
-        let whole = self.blocks[block].slot;
-        if untyped::retype(whole, object::UNTYPED, bits as usize, slot(first), 2).is_err() {
-            slots::free_range(first, 2);
+    /// The smallest free block of at least `bits`.
+    fn smallest_free(&self, bits: u8) -> Option<Block> {
+        let fits = self.pairs.iter().filter(|(_, pair)| pair.bits >= bits);
+        let free = fits.filter_map(|(index, pair)| {
+            let half = pair.halves.iter().position(|&half| half == State::Free)?;
+            Some((pair.bits, Block::new(index, half)))
+        });
+        free.min_by_key(|&(bits, _)| bits).map(|(_, block)| block)
+    }
+
+    /// Retype `whole`, a free block, into two free halves; the first.
+    fn split(&mut self, whole: Block) -> Result<Block, Status> {
+        let bits = self.pairs[whole.pair()].bits - 1;
+        let pair = Pair {
+            halves: [State::Free; 2],
+            paddr: self.paddr(whole),
+            whole: Some(whole),
+            bits,
+        };
+        let pair = self.pairs.insert(pair).ok_or(Status::Full)?;
+
+        let first = self.pairs.slot(pair, 0);
+        let made = self.hand.hold(self.slot(whole), |whole| {
+            untyped::retype(whole, object::UNTYPED, bits as usize, first, 2)
+        });
+        if made.is_err() {
+            self.pairs.take(pair);
             return Err(Status::Full);
         }
-
-        let halves = [0, 1].map(|half| {
-            self.insert(Block {
-                slot: first + half,
-                bits,
-                paddr: paddr + ((half as u64) << bits),
-                parent: Some(block),
-                state: State::Free,
-            })
-        });
-        self.blocks[block].state = State::Split(halves);
-        Ok(halves[0])
+        self.set_state(whole, State::Split(Key::new(pair)));
+        Ok(Block::new(pair, 0))
     }
 
-    /// Put `block` into an unused entry, or a new one; its index.
-    fn insert(&mut self, block: Block) -> usize {
-        match self.blocks.iter().position(|b| b.state == State::Gone) {
-            Some(unused) => {
-                self.blocks[unused] = block;
-                unused
+    /// Put `block`, which was taken out, back: revoke its original, destroying
+    /// the copy and everything made from it.
+    pub fn put_back(&mut self, block: Block) {
+        let _ = self.slot(block).revoke();
+        self.set_state(block, State::Free);
+        self.free += self.size(block);
+        self.merge(block);
+    }
+
+    /// Merge `block`, which is free, with the other half of its whole if that is
+    /// free too, and so on.
+    fn merge(&mut self, block: Block) {
+        let mut pair = block.pair();
+        while let Some(whole) = self.pairs[pair].whole
+            && self.pairs[pair].halves == [State::Free; 2]
+        {
+            for half in [0, 1] {
+                let _ = self.pairs.slot(pair, half).delete();
             }
-            None => {
-                self.blocks.push(block);
-                self.blocks.len() - 1
+            self.pairs.take(pair);
+            self.set_state(whole, State::Free);
+            pair = whole.pair();
+        }
+    }
+
+    /// Move the pair `from` to an entry on another shelf, with everything here
+    /// that names it; where it is now. The caller corrects what names it as the
+    /// first of an account's chunks.
+    pub fn move_pair(&mut self, from: usize, shelf: usize) -> Option<usize> {
+        let old = &self.pairs[from];
+        let copy = Pair {
+            halves: old.halves,
+            paddr: old.paddr,
+            whole: old.whole,
+            bits: old.bits,
+        };
+        let to = self.pairs.insert_outside(Some(shelf), copy)?;
+
+        if let Some(whole) = self.pairs[to].whole {
+            self.set_state(whole, State::Split(Key::new(to)));
+        }
+        self.rename_links(from, to);
+        for half in [0, 1] {
+            let (old, new) = (Block::new(from, half), Block::new(to, half));
+            if self.state(new) != State::Absent {
+                let moved = self.pairs.slot(to, half).move_from(self.slot(old));
+                moved.expect("memory: a block's capability");
+            }
+            match self.state(new) {
+                State::Split(halves) => self.pairs[halves.index()].whole = Some(new),
+                State::Out { next, previous, .. } => {
+                    self.link(previous, Some(new));
+                    self.link(Some(new), next);
+                }
+                State::Free | State::Absent => {}
+            }
+        }
+        self.pairs.take(from);
+        Some(to)
+    }
+
+    /// In the pair `to`, name the halves of the pair `from`, which it is a copy
+    /// of, by where they are now: they can be next to each other in a list.
+    fn rename_links(&mut self, from: usize, to: usize) {
+        let renamed = |link: &mut Option<Block>| {
+            if let Some(block) = link
+                && block.pair() == from
+            {
+                *link = Some(Block::new(to, block.half()));
+            }
+        };
+        for half in &mut self.pairs[to].halves {
+            if let State::Out { next, previous, .. } = half {
+                renamed(next);
+                renamed(previous);
             }
         }
     }
 
-    /// Take chunk `block` back: revoke its original, destroying the copy and
-    /// everything made from it, and merge it with its free half, and so on.
-    pub fn put_back(&mut self, mut block: usize) {
-        let _ = slot(self.blocks[block].slot).revoke();
-        self.blocks[block].state = State::Free;
-        self.free += 1 << self.blocks[block].bits;
-
-        while let Some(parent) = self.blocks[block].parent {
-            let State::Split(halves) = self.blocks[parent].state else {
-                break;
-            };
-            if halves
-                .iter()
-                .any(|&half| self.blocks[half].state != State::Free)
-            {
-                break;
-            }
-
-            for half in halves {
-                let _ = slot(self.blocks[half].slot).delete();
-                slots::free(self.blocks[half].slot);
-                self.blocks[half].state = State::Gone;
-            }
-            self.blocks[parent].state = State::Free;
-            block = parent;
+    /// Make `second` come after `first` in the list of an account's chunks.
+    pub fn link(&mut self, first: Option<Block>, second: Option<Block>) {
+        if let Some(block) = first
+            && let State::Out { next, .. } = &mut self.pairs[block.pair()].halves[block.half()]
+        {
+            *next = second;
+        }
+        if let Some(block) = second
+            && let State::Out { previous, .. } = &mut self.pairs[block.pair()].halves[block.half()]
+        {
+            *previous = first;
         }
     }
 }

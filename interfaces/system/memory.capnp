@@ -72,6 +72,14 @@ interface AccountControl {
   child @3 (reservation :UInt64, limit :UInt64) -> (account :MemoryAccount, control :AccountControl);
 }
 
+# What the machine's memory is used for: for whoever looks after the machine,
+# not for components, which have their own account's `usage`.
+interface MemoryStatus {
+  # All of it is one of the three: `free`, `held` in chunks by accounts, or taken
+  # by the memory manager's `records` of them.
+  read @0 () -> (total :UInt64, free :UInt64, held :UInt64, records :UInt64);
+}
+
 enum Status {
   ok @0;
   badRequest @1;
@@ -86,3 +94,10 @@ enum Status {
 # has all the RAM as its reservation and limit.
 const rootAccount :UInt64 = 2;
 const rootControl :UInt64 = 3;
+# The badge of a `MemoryStatus`, minted the same way.
+const memoryStatus :UInt64 = 1;
+
+# What an account costs the one it is a child of, in bytes: it counts as used
+# there, as a chunk of that size would, until the account ends. It is what the
+# manager's record of it takes. A chunk costs its size alone.
+const accountCost :UInt64 = 256;

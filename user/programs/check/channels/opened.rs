@@ -11,6 +11,7 @@ use sap_ring::as_bytes_mut;
 use sap_rpc::{Connection, Error, Give, MAX_CAPABILITIES, Object, Stash, Window};
 use sap_rt::abi::fault;
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
+use sap_rt::account::ACCOUNT_COST;
 use sap_rt::channels::{self, Room};
 use sap_rt::sys::yield_now;
 use sap_rt::{account, println, slots};
@@ -164,7 +165,8 @@ fn check_orphaned_channel(info: &Env) {
     assert_eq!(wait(handle), Ok(Ended::Exited(0)), "it had a channel");
     slots::free(handle);
     let used = account::usage(info.account).expect("check's account").used;
-    assert_eq!(used, used_before + CHANNEL, "the channel outlives both");
+    let kept = CHANNEL + ACCOUNT_COST;
+    assert_eq!(used, used_before + kept, "the channel outlives both");
 
     // The server fails, and with it its end goes.
     assert!(crash(info.keeper).is_err(), "it answers nothing");
@@ -176,9 +178,10 @@ fn check_orphaned_channel(info: &Env) {
 /// comes back, and the channel stays, still paid for by whoever started the
 /// client, until the server is gone.
 fn check_kept_channel(info: &Env) {
-    /// What the supervisor needs for any component, the memory a peer is built
-    /// from, and what the server takes for its reply object.
-    const FIXED: u64 = 32 << 10;
+    /// What the supervisor needs for any component, with the account that is in,
+    /// the memory a peer is built from, and what the server takes for its reply
+    /// object.
+    const FIXED: u64 = (32 << 10) + ACCOUNT_COST;
     const PEER: u64 = 1 << 20;
     const PAGE: u64 = 4 << 10;
 
@@ -200,7 +203,9 @@ fn check_kept_channel(info: &Env) {
     assert_eq!((add(cap, &server), add(cap, &client)), (0, 0), "add");
     assert_eq!(used(), before + 2 * FIXED, "what they cost, not started");
     assert_eq!(enact(cap), 0, "enact");
-    wait_until_used(info, before + PEER + PAGE + 2 * FIXED + CHANNEL);
+    // The server's own account is left, too.
+    let server = PEER + PAGE + ACCOUNT_COST;
+    wait_until_used(info, before + server + 2 * FIXED + CHANNEL);
     stop(handle);
     assert_eq!(wait(handle), Ok(Ended::Stopped));
     let after = used_and_unreserved(info);

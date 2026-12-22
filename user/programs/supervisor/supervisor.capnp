@@ -22,6 +22,9 @@ struct SupervisorBootstrap $Component.program("supervisor") {
   # The authority to give address spaces their identifiers, which building
   # a process takes. Components may be granted it too, as "asidPool".
   asidPool @3 :UInt32 $Component.held("asidPool");
+  # What the machine's memory is used for (`MemoryStatus`), to grant as
+  # "memoryStatus" to components that look after the machine.
+  memoryStatus @4 :UInt32 $Component.held("memoryStatus");
 }
 
 struct Program {

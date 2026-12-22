@@ -1,19 +1,21 @@
-//! Calls on memory accounts (`interfaces/system/memory.capnp`), laid out as
-//! `interfaces/README.md` describes. Messages are built on the stack: nothing here
-//! allocates, since the heap grows through an account.
+//! Calls on memory accounts and the memory manager's `MemoryStatus`
+//! (`interfaces/system/memory.capnp`), laid out as `interfaces/README.md`
+//! describes. Messages are built on the stack: nothing here allocates, since the
+//! heap grows through an account.
 
 use capnp::message::{Builder, SingleSegmentAllocator};
 use sap_interfaces::memory_capnp::account_control::set_limit_params;
 use sap_interfaces::memory_capnp::memory_account::{
     allocate_params, allocate_results, child_params, release_params, usage_results,
 };
+use sap_interfaces::memory_capnp::memory_status::read_results;
 use sap_interfaces::{methods, words};
 use sap_sys::cnode::SlotRef;
 use sap_sys::endpoint;
 
 use crate::slots::slot;
 
-pub use sap_interfaces::memory_capnp::Status;
+pub use sap_interfaces::memory_capnp::{ACCOUNT_COST, Status};
 
 /// Why a call on an account failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +46,15 @@ pub struct Usage {
     pub used: u64,
     pub reservation: u64,
     pub limit: u64,
+}
+
+/// What the machine's memory is used for (`MemoryStatus`), in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MachineMemory {
+    pub total: u64,
+    pub free: u64,
+    pub held: u64,
+    pub records: u64,
 }
 
 /// Room for any of these calls' params or results.
@@ -179,6 +190,22 @@ pub fn usage(account: usize) -> Result<Usage, Error> {
         used: results.get_used(),
         reservation: results.get_reservation(),
         limit: results.get_limit(),
+    })
+}
+
+/// What the machine's memory is used for, from the `MemoryStatus` at `status`.
+pub fn machine_memory(status: usize) -> Result<MachineMemory, Error> {
+    let (out, len) = call(status, methods::memory_status::READ, &[], NONE)?;
+    let segment = [words::bytes(&out[..len])];
+    let reader = words::reader(&segment);
+    let results = reader
+        .get_root::<read_results::Reader>()
+        .map_err(|_| Error::BadReply)?;
+    Ok(MachineMemory {
+        total: results.get_total(),
+        free: results.get_free(),
+        held: results.get_held(),
+        records: results.get_records(),
     })
 }
 

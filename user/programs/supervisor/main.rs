@@ -125,6 +125,9 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
 
     let mut supervisor = Supervisor::new(endpoint, parent, programs);
     supervisor.hold("asidPool", asid_pool);
+    let memory_status = startup::import(startup, bootstrap.get_memory_status())
+        .expect("supervisor: no memory status import");
+    supervisor.hold("memoryStatus", memory_status);
     let compositions = supervisor
         .compositions()
         .expect("supervisor: its compositions");

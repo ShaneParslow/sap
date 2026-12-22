@@ -28,4 +28,6 @@ struct CheckBootstrap $Component.program("check")
   # A server that keeps the channels opened to it (`peer`'s `keepChannels`),
   # which serves nothing else.
   keeper @7 :UInt32 $Component.interface("test/restartable.capnp:Restartable");
+  # What the machine's memory is used for (`MemoryStatus`).
+  memoryStatus @8 :UInt32 $Component.held("memoryStatus");
 }

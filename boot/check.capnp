@@ -23,5 +23,6 @@ const request :Resolver.Request = (
     (component = "check", held = "asidPool"),
     (component = "check", held = "supervisor"),
     (component = "check", held = "endComposition"),
+    (component = "check", held = "memoryStatus"),
   ],
 );

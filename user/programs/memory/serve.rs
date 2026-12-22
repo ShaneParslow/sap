@@ -1,8 +1,7 @@
 //! Serving the interfaces of an account, `MemoryAccount` and its
-//! `AccountControl` (`interfaces/system/memory.capnp`): reading each call's
-//! params, and writing its results.
+//! `AccountControl`, and `MemoryStatus` (`interfaces/system/memory.capnp`):
+//! reading each call's params, and writing its results.
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 use capnp::message::{Builder, SingleSegmentAllocator};
@@ -11,7 +10,8 @@ use sap_interfaces::memory_capnp::account_control::set_limit_params;
 use sap_interfaces::memory_capnp::memory_account::{
     allocate_params, allocate_results, child_params, release_params, usage_results,
 };
-use sap_interfaces::methods::{account_control, memory_account};
+use sap_interfaces::memory_capnp::memory_status::read_results;
+use sap_interfaces::methods::{account_control, memory_account, memory_status};
 use sap_interfaces::words;
 use sap_rt::endpoint::Give;
 
@@ -61,12 +61,15 @@ fn serve_account(
                 .get_root::<allocate_params::Reader>()
                 .map_err(malformed)?;
             let (block, id) = accounts.allocate(index, params.get_size_bits())?;
-            let block = &accounts.pool.blocks[block];
+            let copy = accounts.give([accounts.pool.slot(block)]);
+            let copy = copy.inspect_err(|_| {
+                let _ = accounts.release(index, id);
+            })?;
             let length = encode::<allocate_results::Owned>(out, |mut results| {
                 results.set_id(id);
-                results.set_paddr(block.paddr);
+                results.set_paddr(accounts.pool.paddr(block));
             });
-            Ok((length, vec![Give::copy(block.slot)]))
+            Ok((length, copy))
         }
 
         memory_account::RELEASE => {
@@ -144,9 +147,25 @@ fn make_child(
 ) -> Answer {
     let (reservation, limit) = (params.get_reservation(), params.get_limit());
     let child = accounts.child(parent, reservation, limit, is_controllers)?;
-    let child = accounts.get(child).ok_or(Status::Full)?;
-    let caps = [child.account_cap, child.control_cap];
-    Ok((0, caps.map(Give::copy).to_vec()))
+    let copies = accounts.give(accounts.capabilities(child));
+    let copies = copies.inspect_err(|_| accounts.end(child))?;
+    Ok((0, copies))
+}
+
+/// `MemoryStatus`: a call with `label` on the capability with the badge
+/// `MEMORY_STATUS`.
+pub fn serve_status(accounts: &Accounts, label: usize, out: &mut [usize]) -> Answer {
+    if label != memory_status::READ {
+        return Err(Status::BadRequest);
+    }
+    let books = accounts.books();
+    let length = encode::<read_results::Owned>(out, |mut results| {
+        results.set_total(books.total);
+        results.set_free(books.free);
+        results.set_held(books.held);
+        results.set_records(books.records);
+    });
+    Ok((length, Vec::new()))
 }
 
 /// Build a message with `build` into `out`; the number of words.

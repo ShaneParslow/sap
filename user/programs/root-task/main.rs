@@ -26,7 +26,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
-use sap_interfaces::memory_capnp::ROOT_ACCOUNT;
+use sap_interfaces::memory_capnp::{MEMORY_STATUS, ROOT_ACCOUNT};
 use sap_loader::{self as loader, Give, LAUNCH, Launch, Parent, Slots};
 use sap_process::{parent, startup_flags};
 use sap_rt::abi::root_task::{BootInfo, UntypedDesc, slot};
@@ -110,10 +110,11 @@ fn sap_main(boot_info: usize, _: usize, _: usize) -> ! {
     };
     start_memory_manager(&manager, accounts, &ram, ends);
 
-    // The memory manager knows the root account by its badge.
+    // The memory manager knows both by their badges.
     let holder_rights = rights::WRITE | rights::GRANT_REPLY;
     let account = new_badged(accounts, holder_rights, ROOT_ACCOUNT as usize);
-    start_supervisor(&loader, account, ends);
+    let status = new_badged(accounts, holder_rights, MEMORY_STATUS as usize);
+    start_supervisor(&loader, account, status, ends);
 
     wait(ends, new_object(own, object::REPLY, 0))
 }
@@ -200,8 +201,9 @@ fn start_memory_manager(loader: &Parent, accounts: usize, ram: &[usize], ends: u
 }
 
 /// Start the supervisor, made from memory of the root account, `account`,
-/// which it gets as its own; its end is reported on `ends`.
-fn start_supervisor(loader: &Parent, account: usize, ends: usize) {
+/// which it gets as its own, with the memory manager's `status`; its end is
+/// reported on `ends`.
+fn start_supervisor(loader: &Parent, account: usize, status: usize, ends: usize) {
     let memory = new_slot();
     account::allocate(account, SUPERVISOR_BITS, slot(memory))
         .expect("root task: memory for the supervisor");
@@ -216,7 +218,10 @@ fn start_supervisor(loader: &Parent, account: usize, ends: usize) {
         cnode_radix: 12,
         stack_pages: 16,
         account: Some(account),
-        imports: &[(slot::ASID_POOL, Give::Copy(rights::ALL))],
+        imports: &[
+            (slot::ASID_POOL, Give::Copy(rights::ALL)),
+            (status, Give::Copy(rights::ALL)),
+        ],
         bootstrap: SUPERVISOR_BOOTSTRAP,
         ..LAUNCH
     };
