@@ -17,10 +17,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use sap_channel::{SLOT_BITS, signal};
-use sap_process::{channel, parent, process_slot};
+use sap_process::{channel, parent};
 use sap_ring::Layout;
 use sap_rt::abi::{object, rights};
-use sap_rt::cnode::SlotRef;
 use sap_rt::endpoint::Give;
 use sap_rt::{account, notification, slots, untyped};
 
@@ -160,14 +159,8 @@ fn make_objects(
     notification: usize,
     hang_up: usize,
 ) -> Result<(), sap_rt::sys::Error> {
-    // Depth 0 names the CNode itself as the destination.
-    let cnode = SlotRef {
-        root: process_slot::CNODE,
-        index: 0,
-        depth: 0,
-    };
     let make = |object_type, size_bits, place, count| {
-        untyped::retype(chunk, object_type, size_bits, cnode, first + place, count)
+        untyped::retype(chunk, object_type, size_bits, slot(first + place), count)
     };
     make(object::FRAME_4K, 0, FRAMES, 2 * channel::RING_PAGES)?;
     make(object::CNODE, SLOT_BITS, TO_CLIENT, 2)?;
@@ -248,7 +241,7 @@ impl Supervisor {
             slots::free_range(first, SLOTS);
             return None;
         };
-        let memory = account::allocate(account, CHUNK_BITS, process_slot::CNODE, chunk);
+        let memory = account::allocate(account, CHUNK_BITS, slot(chunk));
         let Ok(memory) = memory else {
             slots::free_range(first, SLOTS);
             slots::free(chunk);

@@ -188,7 +188,7 @@ pub fn check_echo_service(info: &Env) {
     slots.next += 1;
     let mut lie = |id: u64, cap: endpoint::Give, window: usize, why: &str| {
         channel.send(echo::TRANSFER, id, &[]).expect("send");
-        endpoint::set_receive_window(process_slot::CNODE, window, 1);
+        endpoint::set_receive_window(slot(window), 1);
         let returned = endpoint::call(
             ep,
             echo::TRANSFER as usize,

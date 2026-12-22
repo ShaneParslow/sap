@@ -10,11 +10,9 @@ use sap_interfaces::methods::compositions;
 use sap_interfaces::supervisor_capnp::compositions::add_params;
 use sap_interfaces::supervisor_capnp::{OnEnd, Status};
 use sap_interfaces::{resolver_capnp, words};
-use sap_process::process_slot;
 use sap_ring::as_bytes_mut;
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::object;
-use sap_rt::cnode::SlotRef;
 use sap_rt::{account, endpoint, println, slots, untyped};
 
 use crate::accounts::used_and_unreserved;
@@ -57,13 +55,7 @@ fn end(handle: usize) {
 fn pass_own_endpoint(info: &Env) {
     let region = untyped_at_least(info, 16);
     let own = slots::alloc().expect("slot");
-    // Depth 0 names the CNode itself as the destination.
-    let cnode = SlotRef {
-        root: process_slot::CNODE,
-        index: 0,
-        depth: 0,
-    };
-    untyped::retype(region, object::ENDPOINT, 0, cnode, own, 1).expect("an endpoint");
+    untyped::retype(region, object::ENDPOINT, 0, slot(own), 1).expect("an endpoint");
 
     let bad = resolver_capnp::Status::BadRequest as usize;
     assert_eq!(resolve_nothing(info, own), bad, "its own endpoint");
@@ -102,7 +94,7 @@ fn take_back_endpoints(info: &Env) {
 
     // Chunks are numbered in order, whoever they are for.
     let chunk = slots::alloc().expect("slot");
-    let next = account::allocate(info.account, 12, process_slot::CNODE, chunk).expect("a chunk");
+    let next = account::allocate(info.account, 12, slot(chunk)).expect("a chunk");
     let taken = account::release(info.account, next.id - 1);
     let none = Err(account::Error::Refused(account::Status::NoSuchChunk));
     assert_eq!(taken, none, "memory it pays for isn't its own to release");

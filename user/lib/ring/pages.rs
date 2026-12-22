@@ -152,7 +152,7 @@ impl Sender {
         bytes[len..].fill(0);
         f.unmap(pages);
 
-        endpoint::set_receive_window(f.cnode, f.first, pages);
+        endpoint::set_receive_window(SlotRef::new(f.cnode, f.first), pages);
         let mut gives = [Give::moved(0); MAX_PAGES];
         for (i, give) in gives.iter_mut().enumerate().take(pages) {
             *give = Give::moved(f.first + i);
@@ -187,7 +187,8 @@ impl Receiver {
     /// Make this thread's receive window the receiver's slots. Do this
     /// before receiving a transfer.
     pub fn arm(&self) {
-        endpoint::set_receive_window(self.frames.cnode, self.frames.first, MAX_PAGES);
+        let first = SlotRef::new(self.frames.cnode, self.frames.first);
+        endpoint::set_receive_window(first, MAX_PAGES);
     }
 
     /// The length and id of the transfer `message` (its first two words, as

@@ -98,7 +98,8 @@ impl Listener {
     ) -> Error {
         assert!(answer.len() >= MAX_MESSAGE_LENGTH);
         let mut words = [0u64; MAX_MESSAGE_LENGTH];
-        endpoint::set_receive_window(self.window.space, self.window.first, self.window.count);
+        let first = SlotRef::new(self.window.space, self.window.first);
+        endpoint::set_receive_window(first, self.window.count);
 
         // The answer to the last call, to send with the next receive.
         let mut waiting: Option<ToReply> = None;

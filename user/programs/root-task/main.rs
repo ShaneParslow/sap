@@ -32,8 +32,8 @@ use sap_process::{parent, startup_flags};
 use sap_rt::abi::root_task::{BootInfo, UntypedDesc, slot};
 use sap_rt::abi::{fault, object, rights};
 use sap_rt::address::mapped;
-use sap_rt::cnode::SlotRef;
 use sap_rt::runtime::{self, Memory, Resources};
+use sap_rt::slots::slot;
 use sap_rt::{account, endpoint, print, println, slots, tcb, untyped};
 
 /// The memory manager's image and bootstrap message (`build.rs`).
@@ -76,7 +76,6 @@ fn sap_main(boot_info: usize, _: usize, _: usize) -> ! {
     let own = smallest_region(info, 21, None);
     let for_manager = smallest_region(info, MEMORY_BITS, Some(own));
     runtime::start(Resources {
-        cnode: slot::CNODE,
         slots: info.empty.start..info.empty.end,
         memory: Memory::Untyped(own),
         vspace: slot::VSPACE,
@@ -160,14 +159,8 @@ fn new_slot() -> usize {
 /// Make an object from the untyped memory `from`, in a new slot. `size_bits`
 /// counts only for types without a fixed size.
 fn new_object(from: usize, object_type: usize, size_bits: usize) -> usize {
-    // Depth 0 names the CNode itself as the destination.
-    let cnode = SlotRef {
-        root: slot::CNODE,
-        index: 0,
-        depth: 0,
-    };
     let at = new_slot();
-    untyped::retype(from, object_type, size_bits, cnode, at, 1).expect("root task: retype");
+    untyped::retype(from, object_type, size_bits, slot(at), 1).expect("root task: retype");
     at
 }
 
@@ -175,8 +168,8 @@ fn new_object(from: usize, object_type: usize, size_bits: usize) -> usize {
 /// slot.
 fn new_badged(endpoint: usize, rights: usize, badge: usize) -> usize {
     let at = new_slot();
-    SlotRef::new(slot::CNODE, at)
-        .mint_from(SlotRef::new(slot::CNODE, endpoint), rights, badge)
+    slot(at)
+        .mint_from(slot(endpoint), rights, badge)
         .expect("root task: badge");
     at
 }
@@ -209,7 +202,7 @@ fn start_memory_manager(loader: &Parent, accounts: usize, ram: &[usize], ends: u
 /// which it gets as its own; its end is reported on `ends`.
 fn start_supervisor(loader: &Parent, account: usize, ends: usize) {
     let memory = new_slot();
-    account::allocate(account, SUPERVISOR_BITS, slot::CNODE, memory)
+    account::allocate(account, SUPERVISOR_BITS, slot(memory))
         .expect("root task: memory for the supervisor");
     let loader = Parent {
         untyped: memory,

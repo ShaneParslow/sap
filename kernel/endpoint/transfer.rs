@@ -137,21 +137,23 @@ unsafe fn transfer_caps(from: *mut Tcb, to: *mut Tcb, requested: usize) -> usize
         return 0;
     };
 
-    // The window: a range of slots in a CNode of the receiver's.
+    // The window: a run of slots in a CNode of the receiver's.
     // SAFETY: as above; one field each.
     let to_root = unsafe { thread::cspace(to) };
     // SAFETY: a valid IPC buffer (above); one field each.
-    let window_cptr = unsafe { (*dst).receive_cnode };
+    let window_root = unsafe { (*dst).receive_root };
     // SAFETY: as above.
-    let first = unsafe { (*dst).receive_index };
+    let window_index = unsafe { (*dst).receive_index };
+    // SAFETY: as above.
+    let window_depth = unsafe { (*dst).receive_depth };
     // SAFETY: as above.
     let room = unsafe { (*dst).receive_count };
-    let Ok((_, window)) = cspace::lookup_cap(to_root, window_cptr) else {
+    let Ok((_, window_root)) = cspace::lookup_cap(to_root, window_root) else {
         return 0;
     };
-    if !window.is_space() {
+    let Ok(first) = cspace::lookup_place(window_root, window_index, window_depth) else {
         return 0;
-    }
+    };
 
     // SAFETY: as above.
     let from_root = unsafe { thread::cspace(from) };
@@ -159,8 +161,7 @@ unsafe fn transfer_caps(from: *mut Tcb, to: *mut Tcb, requested: usize) -> usize
     let moves = unsafe { (*src).caps_move };
     let mut sent = 0;
     while sent < requested.min(MAX_EXTRA_CAPS).min(room) {
-        let index = first.checked_add(sent);
-        let Some(dest) = index.and_then(|i| cspace::cnode_slot(window, i)) else {
+        let Some(dest) = cspace::cnode_slot(first.cnode, first.index + sent) else {
             break;
         };
         // SAFETY: a slot of a live CNode.

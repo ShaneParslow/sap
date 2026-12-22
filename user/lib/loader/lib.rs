@@ -252,13 +252,13 @@ fn retype(
     size_bits: usize,
 ) -> Result<usize, LoadError> {
     let slot = slots.take()?;
-    // Depth 0 names the CNode itself as the destination.
-    let cnode = SlotRef {
-        root: parent.cnode,
-        index: 0,
-        depth: 0,
-    };
-    untyped::retype(parent.untyped, object_type, size_bits, cnode, slot, 1)?;
+    untyped::retype(
+        parent.untyped,
+        object_type,
+        size_bits,
+        SlotRef::new(parent.cnode, slot),
+        1,
+    )?;
     Ok(slot)
 }
 

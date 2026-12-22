@@ -10,6 +10,9 @@
 
 use core::ops::Range;
 
+use sap_process::process_slot;
+use sap_sys::cnode::SlotRef;
+
 use crate::sync::Mutex;
 
 /// The most slots the allocator manages: the root task's whole CNode.
@@ -34,6 +37,11 @@ pub(crate) fn init(range: Range<usize>, notification: usize) {
     slots.len = range.len();
     drop(slots);
     SLOTS.set_notification(notification);
+}
+
+/// Slot `number` of this program's capability space.
+pub const fn slot(number: usize) -> SlotRef {
+    SlotRef::new(process_slot::CNODE, number)
 }
 
 /// One free slot, or None if every slot is in use.

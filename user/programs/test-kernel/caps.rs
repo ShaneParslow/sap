@@ -114,9 +114,8 @@ pub fn put_only(info: &BootInfo) {
     fails("take out", take, error::FAILED_LOOKUP);
     let copy = slot(taken).copy_from(into(0), rights::ALL);
     fails("copy out", copy, error::FAILED_LOOKUP);
-    let node = slot(put);
-    let objects = untyped::retype(parent, object::NOTIFICATION, 0, node, 3, 1);
-    fails("retype into it", objects, error::INVALID_CAPABILITY);
+    let objects = untyped::retype(parent, object::NOTIFICATION, 0, into(3), 1);
+    fails("retype into it", objects, error::FAILED_LOOKUP);
     for weak in [put, useless] {
         let configured = tcb::configure(thread, weak, VSPACE, None);
         fails("run a thread in it", configured, error::INVALID_CAPABILITY);
@@ -233,6 +232,64 @@ pub fn retype(info: &BootInfo) {
 
     ok("revoke the carve", slot(parent).revoke());
     println!("untyped retype, exhaustion and reuse after revoke behave");
+}
+
+/// Retype into a CNode that is reached through another: the address names the
+/// first slot as it does for any other operation, and the run stays in the CNode
+/// that slot is in.
+pub fn retype_nested(info: &BootInfo) {
+    const OUTER_RADIX: usize = 2;
+    const INNER_RADIX: usize = 3;
+    const INNER_SLOTS: usize = 1 << INNER_RADIX;
+    let parent = untyped_at_least(info, 16);
+    let outer = info.empty.start + 8;
+    let inner = outer + 1;
+
+    let made = try_retype(parent, object::CNODE, OUTER_RADIX, outer, 1);
+    ok("the outer CNode", made);
+    let made = try_retype(parent, object::CNODE, INNER_RADIX, inner, 1);
+    ok("the inner CNode", made);
+    for index in [1, 2] {
+        let in_outer = SlotRef {
+            root: outer,
+            index,
+            depth: OUTER_RADIX,
+        };
+        ok("nest it", in_outer.copy_from(slot(inner), rights::ALL));
+    }
+
+    let through = |outer_slot: usize, index: usize| SlotRef {
+        root: outer,
+        index: outer_slot << INNER_RADIX | index,
+        depth: OUTER_RADIX + INNER_RADIX,
+    };
+    let make = |first, count| untyped::retype(parent, object::ENDPOINT, 0, first, count);
+    ok("a run", make(through(1, 5), 3));
+    for index in 0..INNER_SLOTS {
+        let direct = SlotRef {
+            root: inner,
+            index,
+            depth: INNER_RADIX,
+        };
+        let is_filled = direct.identify().is_ok();
+        assert_eq!(is_filled, index >= 5, "slot {index} of the inner CNode");
+    }
+
+    // The slot after the last isn't the first of whatever comes next in the
+    // outer CNode.
+    let past_end = make(through(1, INNER_SLOTS - 1), 2);
+    fails("a run past the end", past_end, error::RANGE_ERROR);
+    fails("a full slot", make(through(2, 4), 2), error::DELETE_FIRST);
+    let missing = make(through(0, 0), 1);
+    fails("no CNode there", missing, error::FAILED_LOOKUP);
+    let too_shallow = SlotRef {
+        depth: OUTER_RADIX + 1,
+        ..through(1, 0)
+    };
+    fails("between slots", make(too_shallow, 1), error::FAILED_LOOKUP);
+
+    ok("revoke", slot(parent).revoke());
+    println!("retype reaches a nested CNode, and stays in it");
 }
 
 /// A copy of untyped memory takes the memory over: the original counts as

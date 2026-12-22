@@ -4,6 +4,7 @@ use sap_abi::message::{MAX_EXTRA_CAPS, MESSAGE_REGISTERS, MessageInfo};
 use sap_abi::syscall::{self, register::ipc};
 
 use crate::arch::Registers;
+use crate::cnode::SlotRef;
 use crate::sys::{Error, ipc_buffer, message_registers};
 
 /// What a receive returned.
@@ -96,13 +97,26 @@ fn load(label: usize, words: &[usize], caps: &[Give]) -> MessageInfo {
     MessageInfo::new(label, caps.len(), words.len())
 }
 
-/// Where capabilities received by this thread go: slots `index..index +
-/// count` of the CNode at `cnode`. Transfer stops at the first full slot.
-pub fn set_receive_window(cnode: usize, index: usize, count: usize) {
+/// Where capabilities received by this thread go: `count` slots from `first`
+/// on, in the same CNode. Transfer stops at the first full slot.
+pub fn set_receive_window(first: SlotRef, count: usize) {
     let buffer = ipc_buffer();
-    buffer.receive_cnode = cnode;
-    buffer.receive_index = index;
+    buffer.receive_root = first.root;
+    buffer.receive_index = first.index;
+    buffer.receive_depth = first.depth;
     buffer.receive_count = count;
+}
+
+/// Where they go now, as `set_receive_window` takes it: for a function that
+/// uses a window of its own and then puts the caller's back.
+pub fn receive_window() -> (SlotRef, usize) {
+    let buffer = ipc_buffer();
+    let first = SlotRef {
+        root: buffer.receive_root,
+        index: buffer.receive_index,
+        depth: buffer.receive_depth,
+    };
+    (first, buffer.receive_count)
 }
 
 /// Send, blocking until a receiver takes the message.

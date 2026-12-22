@@ -111,13 +111,13 @@ impl Setup {
             "big CNode",
             try_retype(self.tables, object::CNODE, BIG_RADIX, self.big, 1),
         );
-        fill(self.big, self.objects, (1 << BIG_RADIX) - 1);
+        fill(self.big, BIG_RADIX, self.objects, (1 << BIG_RADIX) - 1);
 
         ok(
             "inner CNode",
             try_retype(self.inner_memory, object::CNODE, INNER_RADIX, self.inner, 1),
         );
-        fill(self.inner, self.inner_memory, 1 << INNER_RADIX);
+        fill(self.inner, INNER_RADIX, self.inner_memory, 1 << INNER_RADIX);
 
         let last = SlotRef {
             root: self.big,
@@ -161,17 +161,17 @@ impl Setup {
     }
 }
 
-/// Retype `count` endpoints from `memory` into the CNode `table`, from
-/// slot 0 on.
-fn fill(table: usize, memory: usize, count: usize) {
-    let root = SlotRef {
-        root: table,
-        index: 0,
-        depth: 0,
-    };
+/// Retype `count` endpoints from `memory` into the CNode `table` of 2^`radix`
+/// slots, from slot 0 on.
+fn fill(table: usize, radix: usize, memory: usize, count: usize) {
     for first in (0..count).step_by(256) {
         let n = 256.min(count - first);
-        let made = untyped::retype(memory, object::ENDPOINT, 0, root, first, n);
+        let inside = SlotRef {
+            root: table,
+            index: first,
+            depth: radix,
+        };
+        let made = untyped::retype(memory, object::ENDPOINT, 0, inside, n);
         ok("fill", made);
     }
 }

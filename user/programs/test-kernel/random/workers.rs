@@ -17,7 +17,7 @@ use sap_rt::{notification, sys, tcb};
 use super::Counter;
 use super::pool::{Kinds, POOL, Pool, kind};
 use super::rng::Rng;
-use crate::support::{CNODE, TCB, make, ok, spawn_with, try_retype};
+use crate::support::{TCB, make, ok, slot, spawn_with, try_retype};
 
 pub const WORKERS: usize = 3;
 
@@ -240,7 +240,7 @@ fn open_window(rng: &mut Rng, kinds: &Kinds) {
     let start = kinds.empty(rng);
     let room = kinds.first + POOL - start;
     let count = (1 + rng.below(3)).min(room);
-    endpoint::set_receive_window(CNODE, start, count);
+    endpoint::set_receive_window(slot(start), count);
 }
 
 /// A message to send: a label, words, and pool capabilities, each copied or

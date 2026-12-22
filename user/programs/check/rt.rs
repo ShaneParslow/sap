@@ -8,7 +8,6 @@ use core::alloc::Layout;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use sap_process::process_slot;
 use sap_rt::abi::{attr, object, reg, rights};
-use sap_rt::cnode::SlotRef;
 use sap_rt::{account, heap, notification, println, slots, sync, sys, tcb, untyped, vspace};
 
 /// How many slots `spawn` uses.
@@ -24,11 +23,6 @@ pub fn spawn(
     entry: extern "C" fn(usize, usize, usize) -> !,
     args: [usize; 3],
 ) {
-    let in_root = SlotRef {
-        root: process_slot::CNODE,
-        index: 0,
-        depth: 0,
-    };
     let thread = slots;
     let tables = slots + 1;
     let frames = slots + 3;
@@ -38,17 +32,17 @@ pub fn spawn(
 
     expect(
         "spawn: tcb",
-        untyped::retype(untyped, object::TCB, 0, in_root, thread, 1),
+        untyped::retype(untyped, object::TCB, 0, slot(thread), 1),
         Ok(()),
     );
     expect(
         "spawn: tables",
-        untyped::retype(untyped, object::PAGE_TABLE, 0, in_root, tables, 2),
+        untyped::retype(untyped, object::PAGE_TABLE, 0, slot(tables), 2),
         Ok(()),
     );
     expect(
         "spawn: frames",
-        untyped::retype(untyped, object::FRAME_4K, 0, in_root, frames, 2),
+        untyped::retype(untyped, object::FRAME_4K, 0, slot(frames), 2),
         Ok(()),
     );
 
@@ -172,15 +166,10 @@ pub fn check_heap(info: &Env) {
     // Two threads allocating at once. They share the main thread's priority, so the
     // timer interleaves them, sometimes while one holds the lock.
     let parent = untyped_at_least(info, 18);
-    let in_root = SlotRef {
-        root: process_slot::CNODE,
-        index: 0,
-        depth: 0,
-    };
     let done = slots::alloc_range(3).expect("slots");
     expect(
         "retype notification",
-        untyped::retype(parent, object::NOTIFICATION, 0, in_root, done, 1),
+        untyped::retype(parent, object::NOTIFICATION, 0, slot(done), 1),
         Ok(()),
     );
     for which in 0..2 {
@@ -219,12 +208,12 @@ pub fn check_heap(info: &Env) {
     let (lock_ntfn, handoff_done) = (slots::alloc().expect("slot"), slots::alloc().expect("slot"));
     expect(
         "retype notification",
-        untyped::retype(parent, object::NOTIFICATION, 0, in_root, lock_ntfn, 1),
+        untyped::retype(parent, object::NOTIFICATION, 0, slot(lock_ntfn), 1),
         Ok(()),
     );
     expect(
         "retype notification",
-        untyped::retype(parent, object::NOTIFICATION, 0, in_root, handoff_done, 1),
+        untyped::retype(parent, object::NOTIFICATION, 0, slot(handoff_done), 1),
         Ok(()),
     );
     HANDOFF.set_notification(lock_ntfn);

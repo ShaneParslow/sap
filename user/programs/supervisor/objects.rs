@@ -3,16 +3,11 @@
 //! Running out of slots refuses what was asked, and never ends the
 //! supervisor.
 
-use sap_process::process_slot;
-use sap_rt::cnode::SlotRef;
 use sap_rt::{slots, untyped};
 
-use crate::supervisor::StartError;
+pub use sap_rt::slots::slot;
 
-/// Slot `index` of the supervisor's CNode.
-pub fn slot(index: usize) -> SlotRef {
-    SlotRef::new(process_slot::CNODE, index)
-}
+use crate::supervisor::StartError;
 
 /// An empty slot, reserved for the caller.
 pub fn new_slot() -> Result<usize, StartError> {
@@ -26,14 +21,8 @@ pub fn new_object(
     object_type: usize,
     size_bits: usize,
 ) -> Result<usize, StartError> {
-    // Depth 0 names the CNode itself as the destination.
-    let cnode = SlotRef {
-        root: process_slot::CNODE,
-        index: 0,
-        depth: 0,
-    };
     let at = new_slot()?;
-    match untyped::retype(memory, object_type, size_bits, cnode, at, 1) {
+    match untyped::retype(memory, object_type, size_bits, slot(at), 1) {
         Ok(()) => Ok(at),
         Err(_) => {
             slots::free(at);

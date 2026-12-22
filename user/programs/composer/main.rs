@@ -26,9 +26,9 @@ use sap_interfaces::resolver_capnp::resolver::resolve_params;
 use sap_interfaces::supervisor_capnp::instance::wait_results;
 use sap_interfaces::supervisor_capnp::{Status, end};
 use sap_interfaces::words;
-use sap_process::process_slot;
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::endpoint::{self, Give};
+use sap_rt::slots::slot;
 use sap_rt::{print, println, startup};
 
 #[unsafe(no_mangle)]
@@ -50,7 +50,7 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     // A composition of its own, which its account pays for: a capability to add
     // to it, and its handle.
     let (compositions_cap, handle) = (startup.free.start, startup.free.start + 1);
-    endpoint::set_receive_window(process_slot::CNODE, compositions_cap, 2);
+    endpoint::set_receive_window(slot(compositions_cap), 2);
     let reply = endpoint::call(supervisor_cap, supervisor::COMPOSE, &[], &[], &mut [])
         .expect("composer: compose");
     assert_eq!(
@@ -58,7 +58,7 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
         Status::Ok as usize,
         "composer: the supervisor refused to compose"
     );
-    endpoint::set_receive_window(process_slot::CNODE, 0, 0);
+    endpoint::set_receive_window(slot(0), 0);
 
     // The resolver fills it from the request.
     let mut scratch = [0u64; MAX_MESSAGE_LENGTH];

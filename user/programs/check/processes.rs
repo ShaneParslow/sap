@@ -5,7 +5,6 @@
 use crate::components::counter_capnp::counter_bootstrap;
 use crate::components::peer_capnp::peer_bootstrap;
 use crate::{Env, expect, slot, untyped_at_least};
-use alloc::vec;
 use alloc::vec::Vec;
 use capnp::message::{Builder, SingleSegmentAllocator};
 use sap_interfaces::log_capnp::log::{write_params, write_results};
@@ -23,7 +22,6 @@ use sap_ring::as_bytes_mut;
 use sap_rpc::{Caller, Kind, Method, Object};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::{attr, error, fault, object, rights};
-use sap_rt::cnode::SlotRef;
 use sap_rt::sys::Error;
 use sap_rt::{account, endpoint, println, slots, tcb, untyped, vspace};
 
@@ -102,20 +100,15 @@ pub fn peer_bootstrap(mode: Mode, data_pages: usize) -> ([u8; 256], usize) {
 pub fn check_process(info: &Env) {
     let base = info.empty.start + 300;
     let parent_untyped = untyped_at_least(info, 20);
-    let in_root = SlotRef {
-        root: process_slot::CNODE,
-        index: 0,
-        depth: 0,
-    };
     let (ep, reply, badged) = (base, base + 1, base + 2);
     expect(
         "retype endpoint",
-        untyped::retype(parent_untyped, object::ENDPOINT, 0, in_root, ep, 1),
+        untyped::retype(parent_untyped, object::ENDPOINT, 0, slot(ep), 1),
         Ok(()),
     );
     expect(
         "retype reply",
-        untyped::retype(parent_untyped, object::REPLY, 0, in_root, reply, 1),
+        untyped::retype(parent_untyped, object::REPLY, 0, slot(reply), 1),
         Ok(()),
     );
     expect(
@@ -171,7 +164,7 @@ pub fn check_process(info: &Env) {
     slots.next += 1;
     expect(
         "small untyped",
-        untyped::retype(parent_untyped, object::UNTYPED, 14, in_root, small, 1),
+        untyped::retype(parent_untyped, object::UNTYPED, 14, slot(small), 1),
         Ok(()),
     );
     let starved = Parent {
@@ -217,7 +210,7 @@ pub fn check_process(info: &Env) {
     // succeed if it could see this address space.
     expect(
         "scratch page",
-        untyped::retype(parent_untyped, object::FRAME_4K, 0, in_root, slots.next, 1),
+        untyped::retype(parent_untyped, object::FRAME_4K, 0, slot(slots.next), 1),
         Ok(()),
     );
     let marker = slots.next;
@@ -416,7 +409,7 @@ pub fn start(info: &Env, component: &Component, passed: &[usize]) -> Result<(usi
         .map(|&cap| endpoint::Give::copy(cap))
         .collect();
     let back = slots::alloc_range(1 + component.exports.len()).expect("slots");
-    endpoint::set_receive_window(process_slot::CNODE, back, 1 + component.exports.len());
+    endpoint::set_receive_window(slot(back), 1 + component.exports.len());
     let reply = endpoint::call(
         info.supervisor,
         supervisor::START,
@@ -497,7 +490,7 @@ pub fn compose(info: &Env, passed: &[usize]) -> Result<(usize, usize), usize> {
         .collect();
 
     let back = slots::alloc_range(2).expect("slots");
-    endpoint::set_receive_window(process_slot::CNODE, back, 2);
+    endpoint::set_receive_window(slot(back), 2);
     let reply = endpoint::call(info.supervisor, supervisor::COMPOSE, &[], &caps, &mut [])
         .expect("compose: call");
     match reply.info.label() {
@@ -680,15 +673,10 @@ pub fn check_instances(info: &Env) {
     // A passed capability: an endpoint of check's, which the peer serves;
     // the caller pays while it runs; then a stop.
     let region = untyped_at_least(info, 16);
-    let in_root = SlotRef {
-        root: process_slot::CNODE,
-        index: 0,
-        depth: 0,
-    };
     let ep = slots::alloc().expect("slot");
     expect(
         "endpoint",
-        untyped::retype(region, object::ENDPOINT, 0, in_root, ep, 1),
+        untyped::retype(region, object::ENDPOINT, 0, slot(ep), 1),
         Ok(()),
     );
     let (bootstrap, len) = peer_bootstrap(Mode::Restartable, 0);

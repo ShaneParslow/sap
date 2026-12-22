@@ -150,14 +150,14 @@ pub fn preemption(info: &BootInfo) {
         try_retype(tables, object::CNODE, MANY_RADIX, table, 1),
     );
 
-    let table_root = SlotRef {
-        root: table,
-        index: 0,
-        depth: 0,
-    };
     let children = 1usize << MANY_RADIX;
+    let inside = |index| SlotRef {
+        root: table,
+        index,
+        depth: MANY_RADIX,
+    };
     for first in (0..children).step_by(256) {
-        let made = sap_rt::untyped::retype(objects, object::ENDPOINT, 0, table_root, first, 256);
+        let made = sap_rt::untyped::retype(objects, object::ENDPOINT, 0, inside(first), 256);
         ok("children", made);
     }
 

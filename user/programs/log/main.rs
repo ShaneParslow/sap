@@ -38,8 +38,8 @@ use sap_rpc::{Exception, Gives, Listener, Request, Window};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::object;
 use sap_rt::channels::{Acceptor, Room};
-use sap_rt::cnode::SlotRef;
 use sap_rt::print::Console;
+use sap_rt::slots::slot;
 use sap_rt::{account, endpoint, startup, untyped};
 
 /// How many clients the service remembers the names of. One more takes the
@@ -124,14 +124,8 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     let endpoint = endpoint(startup).expect("log: bootstrap message");
     // A reply object, from a page of the service's account.
     let (page, reply) = (startup.free.start, startup.free.start + 1);
-    account::allocate(process_slot::ACCOUNT, 12, process_slot::CNODE, page)
-        .expect("log: a page of its account");
-    let root = SlotRef {
-        root: process_slot::CNODE,
-        index: 0,
-        depth: 0,
-    };
-    untyped::retype(page, object::REPLY, 0, root, reply, 1).expect("log: reply object");
+    account::allocate(process_slot::ACCOUNT, 12, slot(page)).expect("log: a page of its account");
+    untyped::retype(page, object::REPLY, 0, slot(reply), 1).expect("log: reply object");
 
     let listener = Listener {
         endpoint,

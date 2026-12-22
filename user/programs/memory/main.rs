@@ -41,9 +41,9 @@ use sap_interfaces::memory_capnp::{ROOT_ACCOUNT, ROOT_CONTROL, Status};
 use sap_process::{Startup, process_slot};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::{identify, object};
-use sap_rt::cnode::SlotRef;
 use sap_rt::endpoint;
 use sap_rt::runtime::{self, Memory, Resources};
+use sap_rt::slots::slot;
 use sap_rt::{println, startup, untyped};
 
 use crate::accounts::{Accounts, named_by};
@@ -57,11 +57,6 @@ const _: () = assert!(
 /// Where the manager's heap grows, from its spare untyped.
 const HEAP: core::ops::Range<usize> = 0x08_0000_0000..0x08_4000_0000;
 
-/// Slot `index` of the manager's CNode.
-fn slot(index: usize) -> SlotRef {
-    SlotRef::new(process_slot::CNODE, index)
-}
-
 /// The memory manager's entry point: take the RAM, then serve accounts,
 /// forever.
 #[unsafe(no_mangle)]
@@ -70,16 +65,9 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let startup = unsafe { startup::record(startup_record) };
     let free = startup.free;
     let reply = free.start;
-    // Depth 0 names the CNode itself as the destination.
-    let cnode = SlotRef {
-        root: process_slot::CNODE,
-        index: 0,
-        depth: 0,
-    };
-    untyped::retype(process_slot::UNTYPED, object::REPLY, 0, cnode, reply, 1)
+    untyped::retype(process_slot::UNTYPED, object::REPLY, 0, slot(reply), 1)
         .expect("memory: reply object");
     runtime::start(Resources {
-        cnode: process_slot::CNODE,
         slots: free.start + 1..free.end,
         memory: Memory::Untyped(process_slot::UNTYPED),
         vspace: process_slot::VSPACE,
@@ -121,7 +109,7 @@ fn receive(mut accounts: Accounts, endpoint: usize, reply: usize) -> ! {
     let mut words = [0usize; MAX_MESSAGE_LENGTH];
     let mut out = [0usize; 16];
     // Nothing sends the manager capabilities.
-    endpoint::set_receive_window(process_slot::CNODE, 0, 0);
+    endpoint::set_receive_window(slot(0), 0);
     loop {
         let message = endpoint::recv(endpoint, reply, &mut words).expect("memory: receive");
         let label = message.info.label();

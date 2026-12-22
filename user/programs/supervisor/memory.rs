@@ -5,8 +5,8 @@
 //! its account, which deletes every kernel object made from its memory.
 
 use sap_interfaces::component_capnp::limits;
-use sap_process::process_slot;
-use sap_rt::{account, println, slots};
+use sap_rt::slots::{self, slot};
+use sap_rt::{account, println};
 
 use crate::objects::{drop_slot, new_slot};
 use crate::supervisor::StartError;
@@ -37,7 +37,7 @@ impl Memory {
             slots::free(process);
             return Err(StartError::Full);
         };
-        if account::child(parent, reservation, limit, process_slot::CNODE, caps).is_err() {
+        if account::child(parent, reservation, limit, slot(caps)).is_err() {
             slots::free_range(caps, 2);
             slots::free(process);
             return Err(StartError::OverLimit);
@@ -54,7 +54,7 @@ impl Memory {
     /// gives.
     pub fn allocate_process(&self, limits: limits::Reader) -> Result<(), StartError> {
         let bits = limits.get_memory()?.get_process_bits();
-        account::allocate(self.account, bits, process_slot::CNODE, self.process)
+        account::allocate(self.account, bits, slot(self.process))
             .map_err(|_| StartError::OverLimit)?;
         Ok(())
     }

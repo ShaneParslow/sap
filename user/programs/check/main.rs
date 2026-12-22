@@ -59,15 +59,10 @@ use rt::check_heap;
 use sap_process::{Startup, process_slot, startup_flags};
 use sap_rt::abi::SlotRange;
 use sap_rt::abi::root_task::{MAX_BOOT_UNTYPED, UntypedDesc};
-use sap_rt::cnode::SlotRef;
 use sap_rt::runtime::{self, Memory, Resources};
+use sap_rt::slots::slot;
 use sap_rt::sys::Error;
 use sap_rt::{account, println, startup};
-
-/// Slot `i` of this process's CNode.
-fn slot(i: usize) -> SlotRef {
-    SlotRef::new(process_slot::CNODE, i)
-}
 
 /// What the checks work with: the startup record, the bootstrap message,
 /// and chunks of untyped memory from the account, laid out the way the
@@ -120,7 +115,7 @@ fn env(startup: &'static Startup) -> Result<Env, capnp::Error> {
         _pad: [0; 6],
     }; MAX_BOOT_UNTYPED];
     for (i, &bits) in CHUNKS.iter().enumerate() {
-        let chunk = account::allocate(process_slot::ACCOUNT, bits, process_slot::CNODE, first + i)
+        let chunk = account::allocate(process_slot::ACCOUNT, bits, slot(first + i))
             .expect("check: a chunk of the account");
         untyped_list[i] = UntypedDesc {
             paddr: chunk.paddr as usize,
@@ -184,7 +179,6 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     let info = &env;
     sap_rt::print::set_log(info.log);
     runtime::start(Resources {
-        cnode: process_slot::CNODE,
         slots: info.empty.start + CHECK_SLOTS..info.empty.end,
         vspace: process_slot::VSPACE,
         memory: Memory::Account(info.account),

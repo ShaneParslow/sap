@@ -55,12 +55,20 @@ pub fn cnode_slot(cnode: Cap, index: usize) -> Option<*mut Slot> {
     }
 }
 
+/// A slot by the CNode it is in: the capability the walk reached that CNode
+/// through, and the slot's index.
+#[derive(Clone, Copy)]
+pub struct Place {
+    pub cnode: Cap,
+    pub index: usize,
+}
+
 /// Resolve `depth` bits of `cptr` starting at CNode capability `root`.
 /// Returns the slot reached and the number of bits left unresolved, which
 /// is nonzero when the walk stopped at a capability that isn't a CNode, or
 /// is one that doesn't allow it. A depth beyond the word size resolves
 /// nothing, as in seL4.
-pub fn resolve(root: Cap, cptr: usize, depth: usize) -> Result<(*mut Slot, usize), LookupError> {
+fn resolve(root: Cap, cptr: usize, depth: usize) -> Result<(Place, usize), LookupError> {
     if depth > usize::BITS as usize {
         return Err(LookupError::DepthMismatch);
     }
@@ -92,29 +100,38 @@ pub fn resolve(root: Cap, cptr: usize, depth: usize) -> Result<(*mut Slot, usize
                 return Err(LookupError::GuardMismatch);
             }
         }
+
         let index = (cptr >> (left - level)) & mask(radix as u32);
-        let slot = slot_at(ptr, index);
+        let place = Place { cnode: node, index };
         left -= level;
         if left == 0 {
-            return Ok((slot, 0));
+            return Ok((place, 0));
         }
-        // SAFETY: `slot` is in the table of the CNode `node` names, and
+        // SAFETY: the slot is in the table of the CNode `node` names, and
         // containers are live.
-        let next = unsafe { (*slot).cap };
+        let next = unsafe { (*slot_at(ptr, index)).cap };
         if !next.is_space() {
-            return Ok((slot, left));
+            return Ok((place, left));
         }
         node = next;
+    }
+}
+
+/// Where the slot is that exactly `depth` bits of `cptr` name, starting at
+/// `root`: for operations on a run of slots, which are the ones after it in
+/// the same CNode.
+pub fn lookup_place(root: Cap, cptr: usize, depth: usize) -> Result<Place, LookupError> {
+    match resolve(root, cptr, depth)? {
+        (place, 0) => Ok(place),
+        _ => Err(LookupError::DepthMismatch),
     }
 }
 
 /// The slot exactly `depth` bits of `cptr` name, starting at `root`: the
 /// form CNode invocations use to name a slot that may be empty.
 pub fn lookup_target(root: Cap, cptr: usize, depth: usize) -> Result<*mut Slot, LookupError> {
-    match resolve(root, cptr, depth)? {
-        (slot, 0) => Ok(slot),
-        _ => Err(LookupError::DepthMismatch),
-    }
+    let place = lookup_place(root, cptr, depth)?;
+    cnode_slot(place.cnode, place.index).ok_or(LookupError::InvalidRoot)
 }
 
 /// As `lookup_target`, for a slot a capability is to be put into: `root` may
@@ -148,7 +165,8 @@ pub fn lookup_destination(root: Cap, cptr: usize, depth: usize) -> Result<*mut S
 
 /// The capability a full-width address names in the space rooted at `root`.
 pub fn lookup_cap(root: Cap, cptr: usize) -> Result<(*mut Slot, Cap), LookupError> {
-    let (slot, _) = resolve(root, cptr, usize::BITS as usize)?;
+    let (place, _) = resolve(root, cptr, usize::BITS as usize)?;
+    let slot = cnode_slot(place.cnode, place.index).ok_or(LookupError::InvalidRoot)?;
     // SAFETY: `resolve` returns a slot in a CNode a capability names, and
     // containers are live.
     let cap = unsafe { (*slot).cap };

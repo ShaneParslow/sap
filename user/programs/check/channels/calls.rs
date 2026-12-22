@@ -17,7 +17,6 @@ use sap_rpc::{
 };
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::{object, rights};
-use sap_rt::cnode::SlotRef;
 use sap_rt::{endpoint, notification, println, untyped};
 
 use super::hostile::Random;
@@ -188,13 +187,8 @@ impl Test {
             slots.next += count;
             slots.next - count
         };
-        let in_root = SlotRef {
-            root: process_slot::CNODE,
-            index: 0,
-            depth: 0,
-        };
         let endpoint = take(1);
-        let made = untyped::retype(parent.untyped, object::ENDPOINT, 0, in_root, endpoint, 1);
+        let made = untyped::retype(parent.untyped, object::ENDPOINT, 0, slot(endpoint), 1);
         expect("endpoint", made, Ok(()));
 
         let capability = take(1);
@@ -676,17 +670,12 @@ impl Exchange {
 
 impl Puppet {
     fn new(parent: &Parent, slots: &mut Slots, window: Window) -> Self {
-        let in_root = SlotRef {
-            root: process_slot::CNODE,
-            index: 0,
-            depth: 0,
-        };
         // Its endpoint, its reply object, and a capability it gives.
         let first = slots.next;
         slots.next += 3 + SPAWN_SLOTS;
-        let made = untyped::retype(parent.untyped, object::ENDPOINT, 0, in_root, first, 1);
+        let made = untyped::retype(parent.untyped, object::ENDPOINT, 0, slot(first), 1);
         expect("endpoint", made, Ok(()));
-        let made = untyped::retype(parent.untyped, object::REPLY, 0, in_root, first + 1, 1);
+        let made = untyped::retype(parent.untyped, object::REPLY, 0, slot(first + 1), 1);
         expect("reply object", made, Ok(()));
         let copied = slot(first + 2).copy_from(slot(first), rights::WRITE);
         expect("a capability to give", copied, Ok(()));

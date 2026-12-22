@@ -21,11 +21,10 @@ use linked_list_allocator::Heap;
 use sap_sys::abi::object::{self, MAX_RETYPE_COUNT};
 use sap_sys::abi::{attr, error, rights};
 
-use sap_sys::cnode::SlotRef;
 use sap_sys::sys::Error;
 use sap_sys::{untyped, vspace};
 
-use crate::slots;
+use crate::slots::{self, slot};
 use crate::sync::Mutex;
 
 const PAGE: usize = 4096;
@@ -38,7 +37,6 @@ struct Grower {
     start: usize,
     top: usize,
     end: usize,
-    cnode: usize,
     vspace: usize,
     /// The untyped memory frames and page tables come from.
     untyped: usize,
@@ -84,15 +82,15 @@ unsafe impl GlobalAlloc for Allocator {
 /// Start an empty heap that may grow over `region` (page-aligned, unused),
 /// with frames and page tables from `untyped`, then from chunks of
 /// `account` (with how much of `untyped` is left), their capabilities in
-/// slots of `cnode`, mapped in `vspace`. `notification` is the heap lock's.
-pub(crate) fn init(cnode: usize, vspace: usize, untyped: usize, account: Option<(usize, usize)>, region: Range<usize>, notification: usize) {
+/// slots of the program's, mapped in `vspace`. `notification` is the heap lock's.
+pub(crate) fn init(vspace: usize, untyped: usize, account: Option<(usize, usize)>, region: Range<usize>, notification: usize) {
     assert!(region.start % PAGE == 0 && region.end % PAGE == 0, "heap: region not page-aligned");
     let mut heap = HEAP.lock();
     assert!(heap.is_none(), "heap: already initialised");
     // The locks took the start of the first chunk: the heap's pages begin
     // at the next page.
     let account = account.map(|(account, size)| (account, size - PAGE));
-    *heap = Some(Grower { heap: Heap::empty(), start: region.start, top: region.start, end: region.end, cnode, vspace, untyped, account });
+    *heap = Some(Grower { heap: Heap::empty(), start: region.start, top: region.start, end: region.end, vspace, untyped, account });
     drop(heap);
     HEAP.set_notification(notification);
 }
@@ -117,7 +115,7 @@ impl Grower {
             if need > left {
                 let bits = need.next_power_of_two().trailing_zeros().max(16) as u8;
                 let chunk = slots::alloc().ok_or(Error(error::NOT_ENOUGH_MEMORY))?;
-                if crate::account::allocate(account, bits, self.cnode, chunk).is_err() {
+                if crate::account::allocate(account, bits, slot(chunk)).is_err() {
                     slots::free(chunk);
                     return Err(Error(error::NOT_ENOUGH_MEMORY));
                 }
@@ -126,16 +124,15 @@ impl Grower {
             }
         }
         let first = slots::alloc_range(pages).ok_or(Error(error::NOT_ENOUGH_MEMORY))?;
-        let root = SlotRef { root: self.cnode, index: 0, depth: 0 };
         for chunk in (0..pages).step_by(MAX_RETYPE_COUNT) {
             let count = (pages - chunk).min(MAX_RETYPE_COUNT);
-            untyped::retype(self.untyped, object::FRAME_4K, 0, root, first + chunk, count)?;
+            untyped::retype(self.untyped, object::FRAME_4K, 0, slot(first + chunk), count)?;
         }
-        let (untyped, cnode) = (self.untyped, self.cnode);
+        let untyped = self.untyped;
         let mut tables = 0;
         let mut new_table = || {
             let table = slots::alloc().ok_or(Error(error::NOT_ENOUGH_MEMORY))?;
-            untyped::retype(untyped, object::PAGE_TABLE, 0, SlotRef { root: cnode, index: 0, depth: 0 }, table, 1)?;
+            untyped::retype(untyped, object::PAGE_TABLE, 0, slot(table), 1)?;
             tables += 1;
             Ok(table)
         };

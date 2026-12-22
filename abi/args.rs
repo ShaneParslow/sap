@@ -52,21 +52,19 @@ pub mod cnode_copy {
     pub const GUARD_SIZE_BITS: usize = 6;
 }
 
-/// UNTYPED_RETYPE: create `COUNT` objects, with capabilities in slots
-/// `NODE_OFFSET..NODE_OFFSET + COUNT` of the destination CNode. The
-/// destination is the CNode at (`NODE_INDEX`, `NODE_DEPTH`) in the space of
-/// `ROOT_CAP`; depth 0 names that root CNode itself.
+/// UNTYPED_RETYPE: create `COUNT` objects, with capabilities in the slot named
+/// by `DEST_INDEX` and `DEST_DEPTH` in the space of `ROOT_CAP` and in those
+/// after it, all of the same CNode.
 pub mod untyped_retype {
     /// The object type (`crate::object`).
     pub const OBJECT_TYPE: usize = 0;
     /// For untyped memory: log2 of its size in bytes. For a CNode: log2 of
     /// its slot count. Ignored for other types.
     pub const SIZE_BITS: usize = 1;
-    pub const NODE_INDEX: usize = 2;
-    pub const NODE_DEPTH: usize = 3;
-    pub const NODE_OFFSET: usize = 4;
-    pub const COUNT: usize = 5;
-    pub const LENGTH: usize = 6;
+    pub const DEST_INDEX: usize = 2;
+    pub const DEST_DEPTH: usize = 3;
+    pub const COUNT: usize = 4;
+    pub const LENGTH: usize = 5;
 
     pub const ROOT_CAP: usize = 0;
 }

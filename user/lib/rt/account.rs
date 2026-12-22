@@ -8,8 +8,10 @@ use sap_interfaces::memory_capnp::memory_account::{
     allocate_params, allocate_results, child_params, release_params, usage_results,
 };
 use sap_interfaces::{methods, words};
+use sap_sys::cnode::SlotRef;
 use sap_sys::endpoint;
-use sap_sys::sys::ipc_buffer;
+
+use crate::slots::slot;
 
 pub use sap_interfaces::memory_capnp::Status;
 
@@ -62,28 +64,24 @@ fn message<T: capnp::traits::Owned>(build: impl FnOnce(T::Builder<'_>)) -> ([usi
     (out, n)
 }
 
-/// Call `cap` with `label` and `words`, receiving `caps` capabilities into
-/// slots `first..` of the CNode at `cnode`; the reply's words. The
-/// thread's receive window is put back afterwards.
+/// Call `cap` with `label` and `words`; the reply's words. It must come with
+/// as many capabilities as `receive` says, which go into the slots from the one
+/// it names. The thread's receive window is put back afterwards.
 fn call(
     cap: usize,
     label: usize,
     words: &[usize],
-    receive: (usize, usize, usize),
+    receive: (SlotRef, usize),
 ) -> Result<([usize; WORDS], usize), Error> {
-    let buffer = ipc_buffer();
-    let saved = (
-        buffer.receive_cnode,
-        buffer.receive_index,
-        buffer.receive_count,
-    );
-    endpoint::set_receive_window(receive.0, receive.1, receive.2);
+    let (first, capabilities) = receive;
+    let (programs, count) = endpoint::receive_window();
+    endpoint::set_receive_window(first, capabilities);
     let mut out = [0; WORDS];
     let reply = endpoint::call(cap, label, words, &[], &mut out);
-    endpoint::set_receive_window(saved.0, saved.1, saved.2);
+    endpoint::set_receive_window(programs, count);
     let reply = reply.map_err(Error::Call)?;
     match reply.info.label() {
-        0 if reply.info.extra_caps() == receive.2 => Ok((out, reply.info.length().min(WORDS))),
+        0 if reply.info.extra_caps() == capabilities => Ok((out, reply.info.length().min(WORDS))),
         0 => Err(Error::BadReply),
         label => match u16::try_from(label)
             .ok()
@@ -95,17 +93,17 @@ fn call(
     }
 }
 
-const NONE: (usize, usize, usize) = (0, 0, 0);
+/// For a call whose reply brings no capabilities.
+const NONE: (SlotRef, usize) = (slot(0), 0);
 
-/// A chunk of 2^`size_bits` bytes from `account`, into slot `slot` of the
-/// CNode at `cnode`.
-pub fn allocate(account: usize, size_bits: u8, cnode: usize, slot: usize) -> Result<Chunk, Error> {
+/// A chunk of 2^`size_bits` bytes from `account`, into `slot`.
+pub fn allocate(account: usize, size_bits: u8, slot: SlotRef) -> Result<Chunk, Error> {
     let (params, n) = message::<allocate_params::Owned>(|mut p| p.set_size_bits(size_bits));
     let (out, len) = call(
         account,
         methods::memory_account::ALLOCATE,
         &params[..n],
-        (cnode, slot, 1),
+        (slot, 1),
     )?;
     let segment = [words::bytes(&out[..len])];
     let reader = words::reader(&segment);
@@ -130,16 +128,9 @@ pub fn release(account: usize, id: u64) -> Result<(), Error> {
     .map(drop)
 }
 
-/// A child of `account` with `reservation` and `limit`: its own
-/// capability into slot `first` of the CNode at `cnode`, its control's
-/// into `first + 1`.
-pub fn child(
-    account: usize,
-    reservation: u64,
-    limit: u64,
-    cnode: usize,
-    first: usize,
-) -> Result<(), Error> {
+/// A child of `account` with `reservation` and `limit`: its own capability into
+/// the slot `first`, its control's into the one after it.
+pub fn child(account: usize, reservation: u64, limit: u64, first: SlotRef) -> Result<(), Error> {
     let (params, n) = message::<child_params::Owned>(|mut p| {
         p.set_reservation(reservation);
         p.set_limit(limit);
@@ -148,7 +139,7 @@ pub fn child(
         account,
         methods::memory_account::CHILD,
         &params[..n],
-        (cnode, first, 2),
+        (first, 2),
     )
     .map(drop)
 }
@@ -159,15 +150,14 @@ pub fn child_by_control(
     control: usize,
     reservation: u64,
     limit: u64,
-    cnode: usize,
-    first: usize,
+    first: SlotRef,
 ) -> Result<(), Error> {
     // The method's params are those of `MemoryAccount.child`.
     let (params, n) = message::<child_params::Owned>(|mut p| {
         p.set_reservation(reservation);
         p.set_limit(limit);
     });
-    let window = (cnode, first, 2);
+    let window = (first, 2);
     call(
         control,
         methods::account_control::CHILD,

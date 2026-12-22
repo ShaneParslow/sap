@@ -74,16 +74,8 @@ impl Overhead {
         let fixed = 1 << FIXED_BITS;
         let limit = fixed + (CHANNELS << channels::CHUNK_BITS);
         let made = match payer {
-            Some(payer) => {
-                account::child_by_control(payer, fixed, limit, process_slot::CNODE, caps)
-            }
-            None => account::child(
-                process_slot::ACCOUNT,
-                fixed,
-                limit,
-                process_slot::CNODE,
-                caps,
-            ),
+            Some(payer) => account::child_by_control(payer, fixed, limit, slot(caps)),
+            None => account::child(process_slot::ACCOUNT, fixed, limit, slot(caps)),
         };
         if made.is_err() {
             slots::free_range(caps, 2);
@@ -109,7 +101,7 @@ impl Overhead {
     /// Take the memory for what every component costs, and make the CNode.
     fn make_fixed(&mut self) -> Result<(), StartError> {
         let memory = new_slot()?;
-        let chunk = account::allocate(self.account, FIXED_BITS, process_slot::CNODE, memory);
+        let chunk = account::allocate(self.account, FIXED_BITS, slot(memory));
         let Ok(chunk) = chunk else {
             slots::free(memory);
             return Err(StartError::OverLimit);

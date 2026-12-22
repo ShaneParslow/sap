@@ -62,6 +62,7 @@ use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::object;
 use sap_rt::cnode::SlotRef;
 use sap_rt::runtime::{self, Memory, Resources};
+use sap_rt::slots::slot;
 use sap_rt::{account, endpoint, println, slots, startup, untyped};
 
 use crate::catalog::name_of;
@@ -94,7 +95,6 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let startup = unsafe { startup::record(startup_record) };
     let free = startup.free;
     runtime::start(Resources {
-        cnode: process_slot::CNODE,
         slots: free.start..free.end,
         memory: Memory::Account(process_slot::ACCOUNT),
         vspace: process_slot::VSPACE,
@@ -188,7 +188,7 @@ fn serve(endpoint_cap: usize, programs: &[catalog_entry::Reader]) -> ! {
 
     let mut words = [0usize; MAX_MESSAGE_LENGTH];
     loop {
-        endpoint::set_receive_window(process_slot::CNODE, window, 1);
+        endpoint::set_receive_window(slot(window), 1);
         let message = endpoint::recv(endpoint_cap, reply, &mut words).expect("resolver: receive");
         let words = &words[..message.info.length()];
 
@@ -237,16 +237,10 @@ fn resolve_call(
 /// resolver's account.
 fn new_reply() -> usize {
     let page = slots::alloc().expect("resolver: a slot");
-    account::allocate(process_slot::ACCOUNT, 12, process_slot::CNODE, page)
+    account::allocate(process_slot::ACCOUNT, 12, slot(page))
         .expect("resolver: a page of its account");
 
     let reply = slots::alloc().expect("resolver: a slot");
-    // Depth 0 names the CNode itself as the destination.
-    let cnode = SlotRef {
-        root: process_slot::CNODE,
-        index: 0,
-        depth: 0,
-    };
-    untyped::retype(page, object::REPLY, 0, cnode, reply, 1).expect("resolver: reply object");
+    untyped::retype(page, object::REPLY, 0, slot(reply), 1).expect("resolver: reply object");
     reply
 }

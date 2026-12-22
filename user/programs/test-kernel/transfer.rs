@@ -4,10 +4,11 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use sap_rt::abi::root_task::BootInfo;
 use sap_rt::abi::{error, object, rights};
+use sap_rt::cnode::SlotRef;
 use sap_rt::endpoint::Give;
 use sap_rt::{endpoint, notification, println, sys};
 
-use crate::support::{CNODE, fails, make, ok, slot, spawn, untyped_at_least};
+use crate::support::{CNODE, fails, make, ok, slot, spawn, try_retype, untyped_at_least};
 
 /// The keeper's receive window and what it last received.
 static KEEP_CNODE: AtomicUsize = AtomicUsize::new(CNODE);
@@ -29,7 +30,7 @@ extern "C" fn keeper(ep: usize, reply: usize, _: usize) -> ! {
         let index = KEEP_INDEX.load(Ordering::Relaxed);
         let count = KEEP_COUNT.load(Ordering::Relaxed);
         let cnode = KEEP_CNODE.load(Ordering::Relaxed);
-        endpoint::set_receive_window(cnode, index, count);
+        endpoint::set_receive_window(SlotRef::new(cnode, index), count);
 
         let Ok(m) = endpoint::recv(ep, reply, &mut []) else {
             continue;
@@ -170,7 +171,7 @@ pub fn capabilities(info: &BootInfo) {
     // A reply can carry capabilities back if the caller's capability has
     // GRANT_REPLY: the keeper moves what it received back into this
     // thread's window.
-    endpoint::set_receive_window(CNODE, mine, 4);
+    endpoint::set_receive_window(slot(mine), 4);
     let give = [Give::copy(ntfn)];
     let call = endpoint::call(granting, RETURN_IT, &[], &give, &mut []);
     let back = ok("call with a capability", call);
@@ -188,6 +189,39 @@ pub fn capabilities(info: &BootInfo) {
         "the keeper kept the capability it moved back"
     );
     let _ = slot(mine).delete();
+
+    // The window can be in a CNode inside another; one that names no slot
+    // takes nothing.
+    let (outer, inner) = (mine + 5, mine + 6);
+    const RADIX: usize = 2;
+    let made = try_retype(parent, object::CNODE, RADIX, outer, 2);
+    ok("two CNodes", made);
+    let in_node = |root: usize, index: usize| SlotRef {
+        root,
+        index,
+        depth: RADIX,
+    };
+    let nest = in_node(outer, 1).copy_from(slot(inner), rights::ALL);
+    ok("nest one", nest);
+    let last_of_inner = SlotRef {
+        root: outer,
+        index: 1 << RADIX | 3,
+        depth: 2 * RADIX,
+    };
+    let no_slot = SlotRef {
+        depth: 2 * RADIX - 1,
+        ..last_of_inner
+    };
+    for (first, arrive) in [(no_slot, 0), (last_of_inner, 1)] {
+        endpoint::set_receive_window(first, 2);
+        let call = endpoint::call(granting, RETURN_IT, &[], &give, &mut []);
+        let back = ok("call with a nested window", call);
+        assert_eq!(back.info.extra_caps(), arrive, "through a nested window");
+        clear(window);
+    }
+    let arrived = in_node(inner, 3).identify();
+    assert!(arrived.is_ok(), "it is in the inner CNode's last slot");
+    endpoint::set_receive_window(slot(mine), 4);
 
     let call = endpoint::call(no_reply_grant, RETURN_IT, &[], &give, &mut []);
     let refused = ok("call without grant-reply", call);
@@ -281,7 +315,7 @@ pub fn recognising(info: &BootInfo) {
     spawn(parent, base + 60, 0x20_0000_0000, keeper, keeper_arguments);
     sys::yield_now(); // it waits in RECV
 
-    endpoint::set_receive_window(CNODE, mine, 1);
+    endpoint::set_receive_window(slot(mine), 1);
     let give = [Give::moved(object)];
     let back = endpoint::call(other, RETURN_IT, &[], &give, &mut []);
     assert_eq!(ok("pass it on", back).info.extra_caps(), 1, "came back");

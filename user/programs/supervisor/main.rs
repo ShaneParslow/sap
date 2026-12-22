@@ -94,7 +94,6 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let startup = unsafe { startup::record(startup_record) };
     let free = startup.free;
     runtime::start(Resources {
-        cnode: process_slot::CNODE,
         slots: free.start..free.end,
         memory: Memory::Account(process_slot::ACCOUNT),
         vspace: process_slot::VSPACE,
@@ -106,13 +105,8 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
         .expect("supervisor: no ASID pool import");
 
     let objects = new_slot().expect("supervisor: a slot");
-    account::allocate(
-        process_slot::ACCOUNT,
-        OBJECTS_BITS,
-        process_slot::CNODE,
-        objects,
-    )
-    .expect("supervisor: memory for its objects");
+    account::allocate(process_slot::ACCOUNT, OBJECTS_BITS, slot(objects))
+        .expect("supervisor: memory for its objects");
     let endpoint = new_object(objects, object::ENDPOINT, 0).expect("supervisor: its endpoint");
 
     let list = bootstrap.get_programs().expect("supervisor: its programs");
@@ -177,7 +171,7 @@ fn serve(mut supervisor: Supervisor, endpoint: usize) -> ! {
     let mut reply = supervisor.fresh_reply();
     let mut words = [0usize; MAX_MESSAGE_LENGTH];
     loop {
-        endpoint::set_receive_window(process_slot::CNODE, supervisor.window, MAX_EXTRA_CAPS);
+        endpoint::set_receive_window(slot(supervisor.window), MAX_EXTRA_CAPS);
         let message = endpoint::recv(endpoint, reply, &mut words).expect("supervisor: receive");
         let badge = message.badge;
         let label = message.info.label();

@@ -58,19 +58,14 @@ impl Test {
             slots.next += count;
             slots.next - count
         };
-        let in_root = SlotRef {
-            root: process_slot::CNODE,
-            index: 0,
-            depth: 0,
-        };
         let endpoint = take(1);
-        let made = untyped::retype(parent.untyped, object::ENDPOINT, 0, in_root, endpoint, 1);
+        let made = untyped::retype(parent.untyped, object::ENDPOINT, 0, slot(endpoint), 1);
         expect("endpoint", made, Ok(()));
 
         // Each end's CNode, and the capability that only puts into it.
         let cnodes = take(2);
         let puts = take(2);
-        let made = untyped::retype(parent.untyped, object::CNODE, SLOT_BITS, in_root, cnodes, 2);
+        let made = untyped::retype(parent.untyped, object::CNODE, SLOT_BITS, slot(cnodes), 2);
         expect("CNodes", made, Ok(()));
         for i in 0..2 {
             let put = slot(puts + i).copy_from(slot(cnodes + i), rights::WRITE);

@@ -5,9 +5,10 @@ use core::fmt::Debug;
 
 use sap_rt::abi::root_task::BootInfo;
 use sap_rt::abi::{attr, object, reg, rights, root_task};
-use sap_rt::cnode::SlotRef;
 use sap_rt::sys::Error;
 use sap_rt::{tcb, untyped, vspace};
+
+pub use sap_rt::slots::slot;
 
 /// This address space.
 pub const VSPACE: usize = root_task::slot::VSPACE;
@@ -28,11 +29,6 @@ pub const RW: usize = rights::READ | rights::WRITE;
 
 /// A thread's entry point, with its three start arguments.
 pub type Entry = extern "C" fn(usize, usize, usize) -> !;
-
-/// Slot `index` of the root CNode.
-pub fn slot(index: usize) -> SlotRef {
-    SlotRef::new(CNODE, index)
-}
 
 /// The value of `result`, which must have succeeded.
 #[track_caller]
@@ -71,13 +67,7 @@ pub fn try_retype(
     dest: usize,
     count: usize,
 ) -> Result<(), Error> {
-    // Depth 0 names the root CNode itself as the destination.
-    let root = SlotRef {
-        root: CNODE,
-        index: 0,
-        depth: 0,
-    };
-    untyped::retype(parent, object_type, size_bits, root, dest, count)
+    untyped::retype(parent, object_type, size_bits, slot(dest), count)
 }
 
 /// Make `count` fixed-size objects from `parent`, from slot `dest` on.

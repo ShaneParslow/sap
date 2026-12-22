@@ -14,10 +14,10 @@ use sap_process::{parent, process_slot};
 use sap_ring::Layout;
 use sap_rpc::{Channels, ClientChannel, label};
 use sap_sys::abi::{attr, error, object, rights};
-use sap_sys::cnode::SlotRef;
 use sap_sys::endpoint::{self, Give};
-use sap_sys::sys::ipc_buffer;
 use sap_sys::{sys, tcb, untyped, vspace};
+
+use crate::slots::slot;
 
 use crate::account;
 
@@ -81,13 +81,8 @@ impl Room {
             address.is_multiple_of(TABLE_SPAN) && places * PLACE_SIZE <= TABLE_SPAN,
             "channels: a room is the start of 2 MiB"
         );
-        let chunk = account::allocate(
-            process_slot::ACCOUNT,
-            TABLES_BITS,
-            process_slot::CNODE,
-            slots,
-        )
-        .map_err(Error::Account)?;
+        let chunk = account::allocate(process_slot::ACCOUNT, TABLES_BITS, slot(slots))
+            .map_err(Error::Account)?;
         let room = Room {
             slots,
             address,
@@ -99,14 +94,8 @@ impl Room {
     }
 
     fn map_tables(&self) -> Result<(), sys::Error> {
-        // Depth 0 names the CNode itself as the destination.
-        let root = SlotRef {
-            root: process_slot::CNODE,
-            index: 0,
-            depth: 0,
-        };
         for table in self.slots + 1..self.slots + TABLE_SLOTS {
-            untyped::retype(self.slots, object::PAGE_TABLE, 0, root, table, 1)?;
+            untyped::retype(self.slots, object::PAGE_TABLE, 0, slot(table), 1)?;
             match vspace::map_page_table(table, process_slot::VSPACE, self.address) {
                 Ok(()) => {}
                 // Every level is there.
@@ -153,16 +142,11 @@ impl Room {
         let first = self.slots + TABLE_SLOTS + place * PLACE_SLOTS;
 
         // The thread's own receive window is put back afterwards.
-        let buffer = ipc_buffer();
-        let window = (
-            buffer.receive_cnode,
-            buffer.receive_index,
-            buffer.receive_count,
-        );
-        endpoint::set_receive_window(process_slot::CNODE, first, CAPABILITIES);
+        let (programs, count) = endpoint::receive_window();
+        endpoint::set_receive_window(slot(first), CAPABILITIES);
         let mut out = [0; 2];
         let reply = endpoint::call(process_slot::PARENT, label, words, gives, &mut out);
-        endpoint::set_receive_window(window.0, window.1, window.2);
+        endpoint::set_receive_window(programs, count);
 
         let reply = reply?;
         if reply.info.label() != 0 || reply.info.length() == 0 {
@@ -223,11 +207,6 @@ impl Drop for Room {
             let _ = slot(table).delete();
         }
     }
-}
-
-/// Slot `index` of this program.
-fn slot(index: usize) -> SlotRef {
-    SlotRef::new(process_slot::CNODE, index)
 }
 
 /// End the use of channel `id`, whose capabilities are in the slots from

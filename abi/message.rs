@@ -63,18 +63,20 @@ pub struct IpcBuffer {
     /// Bit `i` set: capability `i` is moved (the sender's slot ends empty);
     /// clear: a copy is derived.
     pub caps_move: usize,
-    /// Where received capabilities go: slots `receive_index..receive_index +
-    /// receive_count` of the CNode whose capability is at `receive_cnode` in
-    /// this thread's space. Transfer stops at the first full slot.
-    pub receive_cnode: usize,
+    /// Where received capabilities go: `receive_count` slots of one CNode, from
+    /// the one that `receive_index` and `receive_depth` name in the space of the
+    /// CNode capability at `receive_root`. Transfer stops at the first full
+    /// slot.
+    pub receive_root: usize,
     pub receive_index: usize,
+    pub receive_depth: usize,
     pub receive_count: usize,
     pub _reserved: [usize; RESERVED_WORDS],
 }
 
 /// The single-word fields of `IpcBuffer`: `tag`, `user_data`, `caps_move`
-/// and the three `receive_` fields.
-const SINGLE_WORDS: usize = 6;
+/// and the four `receive_` fields.
+const SINGLE_WORDS: usize = 7;
 /// Words left over to fill the buffer to its size.
 const RESERVED_WORDS: usize = IPC_BUFFER_SIZE / core::mem::size_of::<usize>()
     - SINGLE_WORDS

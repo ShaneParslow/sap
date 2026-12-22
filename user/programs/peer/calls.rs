@@ -16,7 +16,7 @@ use sap_rpc::{
     Object, Request, Stash, Window, label,
 };
 use sap_rt::channels::{Acceptor, Room};
-use sap_rt::cnode::SlotRef;
+use sap_rt::slots::slot;
 use sap_rt::{endpoint, tcb};
 
 use crate::channels::{LANDING, channel, long_buffers};
@@ -35,11 +35,6 @@ const CALL_WORDS: usize = 1000;
 /// Where channels opened to it, or by it, are mapped: addresses nothing else
 /// here uses.
 const CHANNELS: usize = 0x3c_0000_0000;
-
-/// A slot of this process.
-fn slot(index: usize) -> SlotRef {
-    SlotRef::new(process_slot::CNODE, index)
-}
 
 struct Service {
     /// The slot for what `store` keeps.
@@ -127,7 +122,7 @@ pub fn keep_channels(peer: Peer) {
     let reply = reply_object(peer.free);
     let mut ends = reply + 1;
     loop {
-        endpoint::set_receive_window(process_slot::CNODE, 0, 0);
+        endpoint::set_receive_window(slot(0), 0);
         let message = endpoint::recv(peer.endpoint, reply, &mut []).expect("peer: receive");
 
         if message.info.label() != label::IN_RING {
@@ -135,7 +130,7 @@ pub fn keep_channels(peer: Peer) {
         }
 
         let give_end = parent::ACCEPT_CHANNEL;
-        endpoint::set_receive_window(process_slot::CNODE, ends, channel_end::CAPABILITIES);
+        endpoint::set_receive_window(slot(ends), channel_end::CAPABILITIES);
         endpoint::call(
             process_slot::PARENT,
             give_end,

@@ -4,8 +4,8 @@
 //! `MAX_MESSAGE_LENGTH` words; the caller waits meanwhile.
 
 use capnp::traits::Owned;
+use sap_sys::cnode::SlotRef;
 use sap_sys::endpoint;
-use sap_sys::sys::ipc_buffer;
 
 use crate::capabilities::{Arrived, Window};
 use crate::message::{self, Method, Reply};
@@ -99,13 +99,8 @@ pub(crate) fn ask(
 ) -> Result<Answer, Error> {
     // The thread's window is the program's own; this call only borrows it.
     let window = object.window;
-    let buffer = ipc_buffer();
-    let (space, first, count) = (
-        buffer.receive_cnode,
-        buffer.receive_index,
-        buffer.receive_count,
-    );
-    endpoint::set_receive_window(window.space, window.first, window.count);
+    let (programs, count) = endpoint::receive_window();
+    endpoint::set_receive_window(SlotRef::new(window.space, window.first), window.count);
     let answer = endpoint::call_in_place(
         object.capability,
         label,
@@ -113,7 +108,7 @@ pub(crate) fn ask(
         len,
         gives.as_slice(),
     );
-    endpoint::set_receive_window(space, first, count);
+    endpoint::set_receive_window(programs, count);
 
     let info = answer.map_err(Error::Kernel)?.info;
     let arrived = Arrived::new(window, info.extra_caps());

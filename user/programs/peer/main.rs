@@ -42,7 +42,7 @@ use sap_ring::as_bytes_mut;
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::object;
 use sap_rt::address::mapped;
-use sap_rt::cnode::SlotRef;
+use sap_rt::slots::slot;
 use sap_rt::{account, endpoint, println, startup, tcb, untyped};
 
 /// An address mapped only in the root task's address space.
@@ -195,7 +195,7 @@ fn start_and_exit(peer: Peer, call: &[u8]) {
     let words = &words[..call.len() / 8];
 
     let handle = peer.free;
-    endpoint::set_receive_window(process_slot::CNODE, handle, 1);
+    endpoint::set_receive_window(slot(handle), 1);
     let started = endpoint::call(peer.endpoint, supervisor::START, words, &[], &mut []);
     let ended = endpoint::call(handle, instance::WAIT, &[], &[], &mut [0; 8]);
     let is_ok = |reply: Result<endpoint::Received, _>| reply.is_ok_and(|r| r.info.label() == 0);
@@ -205,14 +205,8 @@ fn start_and_exit(peer: Peer, call: &[u8]) {
 /// Make a reply object, from a page of this process's account, with the two
 /// slots from `free`; its slot, the second.
 fn reply_object(free: usize) -> usize {
-    account::allocate(process_slot::ACCOUNT, 12, process_slot::CNODE, free)
-        .expect("peer: a page of its account");
-    let root = SlotRef {
-        root: process_slot::CNODE,
-        index: 0,
-        depth: 0,
-    };
-    untyped::retype(free, object::REPLY, 0, root, free + 1, 1).expect("peer: reply object");
+    account::allocate(process_slot::ACCOUNT, 12, slot(free)).expect("peer: a page of its account");
+    untyped::retype(free, object::REPLY, 0, slot(free + 1), 1).expect("peer: reply object");
     free + 1
 }
 

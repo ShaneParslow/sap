@@ -30,7 +30,6 @@ use sap_process::process_slot;
 use sap_ring::pages::{Frames, MAX_PAGES, Sender};
 use sap_ring::{Layout as RingLayout, PAGE};
 use sap_rt::abi::{attr, object, rights};
-use sap_rt::cnode::SlotRef;
 use sap_rt::{endpoint, notification, slots, tcb, untyped, vspace};
 
 use crate::processes::{Mode, PEER, peer_bootstrap};
@@ -73,11 +72,6 @@ fn connect_peer<'b>(
     buffer: &'b mut [u64],
 ) -> Connection<'b> {
     let here = CHANNEL_HERE;
-    let in_root = SlotRef {
-        root: process_slot::CNODE,
-        index: 0,
-        depth: 0,
-    };
     let mut take = || {
         slots.next += 1;
         slots.next - 1
@@ -86,12 +80,12 @@ fn connect_peer<'b>(
     let (mine, theirs, my_bell, their_bell) = (take(), take(), take(), take());
     expect(
         "notification",
-        untyped::retype(parent.untyped, object::NOTIFICATION, 0, in_root, mine, 1),
+        untyped::retype(parent.untyped, object::NOTIFICATION, 0, slot(mine), 1),
         Ok(()),
     );
     expect(
         "notification",
-        untyped::retype(parent.untyped, object::NOTIFICATION, 0, in_root, theirs, 1),
+        untyped::retype(parent.untyped, object::NOTIFICATION, 0, slot(theirs), 1),
         Ok(()),
     );
     expect(
@@ -110,12 +104,12 @@ fn connect_peer<'b>(
     let (parent_ep, watch_reply, hang_up) = (take(), take(), take());
     expect(
         "parent endpoint",
-        untyped::retype(parent.untyped, object::ENDPOINT, 0, in_root, parent_ep, 1),
+        untyped::retype(parent.untyped, object::ENDPOINT, 0, slot(parent_ep), 1),
         Ok(()),
     );
     expect(
         "watcher's reply object",
-        untyped::retype(parent.untyped, object::REPLY, 0, in_root, watch_reply, 1),
+        untyped::retype(parent.untyped, object::REPLY, 0, slot(watch_reply), 1),
         Ok(()),
     );
     expect(
@@ -135,12 +129,12 @@ fn connect_peer<'b>(
     let (ep, reply) = (take(), take());
     expect(
         "endpoint",
-        untyped::retype(parent.untyped, object::ENDPOINT, 0, in_root, ep, 1),
+        untyped::retype(parent.untyped, object::ENDPOINT, 0, slot(ep), 1),
         Ok(()),
     );
     expect(
         "reply object",
-        untyped::retype(parent.untyped, object::REPLY, 0, in_root, reply, 1),
+        untyped::retype(parent.untyped, object::REPLY, 0, slot(reply), 1),
         Ok(()),
     );
 
@@ -149,7 +143,7 @@ fn connect_peer<'b>(
     let (mine_in, theirs_in) = (take(), take());
     let (put_mine, put_theirs) = (take(), take());
     for (cnode, put) in [(mine_in, put_mine), (theirs_in, put_theirs)] {
-        let made = untyped::retype(parent.untyped, object::CNODE, SLOT_BITS, in_root, cnode, 1);
+        let made = untyped::retype(parent.untyped, object::CNODE, SLOT_BITS, slot(cnode), 1);
         expect("capabilities' CNode", made, Ok(()));
         let put_only = slot(put).copy_from(slot(cnode), rights::WRITE);
         expect("put-only capability", put_only, Ok(()));
@@ -189,7 +183,7 @@ fn connect_peer<'b>(
             slots.next += 2;
             expect(
                 "ring page",
-                untyped::retype(parent.untyped, object::FRAME_4K, 0, in_root, frame, 1),
+                untyped::retype(parent.untyped, object::FRAME_4K, 0, slot(frame), 1),
                 Ok(()),
             );
             expect(
@@ -201,7 +195,7 @@ fn connect_peer<'b>(
             let va = layout.base + i * PAGE;
             let new_table = || {
                 let table = slots::alloc().expect("slot");
-                untyped::retype(parent.untyped, object::PAGE_TABLE, 0, in_root, table, 1)
+                untyped::retype(parent.untyped, object::PAGE_TABLE, 0, slot(table), 1)
                     .map(|()| table)
             };
             let mapped = vspace::map_frame_with_tables(
@@ -277,23 +271,11 @@ fn disconnect(parent: &Parent, slots: Slots) {
 /// from `TRANSFER_HERE`; each is mapped once there, so the page tables
 /// exist, then unmapped.
 fn transfer_sender(parent: &Parent, slots: &mut Slots) -> (Sender, usize) {
-    let in_root = SlotRef {
-        root: process_slot::CNODE,
-        index: 0,
-        depth: 0,
-    };
     let first = slots.next;
     slots.next += MAX_PAGES;
     expect(
         "transfer frames",
-        untyped::retype(
-            parent.untyped,
-            object::FRAME_4K,
-            0,
-            in_root,
-            first,
-            MAX_PAGES,
-        ),
+        untyped::retype(parent.untyped, object::FRAME_4K, 0, slot(first), MAX_PAGES),
         Ok(()),
     );
     for i in 0..MAX_PAGES {
@@ -303,8 +285,7 @@ fn transfer_sender(parent: &Parent, slots: &mut Slots) -> (Sender, usize) {
                 parent.untyped,
                 object::PAGE_TABLE,
                 0,
-                in_root,
-                slots.next - 1,
+                slot(slots.next - 1),
                 1,
             )
             .map(|()| slots.next - 1)

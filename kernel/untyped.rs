@@ -24,6 +24,7 @@ use sap_abi::{error, object, rights};
 
 use crate::arch::{self, MAX_UNTYPED_BITS};
 use crate::cap::Cap;
+use crate::cspace::{self, Place};
 use crate::endpoint::{ENDPOINT_BITS, REPLY_BITS};
 use crate::notification::NOTIFICATION_BITS;
 use crate::preempt::{self, Preempted};
@@ -48,9 +49,9 @@ const RESET_CHUNK_BITS: usize = 12;
 pub struct Request {
     pub object_type: usize,
     pub size_bits: usize,
-    /// The CNode capability whose slots receive the new capabilities.
-    pub dest: Cap,
-    pub offset: usize,
+    /// The first of the slots that receive the new capabilities; the rest
+    /// follow it in the same CNode.
+    pub dest: Place,
     pub count: usize,
 }
 
@@ -87,8 +88,8 @@ fn object_bits(object_type: usize, size_bits: usize) -> Result<usize, usize> {
 ///
 /// # Safety
 /// `slot` must be a live slot (in a live CNode or thread) holding an untyped
-/// capability, and `request.dest`, if it is a CNode capability, must name a
-/// live CNode, as every capability found by a lookup does.
+/// capability, and `request.dest` must be in a live CNode, as every place
+/// found by a lookup is.
 pub unsafe fn retype(slot: *mut Slot, request: &Request) -> Result<(), usize> {
     // SAFETY: slot is live (caller's guarantee); this copies its capability
     // out, keeping no reference.
@@ -116,20 +117,14 @@ pub unsafe fn retype(slot: *mut Slot, request: &Request) -> Result<(), usize> {
     }
 
     // Destination slots: a range of empty slots in a CNode.
-    if !request.dest.is_space() {
-        return Err(error::INVALID_CAPABILITY);
-    }
-    let Cap::CNode {
-        ptr: dest, radix, ..
-    } = request.dest
-    else {
+    let Place { cnode, index } = request.dest;
+    let Cap::CNode { ptr, radix, .. } = cnode else {
         return Err(error::INVALID_CAPABILITY);
     };
-    let end = request.offset.checked_add(request.count);
-    if end.is_none_or(|end| end > 1 << radix) {
+    if index + request.count > 1 << radix {
         return Err(error::RANGE_ERROR);
     }
-    let dest_slot = |i: usize| (dest + ((request.offset + i) << SLOT_BITS)) as *mut Slot;
+    let dest_slot = |i: usize| cspace::slot_at(ptr, index + i);
     // SAFETY: the range was checked against the CNode's size, so each slot
     // is inside the live destination CNode (caller's guarantee); each read
     // copies a tag, keeping no reference.

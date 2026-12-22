@@ -10,9 +10,7 @@
 use alloc::vec::Vec;
 
 use sap_interfaces::memory_capnp::Status;
-use sap_process::process_slot;
 use sap_rt::abi::object;
-use sap_rt::cnode::SlotRef;
 use sap_rt::{slots, untyped};
 
 use crate::slot;
@@ -106,14 +104,8 @@ impl Pool {
         let bits = self.blocks[block].bits - 1;
         let paddr = self.blocks[block].paddr;
         let first = slots::alloc_range(2).ok_or(Status::Full)?;
-        // Depth 0 names the CNode itself as the destination.
-        let cnode = SlotRef {
-            root: process_slot::CNODE,
-            index: 0,
-            depth: 0,
-        };
         let whole = self.blocks[block].slot;
-        if untyped::retype(whole, object::UNTYPED, bits as usize, cnode, first, 2).is_err() {
+        if untyped::retype(whole, object::UNTYPED, bits as usize, slot(first), 2).is_err() {
             slots::free_range(first, 2);
             return Err(Status::Full);
         }

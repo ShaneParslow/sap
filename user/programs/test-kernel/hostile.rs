@@ -372,7 +372,7 @@ fn invocations(s: &Scratch) -> [Invocation; 25] {
         Invocation::new(
             s.region,
             label::UNTYPED_RETYPE,
-            &[object::ENDPOINT, 0, 0, 0, 2, 1],
+            &[object::ENDPOINT, 0, 2, depth, 1],
             &[s.cnode],
         ),
         // Thread.
