@@ -1,0 +1,208 @@
+//! Building a component's bootstrap message: the Cap'n Proto struct a
+//! program starts from, with the settings the request gives it, the index of
+//! each of its imports, and the hashes of the programs it names.
+//!
+//! The resolver knows a program's bootstrap struct only from its manifest
+//! (sizes, and which fields are imports and hashes), not from generated
+//! code, so it writes the encoding itself. A message here is one segment of
+//! 64-bit words:
+//!
+//! | Words              | Contents                                        |
+//! |--------------------|-------------------------------------------------|
+//! | 0                  | the root pointer, to the struct                 |
+//! | 1 ..               | the struct's data section: numbers              |
+//! | then               | the struct's pointer section                    |
+//! | then               | what the pointers point to: texts, lists, ...   |
+//!
+//! A pointer names its target by its distance in words, counted from the
+//! word after the pointer, in its bits 2 to 31; bits 0 and 1 are its kind.
+
+use alloc::format;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::ops::Range;
+
+use capnp::message::{Reader, ReaderOptions, SegmentArray};
+use sap_interfaces::component_capnp::manifest;
+use sap_interfaces::resolver_capnp::catalog_entry;
+
+use crate::catalog::{self, manifest_of};
+use crate::plan::Planned;
+use crate::{Refused, Status, refused, text};
+
+/// The bits of a pointer that say its kind, and the kinds.
+const KIND: u64 = 3;
+const STRUCT: u64 = 0;
+const LIST: u64 = 1;
+
+/// The element size of a list pointer whose elements are bytes, in place
+/// (bits 32 to 34), and where its length goes.
+const LIST_OF_BYTES: u64 = 2 << 32;
+const LIST_LENGTH_SHIFT: u32 = 35;
+
+/// The bootstrap message of `planned`: its settings, with every import field
+/// set to the import's index and every program-hash field to that program's
+/// hash. Its imports are the routes the resolver gives it, in the manifest's
+/// order.
+pub fn build(planned: &Planned, programs: &[catalog_entry::Reader]) -> Result<Vec<u8>, Refused> {
+    let manifest = manifest_of(planned.program);
+    let size = StructSize {
+        data: manifest.get_data_words() as usize,
+        pointers: manifest.get_pointers() as usize,
+    };
+    let bad = |why: &str| {
+        let why = format!("{}: settings {why}", planned.name);
+        refused(Status::BadRequest, why)
+    };
+
+    let mut message = if planned.settings.is_empty() {
+        vec![0; 1 + size.data + size.pointers]
+    } else {
+        grow_settings(planned.settings, &size).map_err(bad)?
+    };
+    message[0] = ((size.data as u64) << 32) | ((size.pointers as u64) << 48);
+
+    set_imports(&mut message, manifest, &size).map_err(bad)?;
+
+    // Program hashes, after everything else.
+    let hashes = manifest
+        .get_program_hashes()
+        .map_err(|_| bad("with a malformed manifest"))?;
+    for field in hashes {
+        let name = text(field.get_program()).ok_or_else(|| bad("with a malformed manifest"))?;
+        let program = catalog::find(programs, name)?;
+        let hash = program
+            .get_hash()
+            .map_err(|_| bad("with a malformed catalog"))?;
+        let pointer = 1 + size.data + field.get_pointer() as usize;
+        append_bytes(&mut message, pointer, hash);
+    }
+
+    Ok(message.iter().flat_map(|word| word.to_le_bytes()).collect())
+}
+
+/// The size of a struct: its data and pointer sections, in words.
+struct StructSize {
+    data: usize,
+    pointers: usize,
+}
+
+/// The settings message `settings` with its struct grown to `size`, the
+/// bootstrap struct's, as the program that reads it may have fields the
+/// settings leave out. Or why it can't be.
+///
+/// Canonical settings put the struct right after its pointer and everything
+/// it points to after it, in order, so the struct can grow in place: what
+/// follows moves by as much as the struct grows. The root pointer is left
+/// for the caller.
+fn grow_settings(settings: &[u8], size: &StructSize) -> Result<Vec<u64>, &'static str> {
+    let settings = to_words(settings);
+    let segment = [sap_ring::as_bytes(&settings)];
+    let reader = Reader::new(SegmentArray::new(&segment), ReaderOptions::new());
+    if !reader.is_canonical().unwrap_or(false) {
+        return Err("that aren't a canonical message");
+    }
+
+    let (data, pointers) = root_struct(&settings).ok_or("that aren't a struct")?;
+    let is_empty = data.is_empty() && pointers.is_empty();
+    // An empty struct's pointer may point anywhere (canonically, at itself).
+    let misplaced = !is_empty && data.start != 1;
+    if misplaced || data.len() > size.data || pointers.len() > size.pointers {
+        return Err("of another struct");
+    }
+
+    // The root pointer's word, then the data section, padded with zeros.
+    let mut message = vec![0; 1];
+    message.extend_from_slice(&settings[data]);
+    message.resize(1 + size.data, 0);
+
+    // The pointer section, padded too. The data section's growth moves a
+    // pointer as much as its target; the pointer section's moves only the
+    // target.
+    let growth = size.pointers - pointers.len();
+    let moved = settings[pointers.clone()].iter();
+    message.extend(moved.map(|&pointer| retarget(pointer, growth)));
+    message.resize(1 + size.data + size.pointers, 0);
+
+    // What the pointers point to.
+    if !is_empty {
+        message.extend_from_slice(&settings[pointers.end..]);
+    }
+    Ok(message)
+}
+
+/// `bytes` as little-endian words, the last one padded with zeros.
+pub fn to_words(bytes: &[u8]) -> Vec<u64> {
+    bytes
+        .chunks(8)
+        .map(|chunk| {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            u64::from_le_bytes(word)
+        })
+        .collect()
+}
+
+/// Where the root struct of `message` is: its data and pointer sections, as
+/// word ranges. `None` if the root pointer isn't to a struct inside it.
+fn root_struct(message: &[u64]) -> Option<(Range<usize>, Range<usize>)> {
+    let pointer = *message.first()?;
+    if pointer & KIND != STRUCT {
+        return None;
+    }
+
+    let offset = ((pointer as u32 as i32) >> 2) as isize;
+    let data_words = (pointer >> 32) as u16 as usize;
+    let pointer_words = (pointer >> 48) as usize;
+
+    let start = usize::try_from(1 + offset).ok()?;
+    let data_end = start + data_words;
+    let end = data_end + pointer_words;
+    (end <= message.len()).then_some((start..data_end, data_end..end))
+}
+
+/// `pointer`, changed to name a target `by` words further from it.
+fn retarget(pointer: u64, by: usize) -> u64 {
+    // Null, or a capability, which names no place in the message.
+    if pointer == 0 || !matches!(pointer & KIND, STRUCT | LIST) {
+        return pointer;
+    }
+
+    let offset = ((pointer as u32 as i32) >> 2) + by as i32;
+    let low = (offset << 2) as u32 as u64;
+    (pointer & !0xffff_ffff) | low | (pointer & KIND)
+}
+
+/// Set each import field `manifest` declares to the import's index, in the
+/// data section of `message`. Or why it can't be.
+fn set_imports(
+    message: &mut [u64],
+    manifest: manifest::Reader,
+    size: &StructSize,
+) -> Result<(), &'static str> {
+    let imports = manifest
+        .get_imports()
+        .map_err(|_| "with a malformed manifest")?;
+    for (index, import) in imports.iter().enumerate() {
+        // Two 32-bit fields to a word.
+        let offset = import.get_offset() as usize;
+        if offset / 2 >= size.data {
+            return Err("with an import outside the struct");
+        }
+        let word = &mut message[1 + offset / 2];
+        let shift = 32 * (offset % 2);
+        *word = (*word & !(0xffff_ffff << shift)) | ((index as u64) << shift);
+    }
+    Ok(())
+}
+
+/// Add `bytes` to the end of `message` as a list, and point the pointer at
+/// word `pointer` at it.
+fn append_bytes(message: &mut Vec<u64>, pointer: usize, bytes: &[u8]) {
+    let start = message.len();
+    message.extend(to_words(bytes));
+
+    let offset = (start - pointer - 1) as u64;
+    let length = (bytes.len() as u64) << LIST_LENGTH_SHIFT;
+    message[pointer] = LIST | (offset << 2) | LIST_OF_BYTES | length;
+}

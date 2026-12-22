@@ -1,0 +1,129 @@
+//! Calls on a composition (`Compositions`,
+//! `interfaces/system/supervisor.capnp`): adding a planned component to it,
+//! and starting what was added. The supervisor behind it checks each
+//! component; the resolver only describes them.
+
+use alloc::format;
+use alloc::vec;
+
+use capnp::message::{Builder, SingleSegmentAllocator};
+use sap_interfaces::supervisor_capnp::compositions::add_params;
+use sap_interfaces::supervisor_capnp::{self, component, route};
+use sap_interfaces::{methods, words};
+use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
+use sap_rt::endpoint;
+
+use crate::catalog::manifest_of;
+use crate::plan::{Planned, Route};
+use crate::{Refused, Status, refused};
+
+/// The label of a reply that says a call on a composition worked.
+const OK: usize = supervisor_capnp::Status::Ok as usize;
+
+/// Add `planned[index]` to the composition the capability `compositions` is
+/// to, with the bootstrap message `bootstrap`.
+pub fn add(
+    compositions: usize,
+    planned: &[Planned],
+    index: usize,
+    bootstrap: &[u8],
+) -> Result<(), Refused> {
+    let name = &planned[index].name;
+
+    let mut scratch = vec![0u8; MAX_MESSAGE_LENGTH * 8];
+    let mut allocator = SingleSegmentAllocator::new(&mut scratch);
+    let mut message = Builder::new(&mut allocator);
+    let component = message.init_root::<add_params::Builder>().init_component();
+    describe(component, planned, index, bootstrap)
+        .map_err(|_| refused(Status::BadRequest, format!("{name}: a malformed manifest")))?;
+
+    let mut out = [0usize; MAX_MESSAGE_LENGTH];
+    let length = words::pack(&message, &mut out).ok_or_else(|| {
+        let why = format!("{name} is too large for one call");
+        refused(Status::BadRequest, why)
+    })?;
+
+    let add = methods::compositions::ADD;
+    let reply = endpoint::call(compositions, add, &out[..length], &[], &mut [])
+        .map_err(|e| refused(Status::Refused, format!("adding {name}: {e:?}")))?;
+    let label = reply.info.label();
+    if label != OK {
+        let status = u16::try_from(label)
+            .ok()
+            .and_then(|label| supervisor_capnp::Status::try_from(label).ok());
+        let why = format!("the composition refused {name}: {status:?}");
+        return Err(refused(Status::Refused, why));
+    }
+    Ok(())
+}
+
+/// Fill in `component` for `planned[index]`: its limits and exports are what
+/// its manifest declares, its imports what the plan binds them to. Fails if
+/// the manifest can't be read.
+fn describe(
+    mut component: component::Builder,
+    planned: &[Planned],
+    index: usize,
+    bootstrap: &[u8],
+) -> capnp::Result<()> {
+    let this = &planned[index];
+    let manifest = manifest_of(this.program);
+
+    component.set_name(this.name.as_str());
+    component.set_program(this.program.get_hash()?);
+    component.set_bootstrap(bootstrap);
+    component.set_on_end(this.on_end);
+    component.set_limits(manifest.get_limits()?)?;
+
+    let declared = manifest.get_exports()?;
+    let mut exports = component.reborrow().init_exports(declared.len());
+    for (i, export) in declared.iter().enumerate() {
+        let mut entry = exports.reborrow().get(i as u32);
+        entry.set_name(export.get_name()?);
+        entry.set_interface(export.get_interface());
+    }
+
+    let mut imports = component.init_imports(this.routes.len() as u32);
+    for (i, route) in this.routes.iter().enumerate() {
+        let entry = imports.reborrow().get(i as u32);
+        describe_route(entry, route, planned);
+    }
+    Ok(())
+}
+
+/// Fill in `entry` for an import bound to `route`; `planned` is the plan the
+/// route is of.
+fn describe_route(mut entry: route::Builder, route: &Route, planned: &[Planned]) {
+    let mut set_client = |component: &str, name: &str, interface: u64| {
+        let mut client = entry.reborrow().init_client();
+        client.set_component(component);
+        client.set_name(name);
+        client.set_interface(interface);
+    };
+
+    match route {
+        Route::Export {
+            provider,
+            name,
+            interface,
+        } => set_client(&planned[*provider].name, name, *interface),
+
+        Route::External {
+            component,
+            name,
+            interface,
+        } => set_client(component, name, *interface),
+
+        Route::Serve(name) => entry.set_serve(name.as_str()),
+        Route::Held(name) => entry.init_held().set_name(name.as_str()),
+        Route::Supervisor => entry.set_supervisor(()),
+    }
+}
+
+/// Start everything added to the composition. Panics if that fails: used
+/// only for the boot request.
+pub fn enact(compositions: usize) {
+    let enact = methods::compositions::ENACT;
+    let reply = endpoint::call(compositions, enact, &[], &[], &mut []).expect("resolver: enact");
+    assert_eq!(reply.info.label(), OK, "resolver: enacting failed");
+}
