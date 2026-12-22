@@ -47,8 +47,9 @@ interface MemoryAccount {
 }
 
 interface AccountControl {
-  # Release every chunk of the account and of its children, and end its
-  # children. The account stays, empty, with its reservation.
+  # Empty the account: release its chunks, and end the children its holder
+  # made, with everything under them. The account stays, with its
+  # reservation, and so do the children made through this (`child`).
   revoke @0 () -> ();
 
   # Set the limit, at most the parent's and at least the reservation.
@@ -59,8 +60,16 @@ interface AccountControl {
   setLimit @1 (limit :UInt64) -> ();
 
   # Revoke, then end the account: its reservation goes back to its parent
-  # and its capabilities stop working. The root account can't be ended.
+  # and its capabilities stop working. Children made through this move up to
+  # its parent, which counted them already. The root account can't be ended.
   destroy @2 () -> ();
+
+  # As `MemoryAccount.child`, but the child is this controller's, not the
+  # account's holder's, who can't tell it is there but for what it uses. A
+  # supervisor keeps memory this way that a component pays for and others
+  # may still use once the component is gone.
+  # Capabilities out: `account`, `control`.
+  child @3 (reservation :UInt64, limit :UInt64) -> (account :MemoryAccount, control :AccountControl);
 }
 
 enum Status {
