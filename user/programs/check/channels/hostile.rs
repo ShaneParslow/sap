@@ -7,7 +7,7 @@
 use alloc::alloc::{Layout as Allocation, alloc_zeroed, dealloc};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use sap_channel::{Channel, End, Error, MORE, Message};
+use sap_channel::{Capabilities, Channel, End, Error, MORE, Message, Received};
 use sap_process::process_slot;
 use sap_ring::{Layout, PAGE, Producer};
 use sap_rt::address::mapped;
@@ -24,7 +24,7 @@ const BUFFER_WORDS: usize = 300;
 const GUARD: u8 = 0xa5;
 
 /// Two rings, each between two guard pages, in memory of check's.
-struct Rings {
+pub(super) struct Rings {
     start: *mut u8,
 }
 
@@ -35,7 +35,7 @@ impl Rings {
         Allocation::from_size_align(Self::PAGES * PAGE, PAGE).unwrap()
     }
 
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         // SAFETY: a size that isn't 0.
         let start = unsafe { alloc_zeroed(Self::allocation()) };
         assert!(!start.is_null(), "memory for two rings");
@@ -63,16 +63,16 @@ impl Rings {
     }
 
     /// The ring the victim reads, and the one it writes.
-    fn inbound(&self) -> Layout {
+    pub(super) fn inbound(&self) -> Layout {
         Layout::new(self.start.addr() + PAGE, 1)
     }
 
-    fn outbound(&self) -> Layout {
+    pub(super) fn outbound(&self) -> Layout {
         Layout::new(self.start.addr() + (2 + RING_PAGES) * PAGE, 1)
     }
 
     /// The producer's and the consumer's index of `ring`.
-    fn indices(&self, ring: Layout) -> (&AtomicUsize, &AtomicUsize) {
+    pub(super) fn indices(&self, ring: Layout) -> (&AtomicUsize, &AtomicUsize) {
         let last = ring.base + (RING_PAGES - 1) * PAGE;
         // SAFETY: the first words of the ring's producer and consumer pages,
         // which hold these, inside the allocation.
@@ -97,7 +97,7 @@ impl Rings {
     /// Write the headers of `records` (kind, id, length) into the inbound
     /// ring from `index`, one after the other: the index past them. Publishes
     /// nothing.
-    fn write_records(&self, mut index: usize, records: &[(u32, u64, usize)]) -> usize {
+    pub(super) fn write_records(&self, mut index: usize, records: &[(u32, u64, usize)]) -> usize {
         for &(kind, id, len) in records {
             let header = u64::from(kind) << 32 | len as u64;
             self.write(self.inbound(), index, header);
@@ -110,12 +110,23 @@ impl Rings {
 
     /// The victim's end.
     fn channel<'b>(&self, buffer: &'b mut [u64]) -> Channel<'b> {
+        self.end((self.inbound(), self.outbound()), None, buffer)
+    }
+
+    /// An end that reads the first of `rings` and writes the second.
+    pub(super) fn end<'b>(
+        &self,
+        rings: (Layout, Layout),
+        capabilities: Option<Capabilities>,
+        buffer: &'b mut [u64],
+    ) -> Channel<'b> {
         let end = End {
-            inbound: self.inbound(),
-            outbound: self.outbound(),
+            inbound: rings.0,
+            outbound: rings.1,
             // No signal gets anywhere, and nothing here waits for one.
             doorbell: process_slot::NULL,
             notification: process_slot::NULL,
+            capabilities,
         };
         // SAFETY: both rings are in memory that is writable, more than the
         // rights asked for, and outlives the channel's use. What is written
@@ -274,6 +285,7 @@ fn check_wrapping() {
             kind: 3,
             id: len as u64,
             body: Some(&bytes[..len]),
+            capabilities: Received::default(),
         };
         assert_eq!(channel.try_receive(), Ok(Some(wanted)));
     }

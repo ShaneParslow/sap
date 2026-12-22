@@ -51,5 +51,9 @@ struct PeerBootstrap $Component.program("peer")
     notification @10 :UInt32;
     doorbell @11 :UInt32;
     reply @12 :UInt32;
+    # The CNodes its capabilities travel through: the one this process takes
+    # them from, and the one it may only put them into.
+    takeFrom @17 :UInt32;
+    putInto @18 :UInt32;
   }
 }

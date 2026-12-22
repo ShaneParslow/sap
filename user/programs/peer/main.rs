@@ -53,6 +53,9 @@ struct Peer {
     notification: usize,
     doorbell: usize,
     reply: usize,
+    /// The CNodes capabilities come from and go to (`peer.capnp`).
+    take_from: usize,
+    put_into: usize,
     /// The first of the empty slots.
     free: usize,
 }
@@ -93,6 +96,8 @@ fn bootstrap(startup: &'static Startup) -> Result<(Mode, Peer), BadBootstrap> {
         notification: 0,
         doorbell: 0,
         reply: 0,
+        take_from: 0,
+        put_into: 0,
         free: 0,
     };
     let channel = bootstrap.get_channel();
@@ -116,6 +121,8 @@ fn bootstrap(startup: &'static Startup) -> Result<(Mode, Peer), BadBootstrap> {
             notification: import(channel.get_notification())?,
             doorbell: import(channel.get_doorbell())?,
             reply: import(channel.get_reply())?,
+            take_from: import(channel.get_take_from())?,
+            put_into: import(channel.get_put_into())?,
             free: startup.free.start,
         },
     };

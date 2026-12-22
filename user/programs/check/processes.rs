@@ -72,6 +72,8 @@ pub fn peer_bootstrap(mode: Mode, data_pages: usize) -> ([u8; 256], usize) {
     channel.set_notification(1);
     channel.set_doorbell(2);
     channel.set_reply(3);
+    channel.set_take_from(4);
+    channel.set_put_into(5);
     let segments = message.get_segments_for_output();
     assert_eq!(segments.len(), 1, "a bootstrap message is one segment");
     // Copied out: the allocator zeroes its buffer when the message goes.

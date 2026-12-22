@@ -14,6 +14,10 @@
 //!   whole still arrives, then `receive` says `Error::Closed`; `send` says so
 //!   as soon as this end has noticed. If the other process breaks the rules
 //!   of the rings, every call from then on says `Error::Corrupt`.
+//! - **With capabilities**, on a channel set up for them: up to
+//!   `MAX_CAPABILITIES` go with a message, each moved or copied by the kernel
+//!   (`capabilities`). One that couldn't be given, or was revoked on the way,
+//!   is missing at the other end, and the message arrives all the same.
 //!
 //! What it doesn't promise: that a message sent was received (only an answer
 //! says that), or that the other side is quick, or answers at all.
@@ -29,18 +33,24 @@
 //! **How a message travels.** One of up to half the ring is one record of the
 //! ring. A longer one is cut into pieces, records in a row with its kind and
 //! id, all but the last marked `MORE`: the receiver takes the first ones
-//! while the sender writes the next.
+//! while the sender writes the next. The last also says how many
+//! capabilities the message brings.
 
 #![no_std]
 #![feature(strict_provenance_lints)]
 // Pointers come from `sap_sys::address::mapped`, never from integer casts.
 #![deny(implicit_provenance_casts, integer_to_ptr_transmutes)]
 
+mod capabilities;
 mod inbox;
 
-use sap_ring::{Consumer, Layout, Producer};
+use sap_ring::{Consumer, Layout, Producer, Space};
 use sap_sys::notification;
 
+pub use capabilities::{Capabilities, MAX_CAPABILITIES, Received, SLOT_BITS};
+pub use sap_sys::endpoint::Give;
+
+use capabilities::{Landing, Outbox};
 use inbox::Inbox;
 
 /// Badges to signal an end's notification with, each a bit.
@@ -53,6 +63,37 @@ pub mod signal {
 
 /// The bit of a record's kind that says that more of the message follows.
 pub const MORE: u32 = 1 << 31;
+
+/// Where a record's kind says how many capabilities come with it.
+pub const CAPABILITIES_SHIFT: u32 = 24;
+const CAPABILITIES_MASK: u32 = 0x1f;
+const _: () = assert!(MAX_CAPABILITIES <= CAPABILITIES_MASK as usize);
+
+/// A message's kind is less than this.
+pub const KINDS: u32 = 1 << CAPABILITIES_SHIFT;
+
+/// What the kind of a channel's record holds.
+#[derive(Clone, Copy)]
+struct Header {
+    /// The message's kind.
+    kind: u32,
+    /// How many capabilities come with it.
+    capabilities: usize,
+    /// Whether more of the message follows.
+    more: bool,
+}
+
+impl Header {
+    fn of(record_kind: u32) -> Self {
+        // Bits that mean nothing stay in the kind, which is then too large.
+        let known = MORE | CAPABILITIES_MASK << CAPABILITIES_SHIFT;
+        Header {
+            kind: record_kind & !known,
+            capabilities: (record_kind >> CAPABILITIES_SHIFT & CAPABILITIES_MASK) as usize,
+            more: record_kind & MORE != 0,
+        }
+    }
+}
 
 /// How many times a receiver looks for a message before it sleeps.
 /// TODO: none on a machine with one hart, where the sender can't run
@@ -71,18 +112,22 @@ pub struct End {
     pub doorbell: usize,
     /// This end's own notification, to wait on.
     pub notification: usize,
+    /// For a channel that carries capabilities.
+    pub capabilities: Option<Capabilities>,
 }
 
 /// A message received.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Message<'a> {
-    /// What the message is, as its sender says: never 0, and less than `MORE`.
+    /// What the message is, as its sender says: never 0, and less than `KINDS`.
     pub kind: u32,
     /// Chosen by the sender, for example to match an answer to a request.
     pub id: u64,
     /// Its bytes, starting on a word boundary, as Cap'n Proto needs. `None` if
     /// it was longer than the channel's buffer: it was dropped.
     pub body: Option<&'a [u8]>,
+    /// The capabilities that came with it.
+    pub capabilities: Received,
 }
 
 /// Why a channel no longer works. It never does again.
@@ -101,6 +146,7 @@ pub struct Channel<'b> {
     inbound: Consumer,
     notification: usize,
     inbox: Inbox<'b>,
+    outbox: Option<Outbox>,
     /// Whether a signal said that the other end's process is gone.
     hung_up: bool,
     /// How often this end slept, waiting for a message or for room.
@@ -127,20 +173,34 @@ impl<'b> Channel<'b> {
             outbound,
             inbound,
             notification: end.notification,
-            inbox: Inbox::new(buffer),
+            inbox: Inbox::new(buffer, end.capabilities.as_ref().map(Landing::new)),
+            outbox: end.capabilities.as_ref().map(Outbox::new),
             hung_up: false,
             sleeps: 0,
         }
     }
 
     /// Send a message, waiting while the ring lacks room for it. `kind` is
-    /// not 0, and less than `MORE`.
+    /// not 0, and less than `KINDS`.
     ///
     /// It doesn't receive while it waits. If both ends send this way at the
     /// same time, each more than the ring holds, both wait forever; an end
     /// that can't rule that out uses `send_receiving`.
     pub fn send(&mut self, kind: u32, id: u64, body: &[u8]) -> Result<(), Error> {
-        self.send_pieces(kind, id, body, None)
+        self.send_pieces(kind, id, body, &[], None)
+    }
+
+    /// As `send`, with capabilities, at most `MAX_CAPABILITIES`, on a channel
+    /// that carries them. Those moved are gone from here when it returns, if
+    /// they could be given.
+    pub fn send_with(
+        &mut self,
+        kind: u32,
+        id: u64,
+        body: &[u8],
+        gives: &[Give],
+    ) -> Result<(), Error> {
+        self.send_pieces(kind, id, body, gives, None)
     }
 
     /// Send a message, and hand each message that arrives while the ring
@@ -153,7 +213,7 @@ impl<'b> Channel<'b> {
         body: &[u8],
         mut arrived: impl FnMut(Message),
     ) -> Result<(), Error> {
-        self.send_pieces(kind, id, body, Some(&mut arrived))
+        self.send_pieces(kind, id, body, &[], Some(&mut arrived))
     }
 
     fn send_pieces(
@@ -161,9 +221,15 @@ impl<'b> Channel<'b> {
         kind: u32,
         id: u64,
         body: &[u8],
+        gives: &[Give],
         mut arrived: Option<&mut dyn FnMut(Message)>,
     ) -> Result<(), Error> {
-        assert!(kind != 0 && kind < MORE, "channel: a kind out of range");
+        assert!(kind != 0 && kind < KINDS, "channel: a kind out of range");
+        assert!(gives.len() <= MAX_CAPABILITIES, "channel: too many");
+        assert!(
+            gives.is_empty() || self.outbox.is_some(),
+            "channel: it carries no capabilities"
+        );
         self.inbox.check()?;
         if self.hung_up {
             return Err(Error::Closed);
@@ -173,22 +239,59 @@ impl<'b> Channel<'b> {
         let mut rest = body;
         loop {
             let (piece, after) = rest.split_at(rest.len().min(longest));
-            let more = if after.is_empty() { 0 } else { MORE };
-            while !self.outbound.try_send(kind | more, id, piece) {
-                self.wait_for_room(piece.len(), &mut arrived)?;
+            let is_last = after.is_empty();
+            let flags = match is_last {
+                true => (gives.len() as u32) << CAPABILITIES_SHIFT,
+                false => MORE,
+            };
+            if is_last {
+                self.put(gives, &mut arrived)?;
             }
-            if after.is_empty() {
+
+            while !self.outbound.try_send(kind | flags, id, piece) {
+                self.wait_for(Space::Record(piece.len()), &mut arrived)?;
+            }
+
+            if is_last {
+                if let Some(outbox) = &mut self.outbox {
+                    outbox.published(gives.len(), &self.outbound);
+                }
                 return Ok(());
             }
             rest = after;
         }
     }
 
-    /// Wait until there may be room to send a record of `len` bytes, or, with
-    /// `arrived`, until something arrived, and take that in.
-    fn wait_for_room(
+    /// Put `gives` where the other end takes them from, waiting while their
+    /// places are taken.
+    fn put(
         &mut self,
-        len: usize,
+        gives: &[Give],
+        arrived: &mut Option<&mut dyn FnMut(Message)>,
+    ) -> Result<(), Error> {
+        let Some(outbox) = &self.outbox else {
+            return Ok(());
+        };
+        if gives.is_empty() {
+            return Ok(());
+        }
+
+        if let Some(space) = outbox.needs(gives.len()) {
+            while !self.outbound.has(space) {
+                self.wait_for(space, arrived)?;
+            }
+        }
+        match &mut self.outbox {
+            Some(outbox) => outbox.put(gives).map_err(|_| self.inbox.fail()),
+            None => Ok(()),
+        }
+    }
+
+    /// Wait until there may be `space`, or, with `arrived`, until something
+    /// arrived, and take that in.
+    fn wait_for(
+        &mut self,
+        space: Space,
         arrived: &mut Option<&mut dyn FnMut(Message)>,
     ) -> Result<(), Error> {
         if let Some(arrived) = arrived
@@ -202,7 +305,7 @@ impl<'b> Channel<'b> {
         if self.hung_up {
             return Err(Error::Closed);
         }
-        self.sleep(Some(len), arrived.is_some());
+        self.sleep(Some(space), arrived.is_some());
         Ok(())
     }
 
@@ -236,7 +339,8 @@ impl<'b> Channel<'b> {
     }
 
     /// Receive the next message, waiting for it, and lend it to `read`
-    /// without copying it, if it came in one piece.
+    /// without copying it, if it came in one piece and brought no
+    /// capabilities.
     ///
     /// # Safety
     /// The other end must not write a message after sending it. Only for a
@@ -247,8 +351,8 @@ impl<'b> Channel<'b> {
     ) -> Result<R, Error> {
         loop {
             let next = self.inbox.peek(&mut self.inbound)?;
-            let in_pieces = next.is_some_and(|record| record.kind & MORE != 0);
-            if in_pieces || !self.inbox.is_empty() || (next.is_none() && self.hung_up) {
+            let is_plain = next.is_none_or(|record| record.kind < KINDS);
+            if !is_plain || !self.inbox.is_empty() || (next.is_none() && self.hung_up) {
                 return self.receive().map(read);
             }
             if next.is_some() {
@@ -264,6 +368,7 @@ impl<'b> Channel<'b> {
                     kind: record.kind,
                     id: record.id,
                     body: Some(body),
+                    capabilities: Received::default(),
                 })
             })
         };
@@ -281,11 +386,11 @@ impl<'b> Channel<'b> {
         })
     }
 
-    /// Sleep until a signal: for room for a record of `room` bytes, if any,
-    /// and, if `receiving`, for a record. Returns at once if there is either
-    /// already, and may return without either.
-    fn sleep(&mut self, room: Option<usize>, receiving: bool) {
-        let full = room.is_none_or(|len| self.outbound.prepare_to_wait(len));
+    /// Sleep until a signal: for `space`, if any, and, if `receiving`, for a
+    /// record. Returns at once if there is either already, and may return
+    /// without either.
+    fn sleep(&mut self, space: Option<Space>, receiving: bool) {
+        let full = space.is_none_or(|space| self.outbound.prepare_to_wait(space));
         let empty = !receiving || self.inbound.prepare_to_wait();
         if full && empty {
             self.sleeps += 1;

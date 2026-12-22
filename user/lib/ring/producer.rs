@@ -7,6 +7,15 @@ use sap_sys::notification;
 
 use crate::{ConsumerPage, HEADER, Layout, PAD, ProducerPage, WORD, record_words};
 
+/// What a producer waits for the consumer to release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Space {
+    /// Room for a record with a body of this many bytes.
+    Record(usize),
+    /// Everything published up to this `Producer::position`.
+    Released(usize),
+}
+
 /// The writing end of a ring.
 pub struct Producer {
     producer: *mut ProducerPage,
@@ -61,6 +70,26 @@ impl Producer {
         fits.then_some((produced, padding))
     }
 
+    /// Where the next record goes: every record published lies before it.
+    pub fn position(&self) -> usize {
+        self.pages().0.produced.load(Ordering::Relaxed)
+    }
+
+    /// Whether the consumer has released what `space` asks for.
+    pub fn has(&self, space: Space) -> bool {
+        match space {
+            Space::Record(len) => self.find_room(record_words(len)).is_some(),
+            Space::Released(position) => {
+                let (mine, theirs) = self.pages();
+                let produced = mine.produced.load(Ordering::Relaxed);
+                let unread = produced.wrapping_sub(theirs.consumed.load(Ordering::Acquire));
+                // An index ahead of `produced` wraps to a huge count here
+                // too, and releases nothing.
+                unread <= produced.wrapping_sub(position)
+            }
+        }
+    }
+
     /// Publish a record if the ring has room for it: whether it did.
     /// `kind` is not 0, and `body` at most `max_body` bytes.
     pub fn try_send(&mut self, kind: u32, id: u64, body: &[u8]) -> bool {
@@ -100,15 +129,14 @@ impl Producer {
         true
     }
 
-    /// Say that this side is about to sleep until there is room for a record
-    /// with a `len`-byte body, so the consumer signals when it releases
-    /// some. False if there is room already: don't sleep. Either way, call
-    /// `done_waiting` afterwards.
-    pub fn prepare_to_wait(&mut self, len: usize) -> bool {
+    /// Say that this side is about to sleep until there is `space`, so the
+    /// consumer signals when it releases some. False if there is already:
+    /// don't sleep. Either way, call `done_waiting` afterwards.
+    pub fn prepare_to_wait(&mut self, space: Space) -> bool {
         let (mine, _) = self.pages();
         mine.producer_waiting.store(1, Ordering::Relaxed);
         fence(Ordering::SeqCst);
-        self.find_room(record_words(len)).is_none()
+        !self.has(space)
     }
 
     /// Say that this side is awake.

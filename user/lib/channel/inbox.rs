@@ -4,7 +4,8 @@
 
 use sap_ring::{Consumer, Record, RingError, as_bytes};
 
-use crate::{Error, MORE, Message};
+use crate::capabilities::{Landing, MAX_CAPABILITIES, Received};
+use crate::{Error, Header, KINDS, Message};
 
 /// The size of a word of the buffer, in bytes.
 const WORD: usize = size_of::<u64>();
@@ -13,6 +14,8 @@ const WORD: usize = size_of::<u64>();
 pub struct Inbox<'b> {
     buffer: &'b mut [u64],
     state: State,
+    /// Where capabilities land, on a channel that carries them.
+    landing: Option<Landing>,
 }
 
 #[derive(Clone, Copy)]
@@ -34,12 +37,15 @@ struct Assembled {
     id: u64,
     /// Its length so far, in bytes; `None` once it was too long to hold.
     len: Option<usize>,
+    /// The capabilities that came with it, once it is whole.
+    capabilities: Received,
 }
 
 impl<'b> Inbox<'b> {
-    pub fn new(buffer: &'b mut [u64]) -> Self {
+    pub fn new(buffer: &'b mut [u64], landing: Option<Landing>) -> Self {
         Inbox {
             buffer,
+            landing,
             state: State::Empty,
         }
     }
@@ -66,12 +72,17 @@ impl<'b> Inbox<'b> {
     /// The whole message, if there is one. The buffer is free for the next
     /// when the caller is done with it.
     pub fn deliver(&mut self) -> Option<Message<'_>> {
-        let State::Ready(Assembled { kind, id, len }) = self.state else {
+        let State::Ready(message) = self.state else {
             return None;
         };
         self.state = State::Empty;
-        let body = len.map(|len| &as_bytes(self.buffer)[..len]);
-        Some(Message { kind, id, body })
+        let body = message.len.map(|len| &as_bytes(self.buffer)[..len]);
+        Some(Message {
+            kind: message.kind,
+            id: message.id,
+            body,
+            capabilities: message.capabilities,
+        })
     }
 
     /// Whether no message is begun: the next record starts one.
@@ -95,6 +106,14 @@ impl<'b> Inbox<'b> {
             State::Corrupt => return Err(Error::Corrupt),
         };
 
+        // Its capabilities come out before the record is released: that is
+        // what tells the sender their places are free.
+        let Some(next) = self.peek(ring)? else {
+            return Ok(false);
+        };
+        let header = Header::of(next.kind);
+        let capabilities = self.take_capabilities(header)?;
+
         // Where the record's body goes: after the earlier pieces, whole words
         // each; nowhere once the message is too long.
         let len = begun.map_or(Some(0), |message| message.len);
@@ -109,13 +128,17 @@ impl<'b> Inbox<'b> {
             Err(RingError::Corrupt) => return Err(self.fail()),
         };
 
-        let kind = record.kind & !MORE;
-        let more = record.kind & MORE != 0;
+        // The sender may have changed the record since; what counts is what
+        // was acted on.
+        if record.kind != next.kind {
+            return Err(self.fail());
+        }
+        let Header { kind, more, .. } = header;
         let continues = begun.is_none_or(|first| (first.kind, first.id) == (kind, record.id));
         // A piece with more after it is whole words, and at least one, so
         // every piece brings the message closer to its end or its limit.
         let whole = !more || (record.len != 0 && record.len % WORD == 0);
-        if kind == 0 || !continues || !whole {
+        if kind == 0 || kind >= KINDS || !continues || !whole {
             return Err(self.fail());
         }
 
@@ -123,6 +146,7 @@ impl<'b> Inbox<'b> {
             kind,
             id: record.id,
             len: len.filter(|_| fits).map(|len| len + record.len),
+            capabilities,
         };
         self.state = if more {
             State::Partial(message)
@@ -130,5 +154,21 @@ impl<'b> Inbox<'b> {
             State::Ready(message)
         };
         Ok(true)
+    }
+
+    /// Take the capabilities that come with a record, and delete what is left
+    /// of the last message's. They come with a message's last piece.
+    fn take_capabilities(&mut self, header: Header) -> Result<Received, Error> {
+        let count = header.capabilities;
+        if let Some(landing) = &mut self.landing {
+            landing.clear();
+        }
+        if count == 0 {
+            return Ok(Received::default());
+        }
+        match &mut self.landing {
+            Some(landing) if count <= MAX_CAPABILITIES && !header.more => Ok(landing.take(count)),
+            _ => Err(self.fail()),
+        }
     }
 }

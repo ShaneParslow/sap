@@ -2,7 +2,7 @@
 //! requests and replies, and requests by page transfer.
 
 use capnp::message::{Builder, Reader, ReaderOptions, SegmentArray, SingleSegmentAllocator};
-use sap_channel::{Channel, Error, Message};
+use sap_channel::{Channel, Error, Message, Received};
 use sap_interfaces::echo;
 use sap_interfaces::echo_capnp::{echo_reply as reply, echo_request as request};
 use sap_process::process_slot;
@@ -55,6 +55,7 @@ pub fn check_word_echo(info: &Env) {
             kind: echo::WORDS,
             id: received,
             body: Some(as_bytes(&wanted)),
+            capabilities: Received::default(),
         };
         assert_eq!(channel.receive(), Ok(wanted), "out of order or corrupted");
         received += 1;

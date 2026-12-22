@@ -50,7 +50,7 @@ pub mod pages;
 mod producer;
 
 pub use consumer::Consumer;
-pub use producer::Producer;
+pub use producer::{Producer, Space};
 
 pub const PAGE: usize = 4096;
 const WORD: usize = size_of::<u64>();

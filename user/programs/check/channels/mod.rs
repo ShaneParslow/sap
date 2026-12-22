@@ -1,22 +1,25 @@
 //! Channels between processes (`sap-channel`): `echo` checks messages of
 //! words and Cap'n Proto over them, `messages` their length, their order and
-//! their end, `hostile` what a process that breaks the rules can do, and
-//! `measure` what a round trip costs, beside page transfer. `capnp` checks
-//! Cap'n Proto on its own. This file sets a channel up with a `peer`.
+//! their end, `capabilities` the capabilities that come with them, `hostile`
+//! what a process that breaks the rules can do, and `measure` what a round
+//! trip costs, beside page transfer. `capnp` checks Cap'n Proto on its own.
+//! This file sets a channel up with a `peer`.
 
+mod capabilities;
 mod capnp;
 mod echo;
 mod hostile;
 mod measure;
 mod messages;
 
+pub use capabilities::check_capabilities;
 pub use capnp::check_capnp;
 pub use echo::{check_echo_service, check_word_echo};
 pub use hostile::check_hostile;
 pub use measure::{measure_calls, measure_transfer};
 pub use messages::check_messages;
 
-use sap_channel::{Channel, End, signal};
+use sap_channel::{Capabilities, Channel, End, MAX_CAPABILITIES, SLOT_BITS, signal};
 use sap_loader::{self as loader, Give, LAUNCH, Launch, Parent, Slots};
 use sap_process::process_slot;
 use sap_ring::pages::{Frames, MAX_PAGES, Sender};
@@ -128,12 +131,27 @@ fn connect_peer<'b>(
         Ok(()),
     );
 
+    // The CNodes capabilities travel through: each side takes from its own,
+    // and may only put into the other's.
+    let (mine_in, theirs_in) = (take(), take());
+    let (put_mine, put_theirs) = (take(), take());
+    for (cnode, put) in [(mine_in, put_mine), (theirs_in, put_theirs)] {
+        let made = untyped::retype(parent.untyped, object::CNODE, SLOT_BITS, in_root, cnode, 1);
+        expect("capabilities' CNode", made, Ok(()));
+        let put_only = slot(put).copy_from(slot(cnode), rights::WRITE);
+        expect("put-only capability", put_only, Ok(()));
+    }
+    let landing = slots.next;
+    slots.next += MAX_CAPABILITIES;
+
     let (bootstrap, len) = peer_bootstrap(mode, data_pages);
     let imports = [
         (ep, Give::Copy(rights::READ)),
         (theirs, Give::Copy(rights::READ)),
         (my_bell, Give::Copy(rights::WRITE)),
         (reply, Give::Copy(rights::ALL)),
+        (theirs_in, Give::Copy(rights::ALL)),
+        (put_mine, Give::Copy(rights::WRITE)),
     ];
     let launch = Launch {
         priority: 255,
@@ -206,6 +224,12 @@ fn connect_peer<'b>(
         outbound: out,
         doorbell: their_bell,
         notification: mine,
+        capabilities: Some(Capabilities {
+            space: process_slot::CNODE,
+            inbound: mine_in,
+            outbound: put_theirs,
+            landing,
+        }),
     };
     // SAFETY: both rings are mapped here with the rights each end needs,
     // and this is the only channel made of them.

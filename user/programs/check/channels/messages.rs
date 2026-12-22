@@ -4,7 +4,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use sap_channel::{Error, Message};
+use sap_channel::{Error, Message, Received};
 use sap_interfaces::echo;
 use sap_ring::{as_bytes, as_bytes_mut};
 use sap_rt::{println, sys};
@@ -67,6 +67,7 @@ fn check_lengths(info: &Env) {
             kind: echo::BYTES,
             id,
             body: Some(&as_bytes(&wanted)[..len]),
+            capabilities: Received::default(),
         };
         let echoed = channel.receive() == Ok(wanted);
         assert!(echoed, "a message of {len} bytes should come back the same");

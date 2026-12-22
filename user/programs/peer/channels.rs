@@ -5,11 +5,11 @@ use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use capnp::message::{Builder, Reader, ReaderOptions, SegmentArray, SingleSegmentAllocator};
-use sap_channel::{Channel, End};
+use sap_channel::{Capabilities, Channel, End, Give, MAX_CAPABILITIES};
 use sap_interfaces::echo::{self, BYTES, ERROR, REPLY, REQUEST, STOP, SUM, TRANSFER, WORDS};
 use sap_interfaces::echo_capnp::{echo_reply as reply, echo_request as request};
 use sap_process::process_slot;
-use sap_ring::pages::{Frames, Receiver, TransferError};
+use sap_ring::pages::{Frames, MAX_PAGES, Receiver, TransferError};
 use sap_ring::{Layout, PAGE, as_bytes, as_bytes_mut};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::address::mapped;
@@ -38,6 +38,12 @@ fn channel(peer: Peer, buffer: &mut [u64]) -> Channel<'_> {
         outbound,
         doorbell: peer.doorbell,
         notification: peer.notification,
+        capabilities: Some(Capabilities {
+            space: process_slot::CNODE,
+            inbound: peer.take_from,
+            outbound: peer.put_into,
+            landing: peer.free + MAX_PAGES,
+        }),
     };
     // SAFETY: the parent mapped both rings this way before starting this
     // process, which makes one channel of them.
@@ -225,8 +231,8 @@ pub fn sum_bytes(peer: Peer) {
     }
 }
 
-/// Echo each message as it is, whatever its length; one too long for the
-/// buffer with an error message. Until a stop message.
+/// Echo each message as it is, whatever its length, with its capabilities;
+/// one too long for the buffer with an error message. Until a stop message.
 pub fn echo_messages(peer: Peer) {
     let [buffer, copy] = long_buffers();
     let copy = as_bytes_mut(copy);
@@ -239,8 +245,13 @@ pub fn echo_messages(peer: Peer) {
             body.len()
         });
 
+        // A capability that didn't arrive goes back as one: slot 0 is empty.
+        let received = message.capabilities;
+        let gives: [Give; MAX_CAPABILITIES] =
+            core::array::from_fn(|i| Give::moved(received.get(i).unwrap_or(process_slot::NULL)));
+
         let sent = match len {
-            Some(len) => channel.send(kind, id, &copy[..len]),
+            Some(len) => channel.send_with(kind, id, &copy[..len], &gives[..received.len()]),
             None => channel.send(ERROR, id, &[]),
         };
         sent.expect("peer: send");
