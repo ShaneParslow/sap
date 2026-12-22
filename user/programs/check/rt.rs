@@ -131,9 +131,10 @@ pub fn check_heap(info: &Env) {
     assert_eq!(*boxed + 1, 42);
     let first = heap::mapped();
     assert!(
-        first >= 64 * 1024 && first % 4096 == 0,
-        "the first growth should map at least 64 KiB"
+        first >= 32 * 1024 && first % 4096 == 0,
+        "the first growth should map what the runtime's first chunk has left"
     );
+    let slots_in_use = slots::in_use();
 
     // About 2.3 MiB: more than one level-0 page table covers.
     let big: Vec<usize> = core::hint::black_box((0..300_000).collect());
@@ -142,6 +143,10 @@ pub fn check_heap(info: &Env) {
         heap::mapped() > 2 << 20,
         "the heap should have grown past 2 MiB"
     );
+    // Its pages' capabilities are in CNodes of the heap's own, of which this
+    // needed a few.
+    let taken = slots::in_use() - slots_in_use;
+    assert!(taken < 16, "the heap took {taken} of the program's slots");
     let charged = account::usage(info.account).expect("check's account").used - before;
     assert!(
         charged >= heap::mapped() as u64 - 64 * 1024,
@@ -162,6 +167,24 @@ pub fn check_heap(info: &Env) {
     let again: Vec<usize> = core::hint::black_box((0..300_000).collect());
     assert_eq!(heap::mapped(), grown, "freed memory should be reused");
     drop(again);
+
+    // Growing often, a chunk of the account each time, takes no more slots than
+    // growing once. What doesn't fit the account is refused, and costs nothing.
+    let slots_in_use = slots::in_use();
+    let blocks: Vec<Vec<u8>> = (0..60).map(|_| Vec::with_capacity(100 * 1024)).collect();
+    core::hint::black_box(&blocks);
+    assert!(heap::mapped() > grown + (2 << 20), "it grew many times");
+    let taken = slots::in_use() - slots_in_use;
+    assert!(taken <= 6, "growing took {taken} slots");
+    let (mapped, used) = (heap::mapped(), account::usage(info.account));
+    let used = used.expect("check's account").used;
+    let mut too_large: Vec<u8> = Vec::new();
+    let refused = core::hint::black_box(too_large.try_reserve_exact(100 << 20));
+    assert!(refused.is_err(), "more than the account may have");
+    assert_eq!(heap::mapped(), mapped, "nothing was mapped for it");
+    let used_after = account::usage(info.account).expect("check's account").used;
+    assert_eq!(used_after, used, "nor taken from the account");
+    drop(blocks);
 
     // Two threads allocating at once. They share the main thread's priority, so the
     // timer interleaves them, sometimes while one holds the lock.

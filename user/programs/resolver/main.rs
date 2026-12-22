@@ -95,6 +95,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let startup = unsafe { startup::record(startup_record) };
     let free = startup.free;
     runtime::start(Resources {
+        cnode_radix: startup.cnode_radix,
         slots: free.start..free.end,
         memory: Memory::Account(process_slot::ACCOUNT),
         vspace: process_slot::VSPACE,

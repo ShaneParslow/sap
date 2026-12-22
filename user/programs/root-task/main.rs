@@ -76,6 +76,7 @@ fn sap_main(boot_info: usize, _: usize, _: usize) -> ! {
     let own = smallest_region(info, 21, None);
     let for_manager = smallest_region(info, MEMORY_BITS, Some(own));
     runtime::start(Resources {
+        cnode_radix: info.cnode_radix,
         slots: info.empty.start..info.empty.end,
         memory: Memory::Untyped(own),
         vspace: slot::VSPACE,

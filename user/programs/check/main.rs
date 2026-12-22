@@ -25,6 +25,7 @@ mod cheri;
 mod processes;
 mod resolver;
 mod rt;
+mod slots;
 
 /// Generated from the component schemas of `check`, `peer`
 /// (`user/programs/<name>/<name>.capnp`).
@@ -63,6 +64,7 @@ use sap_rt::runtime::{self, Memory, Resources};
 use sap_rt::slots::slot;
 use sap_rt::sys::Error;
 use sap_rt::{account, println, startup};
+use slots::check_slots;
 
 /// What the checks work with: the startup record, the bootstrap message,
 /// and chunks of untyped memory from the account, laid out the way the
@@ -179,6 +181,7 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     let info = &env;
     sap_rt::print::set_log(info.log);
     runtime::start(Resources {
+        cnode_radix: startup.cnode_radix,
         slots: info.empty.start + CHECK_SLOTS..info.empty.end,
         vspace: process_slot::VSPACE,
         memory: Memory::Account(info.account),
@@ -186,6 +189,7 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     });
     // Before anything else allocates: it checks that the heap starts empty.
     check_heap(info);
+    check_slots(info);
     check_process(info);
     check_word_echo(info);
     check_echo_service(info);

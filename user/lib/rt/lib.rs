@@ -20,15 +20,15 @@
 // Pointers come from `sap_sys::address::mapped`, never from integer casts.
 #![deny(implicit_provenance_casts, integer_to_ptr_transmutes)]
 
-mod arch;
 pub mod account;
+mod arch;
 pub mod channels;
-pub mod print;
 #[cfg(feature = "heap")]
 pub mod heap;
-pub mod startup;
+pub mod print;
 pub mod runtime;
 pub mod slots;
+pub mod startup;
 pub mod sync;
 
 pub use sap_sys::{abi, address, cnode, endpoint, notification, sys, tcb, untyped, vspace};

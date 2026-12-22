@@ -17,10 +17,11 @@ pub mod slot {
     pub const CNODE: usize = 2;
     /// The root of its address space.
     pub const VSPACE: usize = 3;
-    pub const IPC_BUFFER: usize = 4;
-    pub const BOOT_INFO: usize = 5;
+    pub const BOOT_INFO: usize = 4;
     /// The ASID pool: assigns identifiers to new address spaces.
-    pub const ASID_POOL: usize = 6;
+    pub const ASID_POOL: usize = 5;
+    /// The frame of its IPC buffer.
+    pub const IPC_BUFFER: usize = 6;
     /// The first slot of the ranges listed in `BootInfo`.
     pub const FIRST_FREE: usize = 7;
 }

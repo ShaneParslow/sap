@@ -29,7 +29,7 @@ pub mod process_slot {
     /// its exit there and asks which component a client is (`parent`).
     /// Empty if nobody listens.
     pub const PARENT: usize = 5;
-    /// The frame of the main thread's IPC buffer, as the root task has it.
+    /// The frame of the main thread's IPC buffer.
     pub const IPC_BUFFER: usize = 6;
     /// The capability to the process's memory account
     /// (`interfaces/system/memory.capnp`), if its parent gives it one; empty
@@ -38,6 +38,15 @@ pub mod process_slot {
     /// The first slot of the process's imports.
     pub const FIRST_IMPORT: usize = 8;
 }
+
+// What a process has in common with the root task is in the same slots, so the
+// runtime finds it in both.
+const _: () = {
+    use sap_abi::root_task::slot;
+    assert!(process_slot::TCB == slot::TCB && process_slot::CNODE == slot::CNODE);
+    assert!(process_slot::VSPACE == slot::VSPACE);
+    assert!(process_slot::IPC_BUFFER == slot::IPC_BUFFER);
+};
 
 /// Labels of the calls a process makes on its `process_slot::PARENT`
 /// endpoint. A parent is normally also the process's fault handler, on

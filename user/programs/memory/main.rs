@@ -68,6 +68,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     untyped::retype(process_slot::UNTYPED, object::REPLY, 0, slot(reply), 1)
         .expect("memory: reply object");
     runtime::start(Resources {
+        cnode_radix: startup.cnode_radix,
         slots: free.start + 1..free.end,
         memory: Memory::Untyped(process_slot::UNTYPED),
         vspace: process_slot::VSPACE,

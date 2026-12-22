@@ -41,7 +41,11 @@ unsafe impl<T: Send> Sync for Mutex<T> {}
 
 impl<T> Mutex<T> {
     pub const fn new(value: T) -> Self {
-        Self { state: AtomicUsize::new(UNLOCKED), notification: AtomicUsize::new(0), value: UnsafeCell::new(value) }
+        Self {
+            state: AtomicUsize::new(UNLOCKED),
+            notification: AtomicUsize::new(0),
+            value: UnsafeCell::new(value),
+        }
     }
 
     /// Give the mutex a notification of its own to sleep on, with the
@@ -51,7 +55,11 @@ impl<T> Mutex<T> {
     }
 
     pub fn lock(&self) -> MutexGuard<'_, T> {
-        if self.state.compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        if self
+            .state
+            .compare_exchange(UNLOCKED, LOCKED, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
             // Mark it contended so the holder signals; whoever unlocked it
             // in the meantime leaves it UNLOCKED, and the swap takes it.
             while self.state.swap(CONTENDED, Ordering::Acquire) != UNLOCKED {
