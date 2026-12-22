@@ -52,6 +52,16 @@ pub struct Received {
 }
 
 impl Received {
+    /// The `count` capabilities in the slots from `first`, all there.
+    pub fn all(first: usize, count: usize) -> Self {
+        assert!(count <= MAX_CAPABILITIES);
+        Received {
+            first,
+            count,
+            present: (1 << count) - 1,
+        }
+    }
+
     /// How many the sender sent, counting those that didn't arrive.
     pub fn len(&self) -> usize {
         self.count

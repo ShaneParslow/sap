@@ -1,0 +1,17 @@
+[package]
+name = "sap-rpc"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "lib.rs"
+test = false
+bench = false
+
+[dependencies]
+capnp = { version = "0.27.2", default-features = false }
+sap-channel = { path = "../channel" }
+sap-sys = { path = "../sys" }
+
+[build-dependencies]
+capnpc = "0.27.0"

@@ -1,0 +1,155 @@
+//! `rpc.rs`: for each interface a module with a `Client`, a `Server` trait
+//! and `serve`, over `sap-rpc`; and for each struct with capability fields
+//! their accessors, which capnpc leaves out.
+
+use crate::schema::{Interface, Method, Schemas, Struct};
+
+pub fn generate(schemas: &Schemas) -> String {
+    let interfaces = schemas.interfaces.iter().map(interface);
+    let structs = schemas.structs.iter().map(accessors);
+    interfaces.chain(structs).collect()
+}
+
+fn interface(interface: &Interface) -> String {
+    let Interface {
+        id,
+        display_name,
+        name,
+        methods,
+    } = interface;
+    let calls: String = methods.iter().enumerate().map(client_method).collect();
+    let served: String = methods.iter().map(server_method).collect();
+    let arms: String = methods.iter().enumerate().map(serve_arm).collect();
+
+    format!(
+        "
+/// `{display_name}`.
+#[allow(clippy::all, unused)]
+pub mod {name} {{
+    use sap_rpc::{{Answer, Answered, Caller, Error, Exception, Gives, Method, Reply, Request}};
+
+    /// The interface's id.
+    pub const INTERFACE: u64 = {id:#x};
+
+    /// Calls the object `.0`, which should have this interface. For each
+    /// call, `words` is the memory for its messages (`Caller::call`), and
+    /// `build` writes its params.
+    #[derive(Clone, Copy, Debug)]
+    pub struct Client<C>(pub C);
+
+    impl<C: Caller> Client<C> {{{calls}
+    }}
+
+    /// An object with this interface. A method not given answers that it
+    /// isn't there. What a method writes into its results is only sent if it
+    /// returns `Ok`.
+    pub trait Server {{{served}
+    }}
+
+    /// Answer `request` by calling the method of `server` it asks for.
+    pub fn serve(
+        server: &mut (impl Server + ?Sized),
+        request: &Request<'_>,
+        answer: Answer<'_>,
+    ) -> Answered {{
+        if request.method.interface != INTERFACE {{
+            return answer.exception(&Exception::unimplemented());
+        }}
+        match request.method.ordinal {{{arms}
+            _ => answer.exception(&Exception::unimplemented()),
+        }}
+    }}
+}}
+"
+    )
+}
+
+fn client_method((ordinal, method): (usize, &Method)) -> String {
+    let Method {
+        name,
+        params,
+        results,
+    } = method;
+    format!(
+        "
+        pub fn {name}<'m>(
+            &mut self,
+            words: &'m mut [u64],
+            build: impl FnOnce({params}::Builder<'_>, &mut Gives),
+        ) -> Result<Reply<'m, {results}::Owned>, Error> {{
+            let method = Method {{ interface: INTERFACE, ordinal: {ordinal} }};
+            self.0.call::<{params}::Owned, {results}::Owned>(method, words, build)
+        }}"
+    )
+}
+
+fn server_method(method: &Method) -> String {
+    let Method {
+        name,
+        params,
+        results,
+    } = method;
+    format!(
+        "
+        fn {name}(
+            &mut self,
+            request: &Request<'_>,
+            params: {params}::Reader<'_>,
+            results: {results}::Builder<'_>,
+            gives: &mut Gives,
+        ) -> Result<(), Exception> {{
+            Err(Exception::unimplemented())
+        }}"
+    )
+}
+
+fn serve_arm((ordinal, method): (usize, &Method)) -> String {
+    let Method {
+        name,
+        params,
+        results,
+    } = method;
+    format!(
+        "
+            {ordinal} => answer.results::<{results}::Owned>(|results, gives| {{
+                let params = request.params::<{params}::Owned>()?;
+                server.{name}(request, params, results, gives)
+            }}),"
+    )
+}
+
+/// The accessors of a struct's capability fields.
+fn accessors(of: &Struct) -> String {
+    let mut getters = String::new();
+    let mut setters = String::new();
+    for field in &of.capabilities {
+        let (name, index) = (&field.name, field.index);
+        getters += &format!(
+            "
+    /// The slot this capability arrived in (`Capabilities::get`).
+    pub fn {name}_slot(&self, capabilities: &sap_rpc::Capabilities<'_>) -> Option<usize> {{
+        capabilities.get(self.reborrow(), {index})
+    }}"
+        );
+        setters += &format!(
+            "
+    /// Send `give` as this capability.
+    pub fn give_{name}(&mut self, gives: &mut sap_rpc::Gives, give: sap_rpc::Give) {{
+        gives.set(self.reborrow_as_reader(), {index}, give);
+    }}"
+        );
+    }
+
+    let path = &of.path;
+    format!(
+        "
+#[allow(clippy::all, unused)]
+impl {path}::Reader<'_> {{{getters}
+}}
+
+#[allow(clippy::all, unused)]
+impl {path}::Builder<'_> {{{setters}
+}}
+"
+    )
+}

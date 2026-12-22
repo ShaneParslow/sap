@@ -79,6 +79,7 @@ dependencies = [
  "sap-loader",
  "sap-process",
  "sap-ring",
+ "sap-rpc",
  "sap-rt",
 ]
 
@@ -206,6 +207,7 @@ dependencies = [
  "sap-interfaces",
  "sap-process",
  "sap-ring",
+ "sap-rpc",
  "sap-rt",
 ]
 
@@ -281,6 +283,7 @@ version = "0.1.0"
 dependencies = [
  "capnp 0.27.2",
  "capnpc",
+ "sap-rpc",
 ]
 
 [[package]]
@@ -324,6 +327,16 @@ dependencies = [
 name = "sap-ring"
 version = "0.1.0"
 dependencies = [
+ "sap-sys",
+]
+
+[[package]]
+name = "sap-rpc"
+version = "0.1.0"
+dependencies = [
+ "capnp 0.27.2",
+ "capnpc",
+ "sap-channel",
  "sap-sys",
 ]
 

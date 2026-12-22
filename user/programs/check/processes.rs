@@ -41,6 +41,7 @@ pub enum Mode {
     Exchange,
     AnswerThenCrash,
     AnswerCalls,
+    ServeCalls,
 }
 
 /// A peer's bootstrap message and its length, built in a buffer of its
@@ -66,6 +67,7 @@ pub fn peer_bootstrap(mode: Mode, data_pages: usize) -> ([u8; 256], usize) {
         Mode::Exchange => m.set_exchange(()),
         Mode::AnswerThenCrash => m.set_answer_then_crash(()),
         Mode::AnswerCalls => m.set_answer_calls(()),
+        Mode::ServeCalls => m.set_serve_calls(()),
     }
     let mut channel = bootstrap.init_channel();
     channel.set_data_pages(data_pages as u32);

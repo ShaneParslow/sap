@@ -4,6 +4,7 @@
 //! - `call`: a call over an endpoint and an isolation check;
 //! - `echoWords`, `serveEcho`, `misbehave`, `sumBytes`, `echoMessages`,
 //!   `exchange`, `answerThenCrash`: the other end of a channel (`channels`);
+//! - `serveCalls`: a server of `Calls` (`calls`);
 //! - `exit` and `crash`: exit with a code, or fault, for checking how a
 //!   process manager hears of either;
 //! - `restartable`: serve an export until asked to fault, for checking that
@@ -26,6 +27,7 @@ mod components {
     }
 }
 
+mod calls;
 mod channels;
 
 use capnp::message::{Builder, Reader, ReaderOptions, SegmentArray, SingleSegmentAllocator};
@@ -115,7 +117,8 @@ fn bootstrap(startup: &'static Startup) -> Result<(Mode, Peer), BadBootstrap> {
         | Mode::EchoMessages(())
         | Mode::Exchange(())
         | Mode::AnswerThenCrash(())
-        | Mode::AnswerCalls(()) => Peer {
+        | Mode::AnswerCalls(())
+        | Mode::ServeCalls(()) => Peer {
             endpoint: import(bootstrap.get_endpoint())?,
             data_pages: channel.get_data_pages() as usize,
             notification: import(channel.get_notification())?,
@@ -147,6 +150,7 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
             crash();
         }
         Mode::AnswerCalls(()) => channels::answer_calls(peer),
+        Mode::ServeCalls(()) => calls::serve(peer),
         Mode::Exit(code) => sap_rt::exit(code as usize),
         Mode::Crash(()) => crash(),
         Mode::Restartable(()) => restartable(peer),

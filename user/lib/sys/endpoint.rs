@@ -130,6 +130,19 @@ pub fn call(
     raw(syscall::CALL, ep, info, 0, out)
 }
 
+/// As `call`, sending the first `length` words of `words`, over which the
+/// reply's words land.
+pub fn call_in_place(
+    ep: usize,
+    label: usize,
+    words: &mut [usize],
+    length: usize,
+    caps: &[Give],
+) -> Result<Received, Error> {
+    let info = load(label, &words[..length], caps);
+    raw(syscall::CALL, ep, info, 0, words)
+}
+
 /// Wait for a message, lending `reply` (0 for none) to answer a call.
 pub fn recv(ep: usize, reply: usize, out: &mut [usize]) -> Result<Received, Error> {
     raw(syscall::RECV, ep, MessageInfo(0), reply, out)

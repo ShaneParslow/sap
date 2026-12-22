@@ -17,6 +17,7 @@ sap-process = { path = "../../lib/process" }
 sap-loader = { path = "../../lib/loader" }
 sap-channel = { path = "../../lib/channel" }
 sap-ring = { path = "../../lib/ring" }
+sap-rpc = { path = "../../lib/rpc" }
 
 [build-dependencies]
 capnpc = "0.27.0"

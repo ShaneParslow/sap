@@ -1,0 +1,175 @@
+//! Capability fields. In a message, a field that is a capability holds an
+//! index into the message's table of capabilities (`Payload.capTable` in
+//! `interfaces/system/rpc.capnp`), and the table says where each is: here,
+//! at which place beside the message the kernel moves it.
+//!
+//! capnp-rust has accessors for these fields only with its own RPC code,
+//! which sap doesn't use, so the accessors are generated
+//! (`sap_interfaces`' build script) and call `Capabilities::get` and
+//! `Gives::set`. Those reach a field through its struct's pointer section,
+//! whose words Cap'n Proto's encoding fixes.
+
+use capnp::struct_list;
+use capnp::traits::IntoInternalStructReader;
+use sap_channel::{Give, MAX_CAPABILITIES, Received};
+use sap_sys::cnode::SlotRef;
+
+use crate::rpc_capnp::{cap_descriptor, payload};
+
+/// The size of a word of a message, in bytes.
+const WORD: usize = size_of::<u64>();
+
+/// The low half of a pointer that is a capability; the high half is its index
+/// in the message's table.
+const CAPABILITY: u64 = 3;
+
+/// The words of `of`'s pointer section, one per pointer field, as bytes.
+fn pointers<'a>(of: impl IntoInternalStructReader<'a>) -> &'a [u8] {
+    capnp::raw::get_list_bytes(capnp::raw::get_struct_pointer_section(of))
+}
+
+/// Slots that capabilities arrive in with the kernel's messages: `count` empty
+/// ones from `first`, of the process's root CNode `space`.
+#[derive(Clone, Copy, Debug)]
+pub struct Window {
+    pub space: usize,
+    pub first: usize,
+    pub count: usize,
+}
+
+impl Window {
+    /// No slots: whatever is sent stays with its sender.
+    pub const NONE: Window = Window {
+        space: 0,
+        first: 0,
+        count: 0,
+    };
+}
+
+/// The capabilities one message brought, in a window; deleted when dropped.
+pub(crate) struct Arrived {
+    window: Window,
+    count: usize,
+}
+
+impl Arrived {
+    /// The `count` capabilities the kernel says it delivered into `window`.
+    pub fn new(window: Window, count: usize) -> Self {
+        let count = count.min(window.count).min(MAX_CAPABILITIES);
+        Arrived { window, count }
+    }
+
+    pub fn received(&self) -> Received {
+        Received::all(self.window.first, self.count)
+    }
+}
+
+impl Drop for Arrived {
+    fn drop(&mut self) {
+        for i in 0..self.count {
+            let _ = SlotRef::new(self.window.space, self.window.first + i).delete();
+        }
+    }
+}
+
+/// The capabilities that came with a message.
+#[derive(Clone, Copy)]
+pub struct Capabilities<'a> {
+    table: Option<struct_list::Reader<'a, cap_descriptor::Owned>>,
+    received: Received,
+}
+
+impl<'a> Capabilities<'a> {
+    /// Those of `payload`, whose kernel capabilities are `received`.
+    pub(crate) fn new(payload: Option<payload::Reader<'a>>, received: Received) -> Self {
+        Capabilities {
+            table: payload.and_then(|payload| payload.get_cap_table().ok()),
+            received,
+        }
+    }
+
+    /// The slot of the capability in pointer field `field` of `of`. None if
+    /// the field is empty or the capability didn't arrive.
+    ///
+    /// It stays in that slot only until the next message: whoever keeps it
+    /// moves it out. What kind of capability it is, only the kernel can say
+    /// (`CNODE_IDENTIFY`), or the server whose object it is
+    /// (`CNODE_READ_BADGE`): the sender chose it.
+    pub fn get<'s>(&self, of: impl IntoInternalStructReader<'s>, field: usize) -> Option<usize> {
+        // A sender with an older version of the struct has no such field.
+        let (words, _) = pointers(of).as_chunks::<WORD>();
+        let word = u64::from_le_bytes(*words.get(field)?);
+        if word & 0xffff_ffff != CAPABILITY {
+            return None;
+        }
+
+        let index = (word >> 32) as u32;
+        let descriptor = self.table?.try_get(index)?;
+        self.received.get(usize::from(descriptor.get_attached_fd()))
+    }
+}
+
+/// The capabilities to send with a message, noted as its fields are written.
+pub struct Gives {
+    /// Where the message being written starts.
+    start: usize,
+    gives: [Give; MAX_CAPABILITIES],
+    /// The word of the message whose field each is.
+    fields: [usize; MAX_CAPABILITIES],
+    count: usize,
+}
+
+impl Gives {
+    pub(crate) fn new(start: usize) -> Self {
+        Gives {
+            start,
+            gives: [Give::copy(0); MAX_CAPABILITIES],
+            fields: [0; MAX_CAPABILITIES],
+            count: 0,
+        }
+    }
+
+    /// Put `give` into pointer field `field` of `of`, a struct of the message
+    /// being written. Panics beyond `MAX_CAPABILITIES` in one message.
+    pub fn set<'a>(&mut self, of: impl IntoInternalStructReader<'a>, field: usize, give: Give) {
+        let pointers = pointers(of);
+        assert!((field + 1) * WORD <= pointers.len(), "rpc: no such field");
+        let word = (pointers.as_ptr().addr() - self.start) / WORD + field;
+
+        // A field set again.
+        if let Some(i) = self.fields[..self.count].iter().position(|&f| f == word) {
+            self.gives[i] = give;
+            return;
+        }
+        assert!(self.count < MAX_CAPABILITIES, "rpc: too many capabilities");
+        self.fields[self.count] = word;
+        self.gives[self.count] = give;
+        self.count += 1;
+    }
+
+    /// What to send beside the message, in order.
+    pub fn as_slice(&self) -> &[Give] {
+        &self.gives[..self.count]
+    }
+
+    /// Write the message's table into `payload`.
+    pub(crate) fn describe(&self, payload: &mut payload::Builder) {
+        if self.count == 0 {
+            return;
+        }
+        let mut table = payload.reborrow().init_cap_table(self.count as u32);
+        for i in 0..self.count {
+            let mut descriptor = table.reborrow().get(i as u32);
+            descriptor.set_none(());
+            descriptor.set_attached_fd(i as u8);
+        }
+    }
+
+    /// Write the fields into the finished message `words`: the builder has no
+    /// way to.
+    pub(crate) fn write_fields(&self, words: &mut [u64]) {
+        for (i, &field) in self.fields[..self.count].iter().enumerate() {
+            words[field] = (CAPABILITY | (i as u64) << 32).to_le();
+        }
+    }
+}

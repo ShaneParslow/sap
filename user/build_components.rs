@@ -16,15 +16,21 @@ fn generate_components(user: &std::path::Path, names: &[&str]) {
         .default_parent_module(vec!["components".into()])
         .crate_provides("sap_interfaces", schema_ids(&interfaces));
     for name in names {
-        let path = user.join("programs").join(name).join(format!("{name}.capnp"));
+        let path = user
+            .join("programs")
+            .join(name)
+            .join(format!("{name}.capnp"));
         println!("cargo:rerun-if-changed={}", path.display());
         command.file(path);
     }
     println!("cargo:rerun-if-changed={}", interfaces.display());
-    command.run().expect("compiling component schemas (is the capnp tool installed?)");
+    command
+        .run()
+        .expect("compiling component schemas (is the capnp tool installed?)");
 }
 
-/// The file ids of the schemas under `dir`: each file's first line.
+/// The file ids of the schemas under `dir`: in each, the first line that
+/// starts with `@0x`.
 fn schema_ids(dir: &std::path::Path) -> Vec<u64> {
     let mut ids = Vec::new();
     for entry in std::fs::read_dir(dir).unwrap() {
@@ -33,8 +39,11 @@ fn schema_ids(dir: &std::path::Path) -> Vec<u64> {
             ids.extend(schema_ids(&path));
         } else if path.extension().is_some_and(|e| e == "capnp") {
             let text = std::fs::read_to_string(&path).unwrap();
-            let id = text.lines().next().and_then(|l| l.strip_prefix("@0x")).and_then(|l| l.strip_suffix(';'));
-            let id = id.unwrap_or_else(|| panic!("{}: the first line isn't the file's id", path.display()));
+            let id = text
+                .lines()
+                .find_map(|line| line.strip_prefix("@0x"))
+                .and_then(|line| line.strip_suffix(';'))
+                .unwrap_or_else(|| panic!("{}: no file id", path.display()));
             ids.push(u64::from_str_radix(id, 16).unwrap());
         }
     }

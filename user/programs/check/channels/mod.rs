@@ -2,9 +2,11 @@
 //! words and Cap'n Proto over them, `messages` their length, their order and
 //! their end, `capabilities` the capabilities that come with them, `hostile`
 //! what a process that breaks the rules can do, and `measure` what a round
-//! trip costs, beside page transfer. `capnp` checks Cap'n Proto on its own.
+//! trip costs, beside page transfer. `calls` checks calls (`sap-rpc`), and
+//! `capnp` Cap'n Proto on its own.
 //! This file sets a channel up with a `peer`.
 
+mod calls;
 mod capabilities;
 mod capnp;
 mod echo;
@@ -12,6 +14,7 @@ mod hostile;
 mod measure;
 mod messages;
 
+pub use calls::check_calls;
 pub use capabilities::check_capabilities;
 pub use capnp::check_capnp;
 pub use echo::{check_echo_service, check_word_echo};

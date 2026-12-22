@@ -41,6 +41,9 @@ struct PeerBootstrap $Component.program("peer")
     exchange @14 :Void;
     answerThenCrash @15 :Void;
     answerCalls @16 :Void;
+    # Serve `Calls` (`interfaces/test/calls.capnp`) on `endpoint`, with the
+    # reply object of `channel`.
+    serveCalls @19 :Void;
   }
 
   # For the channel modes: two rings of `dataPages` data pages each, this

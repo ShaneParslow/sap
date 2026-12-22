@@ -9,7 +9,9 @@ use capnp::message::{Builder, ReaderOptions, SegmentArray, SingleSegmentAllocato
 pub fn bytes(words: &[usize]) -> &[u8] {
     // SAFETY: any bytes are valid `u8`s, and the slice covers exactly the
     // words' memory, which it borrows.
-    unsafe { core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), core::mem::size_of_val(words)) }
+    unsafe {
+        core::slice::from_raw_parts(words.as_ptr().cast::<u8>(), core::mem::size_of_val(words))
+    }
 }
 
 /// A reader of the message in `segment`, which is `[bytes(words)]`.
@@ -21,7 +23,9 @@ pub fn reader<'a>(segment: &'a [&'a [u8]; 1]) -> capnp::message::Reader<SegmentA
 /// words it takes; `None` if it is more than one segment or doesn't fit.
 pub fn pack(builder: &Builder<&mut SingleSegmentAllocator>, words: &mut [usize]) -> Option<usize> {
     let segments = builder.get_segments_for_output();
-    let [segment] = &segments[..] else { return None };
+    let [segment] = &segments[..] else {
+        return None;
+    };
     let n = segment.len().div_ceil(8);
     if n > words.len() {
         return None;
