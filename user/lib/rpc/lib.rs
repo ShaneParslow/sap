@@ -42,6 +42,7 @@ mod capabilities;
 mod connection;
 mod direct;
 mod exception;
+mod few;
 mod listener;
 mod message;
 mod objects;
@@ -68,7 +69,7 @@ pub use message::reader_options;
 pub use message::{
     Answer, Answered, CALL_WORDS, CAPABILITY_WORDS, Method, RETURN_WORDS, Reply, Request,
 };
-pub use objects::{Entry, Objects};
+pub use objects::{Entry, MAX_OBJECTS, Objects};
 pub use opaque::place as place_opaque;
 pub use sap_channel::{Give, MAX_CAPABILITIES};
 

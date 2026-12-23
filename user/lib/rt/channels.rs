@@ -40,6 +40,12 @@ const TABLES: usize = 4;
 const TABLES_BITS: u8 = 14;
 const TABLE_SLOTS: usize = 1 + TABLES;
 
+/// The longest answer a server can give on a channel, in words: it is sent only
+/// when there is room for all of it.
+/// TODO: longer ones in parts, as calls are, once values of the store or files
+/// need them; and mapped pages for those that are longer still.
+pub const MAX_ANSWER: usize = Layout::new(0, DATA_PAGES).max_body() / size_of::<u64>();
+
 /// The page tables of a room's lowest level map this much.
 const TABLE_SPAN: usize = 2 << 20;
 

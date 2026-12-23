@@ -17,10 +17,10 @@ use sap_sys::endpoint;
 use sap_sys::sys::Error;
 
 use crate::Exception;
-use crate::capabilities::{Arrived, Host, Window};
+use crate::capabilities::{Arrived, Gives, Host, Window};
 use crate::connection::KIND;
 use crate::direct::{TARGET, as_kernel_words, label};
-use crate::message::{Answer, Answered, Request, as_bytes, as_words, released};
+use crate::message::{Answer, Answered, RETURN_WORDS, Request, as_bytes, as_words, released};
 use crate::objects::{Hosting, INTERFACE, Objects};
 
 /// A server's endpoint, and what serving it takes.
@@ -108,6 +108,10 @@ impl Listener {
         mut serve: impl FnMut(&Request<'_>, Answer<'_>) -> Answered,
     ) -> Error {
         assert!(answer.len() >= MAX_MESSAGE_LENGTH);
+        let answer = &mut Memory {
+            words: answer,
+            gives: Gives::new(),
+        };
         let mut words = [0u64; MAX_MESSAGE_LENGTH];
         let first = SlotRef::new(self.window.space, self.window.first);
         endpoint::set_receive_window(first, self.window.count);
@@ -115,7 +119,7 @@ impl Listener {
         // The answer to the last call, to send with the next receive.
         let mut waiting: Option<ToReply> = None;
         loop {
-            let len = size_of_val(answer);
+            let len = answer.size();
             let is_idle = clients.iter_mut().flatten().fold(true, |idle, client| {
                 client.channel.prepare_to_sleep(len) && idle
             });
@@ -171,7 +175,7 @@ impl Listener {
         &self,
         place: &mut Option<ClientChannel<'b>>,
         channels: &mut impl Channels<'b>,
-        answer: &mut [u64],
+        answer: &mut Memory<'_>,
         serve: &mut impl FnMut(&Request<'_>, Answer<'_>) -> Answered,
     ) -> Served {
         let Some(client) = place else {
@@ -189,13 +193,13 @@ impl Listener {
     fn serve_next(
         &self,
         client: &mut ClientChannel<'_>,
-        answer: &mut [u64],
+        answer: &mut Memory<'_>,
         serve: &mut impl FnMut(&Request<'_>, Answer<'_>) -> Answered,
     ) -> Served {
         // What a client sent before it ended is served all the same; nobody
         // reads the answers.
         let is_gone = client.channel.is_hung_up();
-        if !is_gone && !client.channel.has_room(size_of_val(answer)) {
+        if !is_gone && !client.channel.has_room(answer.size()) {
             return Served::Nothing;
         }
         let message = match client.channel.try_receive() {
@@ -217,17 +221,36 @@ impl Listener {
             return Served::Call;
         }
         let objects = Some(&mut client.objects);
-        let answered = self.answer(incoming, id as u32, objects, answer, serve);
+        let answered = self.answer(
+            incoming,
+            Some(id as u32),
+            objects,
+            answer,
+            answer.words.len(),
+            serve,
+        );
 
-        let gives = answered.gives.as_slice();
-        let body = as_bytes(&answer[..answered.len]);
-        // There is room, so this doesn't wait.
-        let sent = client.channel.send_with(KIND, id, body, gives);
-        self.delete_moved(&answered);
-        match sent {
+        match self.send(client, answer, answered) {
             Err(_) if !is_gone => Served::Ended,
             _ => Served::Call,
         }
+    }
+
+    /// Put `answered`, which is in `answer`, into a client's ring. There is room,
+    /// so this doesn't wait.
+    fn send(
+        &self,
+        client: &mut ClientChannel<'_>,
+        answer: &Memory<'_>,
+        answered: Answered,
+    ) -> Result<(), sap_channel::Error> {
+        let id = u64::from(answered.question);
+        let body = as_bytes(&answer.words[..answered.len]);
+        let sent = client
+            .channel
+            .send_with(KIND, id, body, answer.gives.as_slice());
+        self.delete_moved(answer);
+        sent
     }
 
     /// Serve a call that came through the kernel: what to reply.
@@ -236,7 +259,7 @@ impl Listener {
         call: Call<'_>,
         clients: &mut [Option<ClientChannel<'b>>],
         channels: &mut impl Channels<'b>,
-        answer: &mut [u64],
+        answer: &mut Memory<'_>,
         serve: &mut impl FnMut(&Request<'_>, Answer<'_>) -> Answered,
     ) -> ToReply {
         // What the client sent through its channel comes first, but no more
@@ -254,7 +277,7 @@ impl Listener {
                     break;
                 }
             }
-            let len = size_of_val(answer);
+            let len = answer.size();
             is_drained = client.as_ref().is_none_or(|c| c.channel.has_room(len));
             has_channel = client.is_some();
         }
@@ -278,45 +301,68 @@ impl Listener {
             }
             label::MESSAGE if !is_drained => ToReply::empty(label::BUSY),
             other => {
-                let client = place.and_then(|place| clients[place].as_mut());
+                let mut client = place.and_then(|place| clients[place].as_mut());
                 let incoming = Incoming {
                     words: call.words,
                     received: call.arrived.received(),
                     object: client.as_ref().map_or(Some(call.badge), |c| c.object),
                 };
                 let incoming = (other == label::MESSAGE).then_some(incoming);
-                let question = incoming.as_ref().and_then(Incoming::question);
-                let objects = client.map(|client| &mut client.objects);
-                // What the kernel's REPLY takes.
-                let answer = &mut answer[..MAX_MESSAGE_LENGTH];
-                let question = question.unwrap_or(0);
+
+                // What the kernel's REPLY takes, or, with a channel, its ring:
+                // as it is drained, there is room for any answer.
+                let longest = match client {
+                    Some(_) => answer.words.len(),
+                    None => MAX_MESSAGE_LENGTH,
+                };
+                let objects = client.as_deref_mut().map(|client| &mut client.objects);
+                let answered = self.answer(incoming, None, objects, answer, longest, serve);
+                if let Some(client) = client
+                    && answered.len > MAX_MESSAGE_LENGTH
+                {
+                    return ToReply::empty(match self.send(client, answer, answered) {
+                        Ok(()) => label::IN_RING,
+                        Err(_) => label::NO_CHANNEL,
+                    });
+                }
                 ToReply {
                     label: label::MESSAGE,
-                    answered: Some(self.answer(incoming, question, objects, answer, serve)),
+                    answered: Some(answered),
                     arrived: call.arrived,
                 }
             }
         }
     }
 
-    /// The answer to `question`, asked by the call in `incoming`, if that is
-    /// one: what `serve` makes of it, on a connection with `objects` or none.
+    /// The answer to the call in `incoming`, if that is one, on a connection with
+    /// `objects` or none: what `serve` makes of it, written into `memory`, of
+    /// `longest` words at most. The question it answers is `question`, or what
+    /// the call says.
     fn answer(
         &self,
         incoming: Option<Incoming<'_>>,
-        question: u32,
+        question: Option<u32>,
         mut objects: Option<&mut Objects<'_>>,
-        answer: &mut [u64],
+        memory: &mut Memory<'_>,
+        longest: usize,
         serve: &mut impl FnMut(&Request<'_>, Answer<'_>) -> Answered,
     ) -> Answered {
         let endpoint = self.endpoint;
         let hosting = Hosting::new(endpoint, self.space, self.outgoing, objects.as_deref());
-        let answer = Answer::new(answer, question, hosting);
-        let Some(incoming) = incoming else {
-            return answer.exception(&Exception::failed("not a call the server can take"));
-        };
-        let Some(mut request) = Request::read(incoming.words, incoming.received) else {
-            return answer.exception(&Exception::failed("not a call"));
+        let object = incoming.as_ref().and_then(|incoming| incoming.object);
+        let request = incoming.map(|incoming| Request::read(incoming.words, incoming.received));
+
+        let asked = request.as_ref().and_then(Option::as_ref);
+        let question = question.or(asked.map(Request::question)).unwrap_or(0);
+        let words = &mut memory.words[..longest];
+        let answer = Answer::new(words, &mut memory.gives, question, hosting);
+        let mut request = match request {
+            Some(Some(request)) => request,
+            Some(None) => return answer.exception(&Exception::failed("not a call")),
+            None => {
+                let reason = "not a call the server can take";
+                return answer.exception(&Exception::failed(reason));
+            }
         };
 
         let is_on_connection = request.target == TARGET && request.method.interface == INTERFACE;
@@ -330,7 +376,7 @@ impl Listener {
         }
 
         let badge = match request.target {
-            TARGET => incoming.object,
+            TARGET => object,
             number => {
                 let objects = objects.as_deref();
                 objects.and_then(|objects| objects.badge(number, endpoint))
@@ -340,6 +386,7 @@ impl Listener {
             return answer.exception(&Exception::failed("not an object of the connection's"));
         };
         request.badge = badge;
+        request.room = longest - RETURN_WORDS;
         request.host = Some(Host {
             endpoint,
             space: self.space,
@@ -349,7 +396,7 @@ impl Listener {
         drop(request);
 
         if let Some(objects) = objects {
-            for (number, badge) in answered.gives.numbered() {
+            for (number, badge) in memory.gives.numbered() {
                 objects.give(number, badge);
             }
         }
@@ -361,17 +408,17 @@ impl Listener {
     fn reply_and_receive(
         &self,
         reply: ToReply,
-        answer: &mut [u64],
+        answer: &mut Memory<'_>,
         words: &mut [u64],
     ) -> Result<endpoint::Received, Error> {
-        if !reply.has_gives() {
+        if reply.answered.is_none() || answer.gives.as_slice().is_empty() {
             let len = reply.len();
             drop(reply.arrived);
             return endpoint::reply_recv(
                 self.endpoint,
                 self.reply,
                 reply.label,
-                &as_kernel_words(answer)[..len],
+                &as_kernel_words(answer.words)[..len],
                 &[],
                 as_kernel_words(words),
             );
@@ -381,13 +428,15 @@ impl Listener {
     }
 
     /// Reply to the last call, whose answer is in `answer`.
-    fn reply(&self, reply: ToReply, answer: &mut [u64]) {
-        let words = &as_kernel_words(answer)[..reply.len()];
-        let answered = reply.answered.as_ref();
-        let gives = answered.map_or(&[][..], |answered| answered.gives.as_slice());
+    fn reply(&self, reply: ToReply, answer: &mut Memory<'_>) {
+        let words = &as_kernel_words(answer.words)[..reply.len()];
+        let gives = match reply.answered {
+            Some(_) => answer.gives.as_slice(),
+            None => &[],
+        };
         let _ = endpoint::reply(self.reply, reply.label, words, gives);
-        if let Some(answered) = answered {
-            self.delete_moved(answered);
+        if reply.answered.is_some() {
+            self.delete_moved(answer);
         }
         // Only now, since the answer may give what arrived with the call.
         drop(reply.arrived);
@@ -395,10 +444,25 @@ impl Listener {
 
     /// Delete the capabilities an answer should have moved and couldn't: the
     /// client had no room for them.
-    fn delete_moved(&self, answered: &Answered) {
-        for give in answered.gives.as_slice().iter().filter(|give| give.moved) {
+    fn delete_moved(&self, answer: &Memory<'_>) {
+        let gives = answer.gives.as_slice().iter();
+        for give in gives.filter(|give| give.moved) {
             let _ = SlotRef::new(self.space, give.cptr).delete();
         }
+    }
+}
+
+/// Where the answer being given is: its message, and the capabilities to send
+/// with it. The next one is written over it.
+struct Memory<'a> {
+    words: &'a mut [u64],
+    gives: Gives,
+}
+
+impl Memory<'_> {
+    /// The longest answer, in bytes.
+    fn size(&self) -> usize {
+        size_of_val(self.words)
     }
 }
 
@@ -408,13 +472,6 @@ struct Incoming<'m> {
     received: Received,
     /// The badge of the object that number 0 is, if it is one.
     object: Option<usize>,
-}
-
-impl Incoming<'_> {
-    fn question(&self) -> Option<u32> {
-        let request = Request::read(self.words, self.received)?;
-        Some(request.question())
-    }
 }
 
 /// A message received on the endpoint.
@@ -444,11 +501,6 @@ impl ToReply {
     }
 
     fn len(&self) -> usize {
-        self.answered.as_ref().map_or(0, |answered| answered.len)
-    }
-
-    fn has_gives(&self) -> bool {
-        let answered = self.answered.as_ref();
-        answered.is_some_and(|answered| !answered.gives.as_slice().is_empty())
+        self.answered.map_or(0, |answered| answered.len)
     }
 }

@@ -4,7 +4,8 @@
 //! A call goes into the ring, and so does its answer, matched by the number
 //! of its question. If the caller waits for the answer anyway, the kernel's
 //! CALL is worth it: a short call goes in the CALL itself, and for a longer
-//! one an empty CALL lets the server run on the caller's time. The server
+//! one an empty CALL lets the server run on the caller's time. An answer too
+//! long for the REPLY to a short call is in the ring too. The server
 //! takes what is in the ring before a call that came in a CALL, so calls are
 //! served in the order they were made, whichever way each went.
 
@@ -156,7 +157,7 @@ impl<'b> Connection<'b> {
     pub fn release(&mut self, object: Import) -> Result<(), Error> {
         let mut words = [0; RELEASE_WORDS];
         let len = message::write_release(&mut words, object.0);
-        self.send(0, &words[..len], &Gives::new(0, None))
+        self.send(0, &words[..len], &[])
     }
 
     /// The object `.0`, to call it on this connection.
@@ -186,14 +187,13 @@ impl<'b> Connection<'b> {
 
     /// Send the call in `words` through the ring, keeping the answers that
     /// arrive meanwhile.
-    fn send(&mut self, question: u32, words: &[u64], gives: &Gives) -> Result<(), Error> {
+    fn send(&mut self, question: u32, words: &[u64], gives: &[Give]) -> Result<(), Error> {
         let Connection {
             channel,
             stash,
             open,
             ..
         } = self;
-        let gives = gives.as_slice();
         let id = u64::from(question);
         channel.send_receiving(KIND, id, as_bytes(words), gives, |message| {
             keep(open, stash, message);
@@ -296,17 +296,18 @@ impl Connection<'_> {
         build: impl FnOnce(P::Builder<'_>, &mut Gives),
     ) -> Result<Reply<'m, R>, Error> {
         let question = self.number();
-        let (len, gives) = message::write_call::<P>(words, question, target, method, build);
+        let mut gives = Gives::new();
+        let len = message::write_call::<P>(words, &mut gives, question, target, method, build);
+        let gives = gives.as_slice();
         if self.server.capability == 0 {
-            self.send(question, &words[..len], &gives)?;
+            self.send(question, &words[..len], gives)?;
             return self.answer(question, words);
         }
 
         // In the CALL itself, unless capabilities go along: the kernel would
         // move them even if the server doesn't take the call.
-        let none = Gives::new(0, None);
-        if len <= MAX_MESSAGE_LENGTH && gives.as_slice().is_empty() {
-            let reply = direct::ask(&self.server, label::MESSAGE, words, len, &none)?;
+        if len <= MAX_MESSAGE_LENGTH && gives.is_empty() {
+            let reply = direct::ask(&self.server, label::MESSAGE, words, len, &[])?;
             match reply.label {
                 label::MESSAGE => return Reply::read(&words[..reply.len], question, reply.arrived),
                 label::IN_RING => return self.answer(question, words),
@@ -316,8 +317,8 @@ impl Connection<'_> {
             }
         }
 
-        self.send(question, &words[..len], &gives)?;
-        let reply = direct::ask(&self.server, label::IN_RING, words, 0, &none)?;
+        self.send(question, &words[..len], gives)?;
+        let reply = direct::ask(&self.server, label::IN_RING, words, 0, &[])?;
         match reply.label {
             label::IN_RING => self.answer(question, words),
             // The server is another process than the one that had the channel.
@@ -339,7 +340,8 @@ impl Connection<'_> {
         let free = self.open.iter().position(Option::is_none);
         let free = free.ok_or(Error::TooManyOpen)?;
         let number = self.number();
-        let (len, gives) = message::write_call::<P>(words, number, target, method, build);
+        let mut gives = Gives::new();
+        let len = message::write_call::<P>(words, &mut gives, number, target, method, build);
 
         // Open before it is sent: its answer may arrive while the end of it
         // still waits for room.
@@ -347,7 +349,7 @@ impl Connection<'_> {
             question: number,
             answer: None,
         });
-        if let Err(error) = self.send(number, &words[..len], &gives) {
+        if let Err(error) = self.send(number, &words[..len], gives.as_slice()) {
             self.open[free] = None;
             return Err(error);
         }

@@ -17,6 +17,7 @@ use sap_sys::cnode::SlotRef;
 
 use crate::connection::Import;
 use crate::exception::Exception;
+use crate::few::Few;
 use crate::objects::{Hosting, Objects};
 use crate::opaque;
 use crate::rpc_capnp::{cap_descriptor, payload};
@@ -298,16 +299,17 @@ impl From<&Import> for Sent {
 }
 
 /// The capabilities to send with a message, noted as its fields are written.
+///
+/// Whoever sends messages has one for all of them, as with the messages' memory,
+/// and only lends it: it is large, and copies of it cost more than the rest of a
+/// short call.
 pub struct Gives {
     /// Where the message being written starts.
     start: usize,
-    sent: [Sent; MAX_CAPABILITIES],
-    /// The word of the message whose field each is.
-    fields: [usize; MAX_CAPABILITIES],
-    count: usize,
+    /// What each capability field is to have, by the word of the message it is.
+    fields: Few<(usize, Sent), MAX_CAPABILITIES>,
     /// Those the kernel moves beside the message, once it is written.
-    gives: [Give; MAX_CAPABILITIES],
-    gives_count: usize,
+    gives: Few<Give, MAX_CAPABILITIES>,
     /// For an answer: where the server's own objects come from.
     hosting: Option<Hosting>,
     /// The value of unknown type in the message, if it has one: the word of its
@@ -316,17 +318,24 @@ pub struct Gives {
 }
 
 impl Gives {
-    pub(crate) fn new(start: usize, hosting: Option<Hosting>) -> Self {
+    pub(crate) const fn new() -> Self {
         Gives {
-            start,
-            sent: [Give::copy(0).into(); MAX_CAPABILITIES],
-            fields: [0; MAX_CAPABILITIES],
-            count: 0,
-            gives: [Give::copy(0); MAX_CAPABILITIES],
-            gives_count: 0,
-            hosting,
+            start: 0,
+            fields: Few::new(),
+            gives: Few::new(),
+            hosting: None,
             opaque: None,
         }
+    }
+
+    /// Begin a message in the memory at address `start`: nothing to send yet. An
+    /// answer has its server's `hosting`.
+    pub(crate) fn begin(&mut self, start: usize, hosting: Option<Hosting>) {
+        self.start = start;
+        self.fields.clear();
+        self.gives.clear();
+        self.hosting = hosting;
+        self.opaque = None;
     }
 
     /// Put `sent` into pointer field `field` of `of`, a struct of the message
@@ -344,14 +353,15 @@ impl Gives {
     /// Put `sent` at word `word` of the message.
     fn set_word(&mut self, word: usize, sent: Sent) {
         // A field set again.
-        if let Some(i) = self.fields[..self.count].iter().position(|&f| f == word) {
-            self.sent[i] = sent;
+        let mut fields = self.fields.as_mut_slice().iter_mut();
+        if let Some(field) = fields.find(|field| field.0 == word) {
+            field.1 = sent;
             return;
         }
-        assert!(self.count < MAX_CAPABILITIES, "rpc: too many capabilities");
-        self.fields[self.count] = word;
-        self.sent[self.count] = sent;
-        self.count += 1;
+
+        let count = self.fields.as_slice().len();
+        assert!(count < MAX_CAPABILITIES, "rpc: too many capabilities");
+        self.fields.push((word, sent));
     }
 
     /// Make pointer field `field` of `of`, a struct of the message being written,
@@ -377,13 +387,13 @@ impl Gives {
 
     /// What to send beside the message, in order.
     pub fn as_slice(&self) -> &[Give] {
-        &self.gives[..self.gives_count]
+        self.gives.as_slice()
     }
 
     /// The numbers the message gives, each with its object's badge.
     pub(crate) fn numbered(&self) -> impl Iterator<Item = (u32, usize)> {
-        let sent = self.sent[..self.count].iter();
-        sent.filter_map(|sent| match sent.0 {
+        let fields = self.fields.as_slice().iter();
+        fields.filter_map(|(_, sent)| match sent.0 {
             What::Given { number, badge } => Some((number, badge)),
             _ => None,
         })
@@ -392,13 +402,22 @@ impl Gives {
     /// Write the message's table into `payload`. Fails if a capability to one of
     /// the server's objects can't be made.
     pub(crate) fn describe(&mut self, payload: &mut payload::Builder) -> Result<(), Exception> {
-        if self.count == 0 {
+        let Gives {
+            fields,
+            gives,
+            hosting,
+            ..
+        } = self;
+        let fields = fields.as_mut_slice();
+        if fields.is_empty() {
             return Ok(());
         }
-        let mut table = payload.reborrow().init_cap_table(self.count as u32);
-        for i in 0..self.count {
+
+        let mut table = payload.reborrow().init_cap_table(fields.len() as u32);
+        for (i, (_, sent)) in fields.iter_mut().enumerate() {
             let mut descriptor = table.reborrow().get(i as u32);
-            let give = match self.sent[i].0 {
+            let place = gives.as_slice().len();
+            let give = match sent.0 {
                 What::Capability(give) => give,
                 What::Import(number) => {
                     descriptor.set_receiver_hosted(number);
@@ -409,39 +428,39 @@ impl Gives {
                     continue;
                 }
                 What::Object(badge) => {
-                    if let Some(number) = self.hosting.as_mut().and_then(Hosting::number) {
-                        self.sent[i] = Sent(What::Given { number, badge });
+                    if let Some(number) = hosting.as_mut().and_then(Hosting::number) {
+                        *sent = Sent(What::Given { number, badge });
                         descriptor.set_sender_hosted(number);
                         continue;
                     }
-                    self.mint(badge)?
+                    mint(hosting, place, badge)?
                 }
-                What::Minted(badge) => self.mint(badge)?,
+                What::Minted(badge) => mint(hosting, place, badge)?,
             };
 
             descriptor.set_none(());
-            descriptor.set_attached_fd(self.gives_count as u8);
-            self.gives[self.gives_count] = give;
-            self.gives_count += 1;
+            descriptor.set_attached_fd(place as u8);
+            gives.push(give);
         }
         Ok(())
-    }
-
-    /// A capability to the server's object with `badge`, to be moved.
-    fn mint(&self, badge: usize) -> Result<Give, Exception> {
-        let hosting = self.hosting.as_ref();
-        let hosting = hosting.expect("rpc: only an answer gives objects");
-        Ok(Give::moved(hosting.mint(self.gives_count, badge)?))
     }
 
     /// Write the fields into the finished message `words`: the builder has no
     /// way to.
     pub(crate) fn write_fields(&self, words: &mut [u64]) {
-        for (i, &field) in self.fields[..self.count].iter().enumerate() {
+        for (i, &(field, _)) in self.fields.as_slice().iter().enumerate() {
             words[field] = (CAPABILITY | (i as u64) << 32).to_le();
         }
         if let Some((field, start)) = self.opaque {
             words[field] = opaque::moved_root(words[start], start, field);
         }
     }
+}
+
+/// A capability to the server's object with `badge`, to be moved as the message's
+/// number `place`.
+fn mint(hosting: &Option<Hosting>, place: usize, badge: usize) -> Result<Give, Exception> {
+    let hosting = hosting.as_ref();
+    let hosting = hosting.expect("rpc: only an answer gives objects");
+    Ok(Give::moved(hosting.mint(place, badge)?))
 }

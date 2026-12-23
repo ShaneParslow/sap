@@ -71,21 +71,23 @@ unsafe impl Allocator for Segment<'_> {
     }
 }
 
-/// Write a message into `words` with `write`: its length in words, and the
-/// capabilities to send with it. An answer has its server's `hosting`.
+/// Write a message into `words` with `write`: its length in words. The
+/// capabilities to send with it are in `gives` afterwards. An answer has its
+/// server's `hosting`.
 fn write(
     words: &mut [u64],
+    gives: &mut Gives,
     hosting: Option<Hosting>,
     write: impl FnOnce(message::Builder<'_>, &mut Gives) -> Result<(), Exception>,
-) -> Result<(usize, Gives), Exception> {
-    let mut gives = Gives::new(words.as_ptr().addr(), hosting);
+) -> Result<usize, Exception> {
+    gives.begin(words.as_ptr().addr(), hosting);
     let mut builder = Builder::new(Segment { words: &mut *words });
-    write(builder.init_root(), &mut gives)?;
+    write(builder.init_root(), gives)?;
     let len = builder.get_segments_for_output()[0].len() / size_of::<u64>();
     drop(builder);
 
     gives.write_fields(words);
-    Ok((len, gives))
+    Ok(len)
 }
 
 /// Write the params or results `build` writes, and their capabilities.
@@ -99,15 +101,17 @@ fn write_payload<T: Owned>(
     gives.describe(&mut payload)
 }
 
-/// Write a call into `words`: its length, and the capabilities to send.
+/// Write a call into `words`: its length. The capabilities to send with it are
+/// in `gives` afterwards.
 pub(crate) fn write_call<P: Owned>(
     words: &mut [u64],
+    gives: &mut Gives,
     question: u32,
     target: u32,
     method: Method,
     build: impl FnOnce(P::Builder<'_>, &mut Gives),
-) -> (usize, Gives) {
-    let written = write(words, None, |message, gives| {
+) -> usize {
+    let written = write(words, gives, None, |message, gives| {
         let mut call = message.init_call();
         call.set_question_id(question);
         call.reborrow().init_target().set_imported_cap(target);
@@ -120,7 +124,7 @@ pub(crate) fn write_call<P: Owned>(
         })
     });
     match written {
-        Ok(written) => written,
+        Ok(len) => len,
         Err(_) => unreachable!("nothing above fails"),
     }
 }
@@ -128,14 +132,14 @@ pub(crate) fn write_call<P: Owned>(
 /// Write into `words` that number `number` of the connection isn't used any
 /// more: the message's length.
 pub(crate) fn write_release(words: &mut [u64], number: u32) -> usize {
-    let written = write(words, None, |message, _| {
+    let written = write(words, &mut Gives::new(), None, |message, _| {
         let mut release = message.init_release();
         release.set_id(number);
         release.set_reference_count(1);
         Ok(())
     });
     match written {
-        Ok((len, _)) => len,
+        Ok(len) => len,
         Err(_) => unreachable!("nothing above fails"),
     }
 }
@@ -181,6 +185,10 @@ pub struct Request<'m> {
     /// server gave the capability to it.
     pub badge: usize,
     pub method: Method,
+    /// How many words its results may take, with `CAPABILITY_WORDS` more per
+    /// capability: a call by the kernel can't be answered at the length that one
+    /// on a channel can.
+    pub room: usize,
     /// Which object of the connection it is on, by number.
     pub(crate) target: u32,
     /// The server's, once it is known what the call is on.
@@ -208,6 +216,7 @@ impl<'m> Request<'m> {
         Some(Request {
             badge: 0,
             method,
+            room: 0,
             target,
             host: None,
             question: call.get_question_id(),
@@ -265,22 +274,31 @@ fn call_in<'a>(reader: &'a Reader<Words<'_>>) -> Result<call::Reader<'a>, capnp:
 /// Where the answer to a call goes.
 pub struct Answer<'m> {
     words: &'m mut [u64],
+    gives: &'m mut Gives,
     question: u32,
     hosting: Hosting,
 }
 
-/// An answer, written.
+/// An answer, written: where its `Answer` said, with the capabilities to send.
+#[derive(Clone, Copy)]
 pub struct Answered {
     /// Its length in words.
     pub(crate) len: usize,
-    pub(crate) gives: Gives,
+    pub(crate) question: u32,
 }
 
 impl<'m> Answer<'m> {
-    /// An answer to `question`, to be written into `words`.
-    pub(crate) fn new(words: &'m mut [u64], question: u32, hosting: Hosting) -> Self {
+    /// An answer to `question`, to be written into `words`, and what it sends into
+    /// `gives`.
+    pub(crate) fn new(
+        words: &'m mut [u64],
+        gives: &'m mut Gives,
+        question: u32,
+        hosting: Hosting,
+    ) -> Self {
         Answer {
             words,
+            gives,
             question,
             hosting,
         }
@@ -296,27 +314,29 @@ impl<'m> Answer<'m> {
     ) -> Answered {
         let Answer {
             words,
+            gives,
             question,
             hosting,
         } = self;
-        let written = write(words, Some(hosting), |message, gives| {
+        let written = write(words, gives, Some(hosting), |message, gives| {
             let answer = begin(message, question);
             write_payload::<R>(answer.init_results(), gives, build)
         });
         match written {
-            Ok((len, gives)) => Answered { len, gives },
-            Err(exception) => Answer::new(words, question, hosting).exception(&exception),
+            Ok(len) => Answered { len, question },
+            Err(exception) => Answer::new(words, gives, question, hosting).exception(&exception),
         }
     }
 
     /// Answer that the call failed.
     pub fn exception(self, exception: &Exception) -> Answered {
-        let written = write(self.words, None, |message, _| {
-            exception.write(begin(message, self.question).init_exception());
+        let question = self.question;
+        let written = write(self.words, self.gives, None, |message, _| {
+            exception.write(begin(message, question).init_exception());
             Ok(())
         });
         match written {
-            Ok((len, gives)) => Answered { len, gives },
+            Ok(len) => Answered { len, question },
             Err(_) => unreachable!("nothing above fails"),
         }
     }

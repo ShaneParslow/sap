@@ -27,8 +27,8 @@ pub(crate) const CAPABILITY: u16 = 1;
 /// capabilities.
 const CLIENT_RIGHTS: usize = rights::WRITE | rights::GRANT | rights::GRANT_REPLY;
 
-/// How many numbers one answer can give: one for each capability field.
-pub(crate) const MAX_NUMBERS: usize = sap_channel::MAX_CAPABILITIES;
+/// How many numbers a connection has at most.
+pub const MAX_OBJECTS: usize = u64::BITS as usize;
 
 /// What a number of a connection is.
 #[derive(Clone, Copy, Debug)]
@@ -39,9 +39,28 @@ pub enum Entry {
     Given(usize),
 }
 
+/// The numbers of a connection that aren't used: number `n` is bit `n - 1`.
+#[derive(Clone, Copy)]
+struct Unused(u64);
+
+impl Unused {
+    fn first(self) -> Option<u32> {
+        (self.0 != 0).then(|| self.0.trailing_zeros() + 1)
+    }
+
+    fn add(&mut self, number: u32) {
+        self.0 |= 1 << (number - 1);
+    }
+
+    fn remove(&mut self, number: u32) {
+        self.0 &= !(1 << (number - 1));
+    }
+}
+
 /// The numbers of one connection: as many as it has entries, from 1.
 pub struct Objects<'b> {
     entries: &'b mut [Option<Entry>],
+    unused: Unused,
     /// The process's root CNode, and in it the slot of number 1's capability, if
     /// it was adopted; those of the others follow.
     space: usize,
@@ -49,12 +68,18 @@ pub struct Objects<'b> {
 }
 
 impl<'b> Objects<'b> {
-    /// None yet, with a number for each of `entries`, and as many empty slots of
-    /// the root CNode `space` from `first`.
+    /// None yet, with a number for each of `entries`, `MAX_OBJECTS` at most, and
+    /// as many empty slots of the root CNode `space` from `first`.
     pub fn new(entries: &'b mut [Option<Entry>], space: usize, first: usize) -> Self {
+        assert!(entries.len() <= MAX_OBJECTS, "rpc: too many numbers");
         entries.fill(None);
+        let mut unused = Unused(0);
+        for number in 1..=entries.len() as u32 {
+            unused.add(number);
+        }
         Objects {
             entries,
+            unused,
             space,
             first,
         }
@@ -85,17 +110,15 @@ impl<'b> Objects<'b> {
         }
     }
 
-    /// Numbers that aren't used, the first `MAX_NUMBERS`.
-    pub(crate) fn unused(&self) -> impl Iterator<Item = u32> {
-        let entries = self.entries.iter().zip(1..);
-        entries
-            .filter_map(|(entry, number)| entry.is_none().then_some(number))
-            .take(MAX_NUMBERS)
+    /// `number`, one that wasn't used, is now what `entry` says.
+    fn set(&mut self, number: u32, entry: Entry) {
+        self.unused.remove(number);
+        self.entries[number as usize - 1] = Some(entry);
     }
 
     /// `number`, one that wasn't used, is now the object with `badge`.
     pub(crate) fn give(&mut self, number: u32, badge: usize) {
-        self.entries[number as usize - 1] = Some(Entry::Given(badge));
+        self.set(number, Entry::Given(badge));
     }
 
     /// The client doesn't use `number` any more.
@@ -106,6 +129,7 @@ impl<'b> Objects<'b> {
         let index = (number as usize).checked_sub(1);
         if let Some(entry) = index.and_then(|index| self.entries.get_mut(index)) {
             *entry = None;
+            self.unused.add(number);
         }
     }
 
@@ -167,12 +191,12 @@ impl<'b> Objects<'b> {
             return Err(Exception::failed("a capability that can't pass others"));
         }
 
-        let number = self.unused().next();
+        let number = self.unused.first();
         let number =
             number.ok_or_else(|| Exception::new(Kind::Overloaded, "too many objects in use"))?;
         let kept = self.slot(number).move_from(arrived);
         kept.map_err(|_| Exception::failed("couldn't keep the capability"))?;
-        self.entries[number as usize - 1] = Some(Entry::Adopted);
+        self.set(number, Entry::Adopted);
         Ok(number)
     }
 }
@@ -186,9 +210,8 @@ pub(crate) struct Hosting {
     pub endpoint: usize,
     pub space: usize,
     pub outgoing: usize,
-    /// Numbers that may be given, the last `count`.
-    numbers: [u32; MAX_NUMBERS],
-    count: usize,
+    /// Numbers that may be given.
+    numbers: Unused,
 }
 
 impl Hosting {
@@ -199,24 +222,18 @@ impl Hosting {
         outgoing: usize,
         objects: Option<&Objects<'_>>,
     ) -> Self {
-        let mut hosting = Hosting {
+        Hosting {
             endpoint,
             space,
             outgoing,
-            numbers: [0; MAX_NUMBERS],
-            count: 0,
-        };
-        for number in objects.iter().flat_map(|objects| objects.unused()) {
-            hosting.count += 1;
-            hosting.numbers[MAX_NUMBERS - hosting.count] = number;
+            numbers: objects.map_or(Unused(0), |objects| objects.unused),
         }
-        hosting
     }
 
     /// One of the numbers that may be given, which then no longer may.
     pub fn number(&mut self) -> Option<u32> {
-        let number = *self.numbers[MAX_NUMBERS - self.count..].first()?;
-        self.count -= 1;
+        let number = self.numbers.first()?;
+        self.numbers.remove(number);
         Some(number)
     }
 

@@ -5,7 +5,7 @@
 
 use capnp::traits::Owned;
 use sap_sys::cnode::SlotRef;
-use sap_sys::endpoint;
+use sap_sys::endpoint::{self, Give};
 
 use crate::capabilities::{Arrived, Window};
 use crate::message::{self, Method, Reply};
@@ -71,8 +71,9 @@ impl Caller for Object {
         words: &'m mut [u64],
         build: impl FnOnce(P::Builder<'_>, &mut Gives),
     ) -> Result<Reply<'m, R>, Error> {
-        let (len, gives) = message::write_call::<P>(words, QUESTION, TARGET, method, build);
-        let reply = ask(self, label::MESSAGE, words, len, &gives)?;
+        let mut gives = Gives::new();
+        let len = message::write_call::<P>(words, &mut gives, QUESTION, TARGET, method, build);
+        let reply = ask(self, label::MESSAGE, words, len, gives.as_slice())?;
         if reply.label != label::MESSAGE {
             return Err(Error::Kernel(sap_sys::sys::Error(reply.label)));
         }
@@ -94,19 +95,14 @@ pub(crate) fn ask(
     label: usize,
     words: &mut [u64],
     len: usize,
-    gives: &Gives,
+    gives: &[Give],
 ) -> Result<Answer, Error> {
     // The thread's window is the program's own; this call only borrows it.
     let window = object.window;
     let (programs, count) = endpoint::receive_window();
     endpoint::set_receive_window(SlotRef::new(window.space, window.first), window.count);
-    let answer = endpoint::call_in_place(
-        object.capability,
-        label,
-        as_kernel_words(words),
-        len,
-        gives.as_slice(),
-    );
+    let answer =
+        endpoint::call_in_place(object.capability, label, as_kernel_words(words), len, gives);
     endpoint::set_receive_window(programs, count);
 
     let info = answer.map_err(Error::Kernel)?.info;
