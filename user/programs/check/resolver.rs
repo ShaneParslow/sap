@@ -66,6 +66,9 @@ enum Service<'a> {
     Nothing,
     /// The capability passed to the composition with this index.
     Passed(u32),
+    /// The same, and it again for an import that `probe` doesn't have: with `true`,
+    /// only if it is declared.
+    PassedTwice(u32, bool),
     /// The export `service` of this component.
     ExportOf(&'a str),
 }
@@ -87,11 +90,20 @@ fn resolve_probe(info: &Env, compositions: usize, service: Service, with_server:
     probe.set_program("probe");
     probe.set_on_end(OnEnd::EndComposition);
     if !matches!(service, Service::Nothing) {
-        let mut route = probe.init_routes(1).get(0);
+        let is_twice = matches!(service, Service::PassedTwice(..));
+        let mut routes = probe.init_routes(1 + u32::from(is_twice));
+        let mut route = routes.reborrow().get(0);
         route.set_field("service");
         match service {
             Service::Nothing => {}
             Service::Passed(index) => route.set_passed(index),
+            Service::PassedTwice(index, if_declared) => {
+                route.set_passed(index);
+                let mut second = routes.get(1);
+                second.set_field("nothing");
+                second.set_passed(index);
+                second.set_if_declared(if_declared);
+            }
             Service::ExportOf(component) => {
                 let mut export = route.init_export();
                 export.set_component(component);
@@ -130,16 +142,18 @@ pub fn check_arguments(info: &Env) {
 
     // The service check passes: it has answered one call more than check
     // made, and probe exits with that count.
-    let answered = count(info.restartable).expect("count");
-    let (compositions, handle) = compose(info, &[info.restartable]).expect("compose");
-    let status = resolve_probe(info, compositions, Service::Passed(0), false);
-    assert_eq!(status, Status::Ok as usize, "an argument passed");
-    assert_eq!(enact(compositions), 0, "enact");
-    assert_eq!(
-        wait(handle),
-        Ok(Ended::Exited(answered + 1)),
-        "probe called the service passed to it"
-    );
+    for service in [Service::Passed(0), Service::PassedTwice(0, true)] {
+        let answered = count(info.restartable).expect("count");
+        let (compositions, handle) = compose(info, &[info.restartable]).expect("compose");
+        let status = resolve_probe(info, compositions, service, false);
+        assert_eq!(status, Status::Ok as usize, "an argument passed");
+        assert_eq!(enact(compositions), 0, "enact");
+        assert_eq!(
+            wait(handle),
+            Ok(Ended::Exited(answered + 1)),
+            "probe called the service passed to it"
+        );
+    }
 
     // Another component's export: a fresh service, which answers its first
     // call.
@@ -155,10 +169,11 @@ pub fn check_arguments(info: &Env) {
     assert_eq!(used(), before, "the memory comes back");
 
     // Refusals: left out, though a component of the request serves its
-    // interface; and a capability nobody passed.
+    // interface; a capability nobody passed; and an argument it doesn't have.
     let refusals = [
         (Service::Nothing, true, Status::BadRequest),
         (Service::Passed(0), false, Status::Refused),
+        (Service::PassedTwice(0, false), false, Status::BadRequest),
     ];
     for (service, with_server, expected) in refusals {
         let (compositions, handle) = compose(info, &[]).expect("compose");

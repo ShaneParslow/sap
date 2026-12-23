@@ -5,7 +5,8 @@
 //! Its state (`tally.capnp`) is in the storage account it gets as an argument.
 //! The count isn't in the account's root but in a ref of its own, so that a
 //! second run only finds it through a capability that the first one stored.
-//! Each run also makes a ref that it doesn't store, for its launcher to free.
+//! Each run also makes a ref that it doesn't store, for its launcher to free, and
+//! puts something in its temporary account, which it must be the first to use.
 
 #![no_std]
 #![no_main]
@@ -47,6 +48,7 @@ struct Slots {
     arriving: usize,
     root: usize,
     count: usize,
+    temporary_root: usize,
 }
 
 impl Slots {
@@ -88,8 +90,13 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
         arriving: first,
         root: first + 1,
         count: first + 2,
+        temporary_root: first + 3,
     };
-    match count_run(&slots, account) {
+    let temporary = import(bootstrap.get_temporary());
+    match count_run(&slots, account).and_then(|runs| {
+        use_temporary(&slots, temporary)?;
+        Ok(runs)
+    }) {
         Ok(runs) => {
             println!("run {runs}");
             sap_rt::exit(if is_quiet { 0 } else { runs as usize })
@@ -141,6 +148,23 @@ fn count_run(slots: &Slots, account: usize) -> Result<u64, Error> {
     Ok(runs)
 }
 
+/// Put a capability to the count into the root of `account`, where nothing is yet.
+fn use_temporary(slots: &Slots, account: usize) -> Result<(), Error> {
+    let mut account = storage_account::Client(slots.object(account));
+    let mut words = [0; MAX_MESSAGE_LENGTH];
+    let reply = account.root(&mut words, |_, _| ())?;
+    let root = slots.temporary_root;
+    keep(reply.get()?.ref_slot(&reply.capabilities()), root);
+    drop(reply);
+
+    // Refused if there is a value.
+    write(slots, root, None, |mut params, gives| {
+        params.set_type(STATE_TYPE);
+        let mut state = params.init_value().init_as::<tally_state::Builder>();
+        state.give_count(gives, Give::copy(slots.count));
+    })
+}
+
 /// Put the capability to the count, if the root has it, into its slot.
 fn find_count(slots: &Slots) -> Result<bool, Error> {
     let mut words = [0; MAX_MESSAGE_LENGTH];
@@ -174,6 +198,6 @@ fn write(
         }
         build(params, gives);
     })?;
-    assert!(reply.get()?.get_written(), "tally: someone else writes");
+    assert!(reply.get()?.get_written(), "tally: another value is there");
     Ok(())
 }

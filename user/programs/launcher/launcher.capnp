@@ -24,6 +24,8 @@ struct LauncherBootstrap $Component.program("launcher")
   resolver @2 :UInt32 $Component.interface("system/resolver.capnp:Resolver");
   # Where it keeps its entries, and what its programs store.
   state @3 :UInt32 $Component.argument("system/store.capnp:StorageAccount");
+  # Where it makes its programs' temporary accounts.
+  temporary @5 :UInt32 $Component.argument("system/store.capnp:StorageAccount");
   # Its programs' log.
   log @4 :UInt32 $Component.interface("system/log.capnp:Log");
 }
@@ -41,4 +43,6 @@ struct Entry {
   # The program's state, a child of the launcher's own account.
   account @2 :Store.StorageAccount;
   before @3 :Store.Ref;
+  # How much the program may store for the time of a run, in bytes.
+  temporary @4 :UInt64;
 }

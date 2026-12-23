@@ -43,7 +43,7 @@ use sap_rt::slots::{self, slot};
 use sap_rt::{account, print, startup, untyped};
 
 use crate::entries::Entries;
-use crate::run::{Ended, Runner};
+use crate::run::{Accounts, Ended, Runner};
 
 /// Where the heap grows.
 const HEAP: core::ops::Range<usize> = 0x08_0000_0000..0x08_4000_0000;
@@ -73,7 +73,10 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let import = |index| startup::import(startup, index).expect("launcher: no such import");
     print::set_log(import(bootstrap.get_log()));
 
-    let entries = Entries::open(import(bootstrap.get_state()));
+    let entries = Entries::open(
+        import(bootstrap.get_state()),
+        import(bootstrap.get_temporary()),
+    );
     let mut service = Service {
         entries: entries.expect("launcher: its state"),
         runner: Runner::new(
@@ -132,7 +135,8 @@ impl launcher::Server for Service {
     ) -> Result<(), Exception> {
         let program = name(params.get_program())?;
         let name = name(params.get_name())?;
-        self.entries.add(name, program, params.get_storage())?;
+        let (storage, temporary) = (params.get_storage(), params.get_temporary());
+        self.entries.add(name, program, storage, temporary)?;
         self.entries.save()
     }
 
@@ -144,9 +148,12 @@ impl launcher::Server for Service {
         _: &mut Gives,
     ) -> Result<(), Exception> {
         let entry = self.entries.find(name(params.get_name())?)?;
-        let ended = self
-            .runner
-            .run(&entry.name, &entry.program, entry.account.number());
+        let temporary = self.entries.temporary_for(&entry)?;
+        let accounts = Accounts {
+            state: entry.account.number(),
+            temporary: temporary.number(),
+        };
+        let ended = self.runner.run(&entry.name, &entry.program, accounts);
         // What it made and didn't keep, however it ended.
         self.entries.collect(&entry)?;
         self.entries.save()?;

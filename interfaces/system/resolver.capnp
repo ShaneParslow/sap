@@ -78,6 +78,9 @@ struct Binding {
     # says what it serves (M6).
     passed @3 :UInt32;
   }
+  # Leave this out if the program has no such import, instead of refusing the
+  # request: for whoever offers a program more than each of them wants.
+  ifDeclared @4 :Bool;
 }
 
 struct Grant {

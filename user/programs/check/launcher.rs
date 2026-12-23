@@ -23,6 +23,10 @@ use crate::store::{Client, is_refused};
 const STATE: u64 = 64 * 1024;
 const STORAGE: u64 = 4096;
 
+/// What programs may use in temporary accounts, and one run of one.
+const ALL_TEMPORARY: u64 = 4096;
+const TEMPORARY: u64 = 1024;
+
 /// Memory for the messages of one call.
 const WORDS: [u64; MAX_MESSAGE_LENGTH] = [0; MAX_MESSAGE_LENGTH];
 
@@ -34,8 +38,9 @@ struct Launcher {
 }
 
 impl Launcher {
-    /// Start one with the storage account in slot `state` as its state.
-    fn start(info: &Env, state: usize) -> Self {
+    /// Start one with the storage account in slot `state` as its state, and the one
+    /// in slot `temporary` for its programs' temporary ones.
+    fn start(info: &Env, state: usize, temporary: usize) -> Self {
         let mut scratch = [0u64; 16];
         let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
         let mut message = Builder::new(&mut allocator);
@@ -45,6 +50,7 @@ impl Launcher {
         bootstrap.set_resolver(2);
         bootstrap.set_state(3);
         bootstrap.set_log(4);
+        bootstrap.set_temporary(5);
         let segments = message.get_segments_for_output();
 
         let component = Component {
@@ -54,13 +60,15 @@ impl Launcher {
                 To::Client("resolver", "resolver"),
                 To::Passed(0),
                 To::Client("log", "log"),
+                To::Passed(1),
             ],
             exports: &["launcher"],
             reservation: 6 << 20,
             stack_pages: 16,
             ..Component::new("launcher", &info.launcher_hash, segments[0])
         };
-        let (handle, export) = start(info, &component, &[state]).expect("start a launcher");
+        let (handle, export) =
+            start(info, &component, &[state, temporary]).expect("start a launcher");
         Launcher { handle, export }
     }
 
@@ -75,12 +83,13 @@ impl Launcher {
         launcher::Client(Object::new(self.export))
     }
 
-    fn add(&self, name: &str, program: &str, storage: u64) -> Result<(), Error> {
+    fn add(&self, name: &str, program: &str, storage: u64, temporary: u64) -> Result<(), Error> {
         let mut words = WORDS;
         let added = self.client().add(&mut words, |mut params, _| {
             params.set_name(name);
             params.set_program(program);
             params.set_storage(storage);
+            params.set_temporary(temporary);
         });
         added.map(drop)
     }
@@ -120,14 +129,23 @@ pub fn check_launcher(info: &Env) {
     let (memory_before, slots_before) = (memory(), slots::in_use());
     let stored_before = store.used(info.store).expect("usage");
     let (state, control) = store.child(info.store, STATE).expect("an account");
+    let temporary_before = store.used(info.temporary).expect("usage");
+    let temporary = store.child(info.temporary, ALL_TEMPORARY);
+    let (temporary, temporary_control) = temporary.expect("a temporary account");
+    let in_temporary = || store.used(&temporary).expect("usage");
+    let no_temporary = in_temporary();
     let stored = || store.used(&state).expect("usage");
 
     // Two entries of one program: each has its own count.
-    let launcher = Launcher::start(info, state.number());
+    let launcher = Launcher::start(info, state.number(), temporary.number());
     let nothing = stored();
-    launcher.add("first", "tally", STORAGE).expect("add");
+    launcher
+        .add("first", "tally", STORAGE, TEMPORARY)
+        .expect("add");
     let one_entry = stored();
-    launcher.add("second", "tally", STORAGE).expect("add");
+    launcher
+        .add("second", "tally", STORAGE, TEMPORARY)
+        .expect("add");
     let run = |launcher: &Launcher, name| launcher.run(name).expect("run");
     assert_eq!(run(&launcher, "first"), Ended::Exited(1), "a first run");
     assert_eq!(
@@ -136,6 +154,8 @@ pub fn check_launcher(info: &Env) {
         "it has kept that"
     );
     assert_eq!(run(&launcher, "second"), Ended::Exited(1), "another entry");
+
+    assert_eq!(in_temporary(), no_temporary, "it goes with the run");
 
     // What a run leaves unused is freed: the third takes no more than two.
     let used = launcher.used("first").expect("usage");
@@ -151,13 +171,18 @@ pub fn check_launcher(info: &Env) {
     let two_entries = stored();
     store.child(&state, STORAGE).expect("an account");
     store.create(&state).expect("a ref");
-    let launcher = Launcher::start(info, state.number());
+    store.child(&temporary, TEMPORARY).expect("an account");
+    let launcher = Launcher::start(info, state.number(), temporary.number());
+    launcher.used("first").expect("usage");
+    assert_eq!(in_temporary(), no_temporary, "what a run left");
     assert_eq!(run(&launcher, "first"), Ended::Exited(4), "a new launcher");
     assert_eq!(run(&launcher, "second"), Ended::Exited(2));
 
     // Entries go, from the end and from between others, with their state.
     assert_eq!(stored(), two_entries, "what was in no entry");
-    launcher.add("third", "tally", STORAGE).expect("add");
+    launcher
+        .add("third", "tally", STORAGE, TEMPORARY)
+        .expect("add");
     launcher
         .remove("second")
         .expect("remove one between others");
@@ -173,7 +198,7 @@ pub fn check_launcher(info: &Env) {
     assert!(stored() < two_entries);
     launcher.remove("first").expect("remove the only one");
     launcher
-        .add("first", "tally", STORAGE)
+        .add("first", "tally", STORAGE, TEMPORARY)
         .expect("add it again");
     assert_eq!(stored(), one_entry);
     assert_eq!(
@@ -186,13 +211,16 @@ pub fn check_launcher(info: &Env) {
 
     launcher.stop();
     store.end(&control).expect("end");
-    drop((state, control));
+    store.end(&temporary_control).expect("end");
+    drop((state, control, temporary, temporary_control));
+    assert_eq!(store.used(info.temporary), Ok(temporary_before));
     assert_eq!(store.used(info.store), Ok(stored_before), "what was stored");
     assert_eq!(memory(), memory_before, "the memory it took");
     assert_eq!(slots::in_use(), slots_before);
     println!(
         "a program started again from its launch entry finds what it kept, also after the \
-         launcher was stopped, and nothing else does; removed entries leave nothing"
+         launcher was stopped, and nothing else does, and an empty temporary account each \
+         time; removed entries leave nothing"
     );
 }
 
@@ -200,16 +228,19 @@ pub fn check_launcher(info: &Env) {
 /// "second".
 fn check_refusals(launcher: &Launcher, stored: impl Fn() -> u64) {
     let before = stored();
-    let twice = launcher.add("first", "tally", STORAGE);
+    let twice = launcher.add("first", "tally", STORAGE, TEMPORARY);
     assert!(is_refused(twice, Kind::Failed), "a name in use");
-    let large = launcher.add("large", "tally", STATE + 1);
+    let large = launcher.add("large", "tally", STATE + 1, 0);
     assert!(
         is_refused(large, Kind::Failed),
         "more than the launcher has"
     );
     let long = "a name that is far too long to be one";
     for name in ["", long] {
-        assert!(is_refused(launcher.add(name, "tally", 0), Kind::Failed));
+        assert!(is_refused(
+            launcher.add(name, "tally", 0, TEMPORARY),
+            Kind::Failed
+        ));
     }
     for unknown in [launcher.run("nobody").map(drop), launcher.remove("nobody")] {
         assert!(is_refused(unknown, Kind::Failed), "no such entry");
@@ -222,12 +253,19 @@ fn check_refusals(launcher: &Launcher, stored: impl Fn() -> u64) {
         ("counter", "counter", STORAGE),
     ];
     for (name, program, storage) in entries {
-        launcher.add(name, program, storage).expect("add");
+        launcher.add(name, program, storage, 0).expect("add");
         let refused = launcher.run(name);
         assert!(is_refused(refused, Kind::Failed), "{program}");
         launcher.remove(name).expect("remove");
     }
-    launcher.add("full", "tally", 0).expect("add");
+    let too_much = ALL_TEMPORARY + 1;
+    launcher
+        .add("greedy", "tally", STORAGE, too_much)
+        .expect("add");
+    let refused = launcher.run("greedy");
+    assert!(is_refused(refused, Kind::Failed), "more than there is");
+    launcher.remove("greedy").expect("remove");
+    launcher.add("full", "tally", 0, TEMPORARY).expect("add");
     let failed = launcher.run("full").expect("run one that fails");
     assert_eq!(failed, Ended::Exited(0), "without any storage");
     launcher.remove("full").expect("remove");
@@ -236,7 +274,7 @@ fn check_refusals(launcher: &Launcher, stored: impl Fn() -> u64) {
     // Until the launcher's own account is full; then those all go.
     let mut made = 0;
     let refused = loop {
-        match launcher.add(&alloc::format!("many{made}"), "tally", STORAGE) {
+        match launcher.add(&alloc::format!("many{made}"), "tally", STORAGE, TEMPORARY) {
             Ok(()) => made += 1,
             Err(refused) => break refused,
         }

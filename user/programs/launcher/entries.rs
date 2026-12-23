@@ -37,6 +37,8 @@ pub struct Entries {
     /// Where capabilities arrive.
     window: Window,
     account: usize,
+    /// The account that programs' temporary ones are made with.
+    temporary: usize,
     root: OwnedSlot,
 }
 
@@ -46,6 +48,8 @@ pub struct Entry {
     pub program: String,
     /// Its program's state.
     pub account: OwnedSlot,
+    /// How much it may store for the time of a run.
+    pub temporary: u64,
     /// The ref of the entry before it.
     before: Option<OwnedSlot>,
 }
@@ -82,8 +86,9 @@ fn keep(arrived: Option<usize>) -> Result<OwnedSlot, Exception> {
 }
 
 impl Entries {
-    /// Those in the storage account in slot `account`.
-    pub fn open(account: usize) -> Result<Self, Exception> {
+    /// Those in the storage account in slot `account`. The one in slot `temporary` is
+    /// for the time programs run.
+    pub fn open(account: usize, temporary: usize) -> Result<Self, Exception> {
         let window = Window {
             space: process_slot::CNODE,
             first: slots::alloc_range(MAX_ARRIVING).expect("launcher: slots"),
@@ -92,6 +97,8 @@ impl Entries {
         let object = |capability| Object { capability, window };
         let mut client = storage_account::Client(object(account));
         client.collect(&mut words(), |_, _| ()).map_err(failed)?;
+        let mut scratch = storage_account::Client(object(temporary));
+        scratch.collect(&mut words(), |_, _| ()).map_err(failed)?;
 
         let mut words = words();
         let reply = client.root(&mut words, |_, _| ()).map_err(failed)?;
@@ -100,6 +107,7 @@ impl Entries {
         Ok(Entries {
             window,
             account,
+            temporary,
             root,
         })
     }
@@ -206,12 +214,19 @@ impl Entries {
         Ok(None)
     }
 
-    /// Add the entry `name` for `program`, which may store `storage` bytes.
-    pub fn add(&self, name: &str, program: &str, storage: u64) -> Result<(), Exception> {
+    /// Add the entry `name` for `program`, which may store `storage` bytes, and
+    /// `temporary` for the time of a run.
+    pub fn add(
+        &self,
+        name: &str,
+        program: &str,
+        storage: u64,
+        temporary: u64,
+    ) -> Result<(), Exception> {
         if self.locate(name)?.is_some() {
             return Err(Exception::failed("an entry with this name exists"));
         }
-        let added = self.link_new(name, program, storage);
+        let added = self.link_new(name, program, storage, temporary);
         if added.is_err() {
             // What it made before it failed.
             self.collect_own()?;
@@ -219,7 +234,13 @@ impl Entries {
         added
     }
 
-    fn link_new(&self, name: &str, program: &str, storage: u64) -> Result<(), Exception> {
+    fn link_new(
+        &self,
+        name: &str,
+        program: &str,
+        storage: u64,
+        temporary: u64,
+    ) -> Result<(), Exception> {
         let mut client = storage_account::Client(self.object(self.account));
         let mut words = words();
         let reply = client.create(&mut words, |_, _| ()).map_err(failed)?;
@@ -227,22 +248,33 @@ impl Entries {
         let holder = keep(results.ref_slot(&reply.capabilities()))?;
         drop(reply);
 
-        // Without its control: what is to end is taken out of the entries.
-        let reply = client.child(&mut words, |mut params, _| params.set_limit(storage));
-        let reply = reply.map_err(failed)?;
-        let results = reply.get().map_err(failed)?;
-        let account = keep(results.account_slot(&reply.capabilities()))?;
-        drop(reply);
-
+        let account = self.child(self.account, storage)?;
         let (before, hash) = self.last()?;
         let entry = Entry {
             name: name.into(),
             program: program.into(),
             account,
+            temporary,
             before,
         };
         self.write_entry(holder.number(), None, &entry)?;
         self.set_last(Some(&holder), hash)
+    }
+
+    /// A new account under `account`, which may use `limit` bytes. Without its
+    /// control: it ends when nothing leads to it and `account` is collected.
+    fn child(&self, account: usize, limit: u64) -> Result<OwnedSlot, Exception> {
+        let mut client = storage_account::Client(self.object(account));
+        let mut words = words();
+        let reply = client.child(&mut words, |mut params, _| params.set_limit(limit));
+        let reply = reply.map_err(failed)?;
+        let results = reply.get().map_err(failed)?;
+        keep(results.account_slot(&reply.capabilities()))
+    }
+
+    /// A temporary account for a run of `entry`'s program.
+    pub fn temporary_for(&self, entry: &Entry) -> Result<OwnedSlot, Exception> {
+        self.child(self.temporary, entry.temporary)
     }
 
     /// Remove the entry `name`, with all that its program stored.
@@ -268,8 +300,10 @@ impl Entries {
         self.collect_account(self.account)
     }
 
-    /// Free what the program of `entry`, which has ended, made and didn't keep.
+    /// Free what the program of `entry`, which has ended, made and didn't keep, and
+    /// its temporary account.
     pub fn collect(&self, entry: &Entry) -> Result<(), Exception> {
+        self.collect_account(self.temporary)?;
         self.collect_account(entry.account.number())
     }
 
@@ -305,6 +339,7 @@ impl Entry {
             name: entry.get_name()?.to_str()?.into(),
             program: entry.get_program()?.to_str()?.into(),
             account: keep(entry.account_slot(arrived))?,
+            temporary: entry.get_temporary(),
             before: before.map(|before| keep(Some(before))).transpose()?,
         })
     }
@@ -312,6 +347,7 @@ impl Entry {
     fn write(&self, mut entry: entry::Builder, gives: &mut Gives) {
         entry.set_name(&self.name);
         entry.set_program(&self.program);
+        entry.set_temporary(self.temporary);
         entry.give_account(gives, Give::copy(self.account.number()));
         if let Some(before) = &self.before {
             entry.give_before(gives, Give::copy(before.number()));

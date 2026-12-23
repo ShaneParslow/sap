@@ -42,6 +42,8 @@ pub struct Planned<'a> {
 struct Binding {
     field: String,
     target: Target,
+    /// Whether the program may have no such import.
+    if_declared: bool,
 }
 
 /// What the request binds an import to.
@@ -67,6 +69,7 @@ impl Binding {
         Ok(Binding {
             field: read(binding.get_field())?,
             target,
+            if_declared: binding.get_if_declared(),
         })
     }
 }
@@ -170,20 +173,24 @@ impl<'a> Planned<'a> {
     }
 
     /// Check that every binding names an argument of the program or an import
-    /// it declares by interface: the kinds that can be bound by hand.
+    /// it declares by interface: the kinds that can be bound by hand. One that is
+    /// only for a program that declares it may name none at all.
     fn check_bindings(
         &self,
         imports: capnp::struct_list::Reader<'a, import::Owned>,
     ) -> Result<(), Refused> {
-        for Binding { field, .. } in &self.bindings {
-            let declared = imports.iter().any(|import| {
-                let bindable = matches!(
+        for binding in &self.bindings {
+            let field = &binding.field;
+            let mut imports = imports.iter();
+            let import = imports.find(|import| text(import.get_field()) == Some(field));
+            let is_allowed = match import {
+                Some(import) => matches!(
                     import.which(),
                     Ok(import::Interface(_) | import::Argument(_))
-                );
-                text(import.get_field()) == Some(field) && bindable
-            });
-            if !declared {
+                ),
+                None => binding.if_declared,
+            };
+            if !is_allowed {
                 let why = format!("{}: no import {field} to bind", self.name);
                 return Err(refused(Status::BadRequest, why));
             }

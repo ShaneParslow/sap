@@ -1,7 +1,8 @@
 //! Running an entry's program: a composition of its own through the supervisor
 //! (`Supervisor.compose`), filled by the resolver, with the entry's storage
-//! account as the program's argument `state`, and the launcher's log as its
-//! `log`. The composition ends with the program, or with the launcher.
+//! account as the program's argument `state`, a temporary one as `temporary` if it
+//! declares that, and the launcher's log as its `log`. The composition ends with the
+//! program, or with the launcher.
 
 use capnp::message::{Builder, SingleSegmentAllocator};
 use sap_interfaces::methods::{compositions, instance, resolver, supervisor};
@@ -21,6 +22,13 @@ pub enum Ended {
     Exited(u64),
     Faulted(u64),
     Stopped,
+}
+
+/// The storage accounts for one run of a program, by their slots, in the order they
+/// are passed for its composition.
+pub struct Accounts {
+    pub state: usize,
+    pub temporary: usize,
 }
 
 pub struct Runner {
@@ -47,23 +55,21 @@ impl Runner {
         }
     }
 
-    /// Run `program` as the component `name`, with the storage account in slot
-    /// `state`, until it ends.
-    pub fn run(&self, name: &str, program: &str, state: usize) -> Result<Ended, Exception> {
-        let composition = self.compose(state)?;
+    /// Run `program` as the component `name`, with `accounts`, until it ends.
+    pub fn run(&self, name: &str, program: &str, accounts: Accounts) -> Result<Ended, Exception> {
+        let composition = self.compose(accounts)?;
         self.resolve(&composition, name, program)?;
         let enact = compositions::ENACT;
         call(composition.compositions, enact, &[], &[]).and_then(supervised)?;
         composition.wait()
     }
 
-    /// A new composition, whose components may be given the capability in slot
-    /// `passed`.
-    fn compose(&self, passed: usize) -> Result<Composition, Exception> {
+    /// A new composition, whose components may be given `accounts`.
+    fn compose(&self, accounts: Accounts) -> Result<Composition, Exception> {
         let (programs, count) = endpoint::receive_window();
         endpoint::set_receive_window(slot(self.slots), 2);
-        let compose = supervisor::COMPOSE;
-        let status = call(self.supervisor, compose, &[], &[Give::copy(passed)]);
+        let passed = [accounts.state, accounts.temporary].map(Give::copy);
+        let status = call(self.supervisor, supervisor::COMPOSE, &[], &passed);
         endpoint::set_receive_window(programs, count);
         status.and_then(supervised)?;
 
@@ -91,11 +97,15 @@ impl Runner {
         wanted.set_name(name);
         wanted.set_program(program);
         wanted.set_on_end(OnEnd::EndComposition);
-        let mut routes = wanted.init_routes(2);
+        let mut routes = wanted.init_routes(3);
         let mut state = routes.reborrow().get(0);
         state.set_field("state");
         state.set_passed(0);
-        let mut log = routes.get(1);
+        let mut temporary = routes.reborrow().get(1);
+        temporary.set_field("temporary");
+        temporary.set_if_declared(true);
+        temporary.set_passed(1);
+        let mut log = routes.get(2);
         log.set_field("log");
         let mut export = log.init_export();
         export.set_component("log");
