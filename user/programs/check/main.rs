@@ -26,8 +26,9 @@ mod processes;
 mod resolver;
 mod rt;
 mod slots;
+mod store;
 
-/// Generated from the component schemas of `check`, `peer`
+/// Generated from the component schemas of `check` and programs it starts
 /// (`user/programs/<name>/<name>.capnp`).
 mod components {
     #[allow(clippy::all, dead_code)]
@@ -42,6 +43,11 @@ mod components {
     pub mod counter_capnp {
         include!(concat!(env!("OUT_DIR"), "/counter/counter_capnp.rs"));
     }
+    #[allow(clippy::all, dead_code)]
+    pub mod store_capnp {
+        include!(concat!(env!("OUT_DIR"), "/store/store_capnp.rs"));
+    }
+    include!(concat!(env!("OUT_DIR"), "/rpc.rs"));
 }
 
 use accounts::check_accounts;
@@ -65,6 +71,7 @@ use sap_rt::slots::slot;
 use sap_rt::sys::Error;
 use sap_rt::{account, println, startup};
 use slots::check_slots;
+use store::check_store;
 
 /// What the checks work with: the startup record, the bootstrap message,
 /// and chunks of untyped memory from the account, laid out the way the
@@ -77,11 +84,11 @@ struct Env {
     /// Free slots.
     empty: SlotRange,
     asid_pool: usize,
-    /// The Supervisor interface, and the hashes of the peer and the
-    /// counter.
+    /// The Supervisor interface, and the hashes of programs to start with it.
     supervisor: usize,
     peer_hash: [u8; 32],
     counter_hash: [u8; 32],
+    store_hash: [u8; 32],
     resolver: usize,
     /// Whether user mode may use CHERI capabilities.
     cheri: bool,
@@ -92,6 +99,8 @@ struct Env {
     keeper: usize,
     /// What the machine's memory is used for.
     memory_status: usize,
+    /// The top storage account of a store.
+    store: usize,
     /// The process's memory account.
     account: usize,
     /// Untyped memory, chunks of the account in consecutive slots,
@@ -149,12 +158,17 @@ fn env(startup: &'static Startup) -> Result<Env, capnp::Error> {
             .get_counter_hash()?
             .try_into()
             .expect("check: the counter's hash is 32 bytes"),
+        store_hash: imports
+            .get_store_hash()?
+            .try_into()
+            .expect("check: the store's hash is 32 bytes"),
         resolver: import(imports.get_resolver()),
         cheri: startup.flags & startup_flags::CHERI != 0,
         log: import(imports.get_log()),
         restartable: import(imports.get_restartable()),
         keeper: import(imports.get_keeper()),
         memory_status: import(imports.get_memory_status()),
+        store: import(imports.get_store()),
         account: process_slot::ACCOUNT,
         untyped,
         untyped_list,
@@ -210,6 +224,7 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     check_log(info);
     check_restart(info);
     check_arguments(info);
+    check_store(info);
     check_accounts(info);
     check_attacks(info);
     check_cheri(info);

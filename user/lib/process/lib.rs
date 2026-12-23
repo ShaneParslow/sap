@@ -90,8 +90,9 @@ pub mod parent {
     /// The longest name a `CLIENT` reply carries.
     pub const MAX_NAME: usize = 64;
     /// Clients' badges on a supervisor's exports start here; a server
-    /// minting capabilities to its own export uses badges below.
-    pub const ROUTE_BADGES: usize = 1 << 32;
+    /// minting capabilities to its own export uses badges below, enough for
+    /// one that never uses a badge twice.
+    pub const ROUTE_BADGES: usize = 1 << 63;
 }
 
 /// An end of a channel (`sap-channel`) as a parent gives it to a process:

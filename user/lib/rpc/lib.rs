@@ -11,6 +11,8 @@
 //! - `capabilities` is what a message's capability fields hold: the kernel
 //!   moves the capabilities beside the message, and the message's table says
 //!   which is which.
+//! - `opaque` copies values of a type that the program doesn't know, from one
+//!   message into another.
 //! - `direct` carries a call in the kernel's CALL and its answer in the
 //!   REPLY, on a capability to the object: `Object` for the caller, `Listener`
 //!   for the server.
@@ -41,6 +43,7 @@ mod direct;
 mod exception;
 mod listener;
 mod message;
+mod opaque;
 
 /// Generated from `interfaces/system/rpc.capnp`.
 #[allow(clippy::all, dead_code)]
@@ -57,6 +60,7 @@ pub use message::reader_options;
 pub use message::{
     Answer, Answered, CALL_WORDS, CAPABILITY_WORDS, Method, RETURN_WORDS, Reply, Request,
 };
+pub use opaque::place as place_opaque;
 pub use sap_channel::{Give, MAX_CAPABILITIES};
 
 use capnp::traits::Owned;

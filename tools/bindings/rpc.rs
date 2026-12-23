@@ -1,6 +1,6 @@
 //! `rpc.rs`: for each interface a module with a `Client`, a `Server` trait
-//! and `serve`, over `sap-rpc`; and for each struct with capability fields
-//! their accessors, which capnpc leaves out.
+//! and `serve`, over `sap-rpc`; and for each struct with fields that are
+//! capabilities or of any type, the accessors capnpc leaves out.
 
 use crate::schema::{Interface, Method, Schemas, Struct};
 
@@ -143,7 +143,7 @@ fn serve_arm((ordinal, method): (usize, &Method)) -> String {
     )
 }
 
-/// The accessors of a struct's capability fields.
+/// The accessors of a struct's fields that are capabilities or of any type.
 fn accessors(of: &Struct) -> String {
     let mut getters = String::new();
     let mut setters = String::new();
@@ -161,6 +161,37 @@ fn accessors(of: &Struct) -> String {
     /// Send `give` as this capability.
     pub fn give_{name}(&mut self, gives: &mut sap_rpc::Gives, give: sap_rpc::Give) {{
         gives.set(self.reborrow_as_reader(), {index}, give);
+    }}"
+        );
+    }
+
+    for field in &of.opaque {
+        let (name, index) = (&field.name, field.index);
+        getters += &format!(
+            "
+    /// Copy this value, whatever its type (`Request::opaque`).
+    pub fn {name}_opaque(
+        &self,
+        request: &sap_rpc::Request<'_>,
+        out: &mut [u64],
+        capability: impl FnMut(Option<usize>, usize) -> Result<(), sap_rpc::Exception>,
+    ) -> Result<usize, sap_rpc::Exception> {{
+        request.opaque(self.reborrow(), {index}, out, capability)
+    }}"
+        );
+        setters += &format!(
+            "
+    /// Set this to `value`, words that `Request::opaque` gave
+    /// (`Gives::set_opaque`).
+    pub fn set_{name}_opaque(
+        &mut self,
+        gives: &mut sap_rpc::Gives,
+        value: &[u64],
+        capabilities: impl IntoIterator<Item = (usize, sap_rpc::Give)>,
+    ) {{
+        let field = self.reborrow().init_{name}();
+        let start = sap_rpc::place_opaque(field, value);
+        gives.set_opaque(self.reborrow_as_reader(), {index}, start, capabilities);
     }}"
         );
     }

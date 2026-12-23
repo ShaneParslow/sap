@@ -1,0 +1,77 @@
+@0xb8c11c00d8fdabde;
+# The store: where programs keep state that outlives them, held in values,
+# refs and storage accounts (design/store.md in sap-docs).
+#
+# A value is an immutable Cap'n Proto struct of a type of the program's own.
+# A ref holds one value, and can be set to another. Holding the capability to
+# a ref or an account is the permission to use it: there are no names, and no
+# way to ask for a value by its hash.
+#
+# The capabilities in a value may be to refs, storage accounts and their
+# controls, of the same store; it refuses a value with any other. They link
+# the values into a graph.
+#
+# Every ref belongs to a storage account, which pays for it and its value, and
+# lives as long as that account keeps it. A capability to it from elsewhere,
+# even one in a value of another account, doesn't keep it: calls on one that
+# is gone fail, and in a value read it is left out.
+#
+# What the store exports is the account that all others are under, with the
+# store's own limit. Unlike the capabilities the store gives itself, one to its
+# export can't be in a value.
+#
+# TODO: in memory only, and gone with the store. On disk (M9).
+# TODO: values longer than a call (mapped, not copied); subscribing; writing
+# several refs at once; taking back one capability given out.
+
+interface Ref {
+  # The value: its hash, the id of its type, and itself. A ref that was never
+  # written has no hash and no value.
+  read @0 () -> (hash :Data, type :UInt64, value :AnyPointer);
+
+  # Make `value`, a struct, the ref's value, if the one it has is still the
+  # one with the hash `expected` (empty for none). `written` says whether it
+  # was, and `hash` is that of the value it has now.
+  write @1 (expected :Data, type :UInt64, value :AnyPointer)
+      -> (written :Bool, hash :Data);
+
+  # The same ref, without `write`. Capabilities in its value are given as
+  # they were saved.
+  readOnly @2 () -> (ref :Ref);
+}
+
+interface StorageAccount {
+  # The account's root, the ref its holder starts from: there as long as the
+  # account is.
+  root @0 () -> (ref :Ref);
+
+  # A new ref of this account's.
+  create @1 () -> (ref :Ref);
+
+  # What the account pays for, its children's included, and the most it may,
+  # in bytes.
+  usage @2 () -> (used :UInt64, limit :UInt64);
+
+  # A new account that this one pays for, with a limit of its own up to this
+  # one's.
+  child @3 (limit :UInt64) -> (account :StorageAccount, control :StorageControl);
+
+  # Free what can't be reached from the root through the account's own refs:
+  # its other refs, and the accounts it made. That includes what was made and
+  # isn't linked yet, so whoever uses an account does this between changes, and
+  # whoever started a program with it, once the program has ended.
+  collect @4 () -> ();
+}
+
+# For whoever made an account, not whoever uses it.
+interface StorageControl {
+  # End the account: free all of it, and the accounts under it.
+  end @0 () -> ();
+}
+
+# What the store charges an account for, besides the words of values: each ref
+# it has other than the root, each capability in a value, and each account
+# under it, with its root.
+const refCost :UInt64 = 320;
+const capabilityCost :UInt64 = 24;
+const accountCost :UInt64 = 768;

@@ -89,6 +89,11 @@ pub mod resolver_capnp {
 }
 
 #[allow(clippy::all)]
+pub mod store_capnp {
+    include!(concat!(env!("OUT_DIR"), "/system/store_capnp.rs"));
+}
+
+#[allow(clippy::all)]
 pub mod supervisor_capnp {
     include!(concat!(env!("OUT_DIR"), "/system/supervisor_capnp.rs"));
 }

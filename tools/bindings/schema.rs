@@ -30,14 +30,18 @@ pub struct Method {
     pub results: String,
 }
 
-/// A struct, with its fields that are capabilities.
+/// A struct, with the fields that capnpc leaves accessors out for.
 pub struct Struct {
     /// Its module.
     pub path: String,
-    pub capabilities: Vec<CapabilityField>,
+    /// Those that are capabilities.
+    pub capabilities: Vec<PointerField>,
+    /// Those of any type (`AnyPointer`), which have accessors, but none that
+    /// keep the capabilities in them.
+    pub opaque: Vec<PointerField>,
 }
 
-pub struct CapabilityField {
+pub struct PointerField {
     /// In snake case.
     pub name: String,
     /// Which of the struct's pointers it is.
@@ -187,50 +191,70 @@ fn read_interface(
     }
 }
 
-/// The struct `node`, if it has capability fields.
+/// The struct `node`, if it has fields capnpc leaves accessors out for.
 fn read_struct(
     node: node::Reader,
     structure: node::struct_::Reader,
     modules: &Modules,
 ) -> Option<Struct> {
-    let fields = structure.get_fields().unwrap();
-    let capabilities: Vec<_> = fields.iter().filter_map(capability_field).collect();
-    (!capabilities.is_empty()).then(|| Struct {
+    let mut capabilities = Vec::new();
+    let mut opaque = Vec::new();
+    for field in structure.get_fields().unwrap() {
+        match kind(field) {
+            Some(Kind::Capability) => capabilities.push(pointer_field(field)),
+            Some(Kind::Opaque) => opaque.push(pointer_field(field)),
+            None => {}
+        }
+    }
+    (!capabilities.is_empty() || !opaque.is_empty()).then(|| Struct {
         path: modules.paths[&node.get_id()].clone(),
         capabilities,
+        opaque,
     })
 }
 
-/// `field` if it is a capability: of an interface, or of any kind.
-fn capability_field(field: field::Reader) -> Option<CapabilityField> {
+/// A kind of field that capnpc leaves accessors out for.
+enum Kind {
+    /// A capability, of an interface or of any kind.
+    Capability,
+    /// Anything a pointer can be to.
+    Opaque,
+}
+
+fn kind(field: field::Reader) -> Option<Kind> {
+    use type_::any_pointer::{Which::Unconstrained, unconstrained};
+
     let field::Which::Slot(slot) = field.which().unwrap() else {
         return None;
     };
-    let is_capability = match slot.get_type().unwrap().which().unwrap() {
-        type_::Which::Interface(_) => true,
-        type_::Which::AnyPointer(kind) => match kind.which().unwrap() {
-            type_::any_pointer::Which::Unconstrained(kind) => matches!(
-                kind.which().unwrap(),
-                type_::any_pointer::unconstrained::Which::Capability(())
-            ),
-            _ => false,
+    match slot.get_type().unwrap().which().unwrap() {
+        type_::Which::Interface(_) => Some(Kind::Capability),
+        type_::Which::AnyPointer(any) => match any.which().unwrap() {
+            Unconstrained(kind) => match kind.which().unwrap() {
+                unconstrained::Which::Capability(()) => Some(Kind::Capability),
+                unconstrained::Which::AnyKind(()) => Some(Kind::Opaque),
+                _ => None,
+            },
+            _ => None,
         },
-        _ => false,
-    };
-    if !is_capability {
-        return None;
+        _ => None,
     }
+}
 
+fn pointer_field(field: field::Reader) -> PointerField {
+    let field::Which::Slot(slot) = field.which().unwrap() else {
+        unreachable!("a pointer field has a slot");
+    };
     let name = field.get_name().unwrap().to_str().unwrap();
     // TODO: in a union, where setting one also says which it is.
     assert!(
         field.get_discriminant_value() == field::NO_DISCRIMINANT,
-        "{name}: a capability in a union isn't supported"
+        "{name}: a capability, or a field of any type, in a union isn't supported"
     );
-    Some(CapabilityField {
+    PointerField {
         name: snake(name),
         index: slot.get_offset(),
-    })
+    }
 }
 
 /// The keywords capnpc doesn't name a module after.

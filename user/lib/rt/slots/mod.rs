@@ -21,8 +21,10 @@ use sap_sys::cnode::SlotRef;
 use crate::runtime::Memory;
 use crate::sync::Mutex;
 
+mod owned;
 pub(crate) mod space;
 
+pub use owned::OwnedSlot;
 use space::{CNode, MAX_RADIX, NODES, NUMBERS_PER_NODE};
 
 /// Slots kept free, so that there are some to add a CNode with: one for the

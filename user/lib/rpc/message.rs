@@ -7,11 +7,12 @@ use core::ptr::NonNull;
 
 use capnp::ErrorKind;
 use capnp::message::{Allocator, Builder, Reader, ReaderOptions, ReaderSegments};
-use capnp::traits::Owned;
+use capnp::traits::{IntoInternalStructReader, Owned};
 use sap_channel::Received;
 
-use crate::capabilities::{Arrived, Capabilities, Gives};
+use crate::capabilities::{Arrived, Capabilities, Gives, word_of};
 use crate::exception::Exception;
+use crate::opaque;
 use crate::rpc_capnp::{call, message, message_target, payload, return_};
 use crate::{Error, rpc_capnp};
 
@@ -156,6 +157,7 @@ pub struct Request<'m> {
     pub badge: usize,
     pub method: Method,
     question: u32,
+    words: &'m [u64],
     reader: Reader<Words<'m>>,
     received: Received,
 }
@@ -186,6 +188,7 @@ impl<'m> Request<'m> {
             badge,
             method,
             question: call.get_question_id(),
+            words,
             reader,
             received,
         })
@@ -206,6 +209,25 @@ impl<'m> Request<'m> {
     pub fn capabilities(&self) -> Capabilities<'_> {
         let params = call_in(&self.reader).and_then(|call| call.get_params());
         Capabilities::new(params.ok(), self.received)
+    }
+
+    /// Copy the value in pointer field `field` of `of`, a struct of the params,
+    /// into `out`, whatever its type (`opaque`): how many words it takes. It has
+    /// to be a struct. For each capability in it, `capability` gets the slot it
+    /// arrived in, as `Capabilities::get`, and the word of the value it goes in.
+    pub fn opaque<'a>(
+        &self,
+        of: impl IntoInternalStructReader<'a>,
+        field: usize,
+        out: &mut [u64],
+        mut capability: impl FnMut(Option<usize>, usize) -> Result<(), Exception>,
+    ) -> Result<usize, Exception> {
+        let field = word_of(self.words.as_ptr().addr(), of, field)
+            .ok_or_else(|| Exception::failed("a value left out"))?;
+        let capabilities = self.capabilities();
+        opaque::copy(self.words, field, out, |index, word| {
+            capability(capabilities.at(index), word)
+        })
     }
 }
 

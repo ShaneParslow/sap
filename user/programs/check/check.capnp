@@ -30,4 +30,19 @@ struct CheckBootstrap $Component.program("check")
   keeper @7 :UInt32 $Component.interface("test/restartable.capnp:Restartable");
   # What the machine's memory is used for (`MemoryStatus`).
   memoryStatus @8 :UInt32 $Component.held("memoryStatus");
+  # The top storage account of a store that is for check alone.
+  store @9 :UInt32 $Component.interface("system/store.capnp:StorageAccount");
+  # The hash of `store`, for a store with little memory.
+  storeHash @10 :Data $Component.programHash("store");
+}
+
+# What the checks of the store keep in it.
+struct Sample {
+  number @0 :UInt64;
+  text @1 :Text;
+  links @2 :List(Link);
+
+  struct Link {
+    to @0 :Capability;
+  }
 }

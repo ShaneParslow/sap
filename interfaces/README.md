@@ -3,7 +3,7 @@
 Cap'n Proto schemas shared between programs:
 
 - `system/`: the system's interfaces (the supervisor, the resolver, memory
-  accounts, the log), `component.capnp`, how a program defines itself as a
+  accounts, the log, the store), `component.capnp`, how a program defines itself as a
   component, and `rpc.capnp`, Cap'n Proto's own messages for calls;
 - `test/`: interfaces only the checks use.
 
@@ -20,7 +20,7 @@ A call on an interface is one kernel message on a capability to the server,
 whose badge says which object it is, and for which client. Interfaces are
 moving from the second form to the first:
 
-**Cap'n Proto RPC** (`Log`, and the test interface `Calls`). The message is a
+**Cap'n Proto RPC** (`Log`, the store's, and the test interface `Calls`). The message is a
 `Call` or `Return` of `system/rpc.capnp`, a single segment without a segment
 table; capability fields are indices into its table of capabilities. It is the
 words of the kernel message, with the label `sap_rpc::label::MESSAGE`, or it

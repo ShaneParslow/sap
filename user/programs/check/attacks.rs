@@ -108,7 +108,7 @@ fn take_back_endpoints(info: &Env) {
 /// More instances than the supervisor runs at once: beside those of the boot
 /// request, there is room for `RUNNING`.
 fn start_many(info: &Env) {
-    const RUNNING: usize = 11;
+    const RUNNING: usize = 10;
     let (bootstrap, length) = peer_bootstrap(Mode::Restartable, 0);
     let mut handles = Vec::new();
     let refused = (0..MANY).find_map(|index| {
