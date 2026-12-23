@@ -155,7 +155,7 @@ impl Client {
         let mut client = storage_account::Client(self.object(account.into()));
         let mut words = words();
         let reply = client.save(&mut words, |_, _| ())?;
-        Ok(reply.get()?.get_is_lasting())
+        Ok(reply.get()?.get_is_saved())
     }
 
     fn read_only(&self, holder: impl Into<usize>) -> Result<OwnedSlot, Error> {
@@ -281,6 +281,36 @@ pub fn is_refused<T>(result: Result<T, Error>, kind: Kind) -> bool {
     matches!(result, Err(Error::Exception(exception)) if exception.kind == kind)
 }
 
+/// Start a store in memory for the checks, which goes with them: its two top accounts,
+/// of what is lasting and of what is temporary.
+pub fn start_store(info: &Env) -> (usize, usize) {
+    let (_, lasting) = start_in_memory(info, "store", 8 << 20);
+    (lasting, lasting + 1)
+}
+
+/// Start a store called `name` without a disk, with `memory` bytes: its handle, and
+/// the first of its two exports.
+fn start_in_memory(info: &Env, name: &str, memory: u64) -> (usize, usize) {
+    let mut scratch = [0u64; 16];
+    let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
+    let mut message = Builder::new(&mut allocator);
+    let mut bootstrap = message.init_root::<store_bootstrap::Builder>();
+    bootstrap.set_endpoint(0);
+    bootstrap.set_limit(TOP_LIMIT);
+    bootstrap.set_devices(NO_IMPORT);
+    bootstrap.set_log(1);
+    let segments = message.get_segments_for_output();
+    let component = Component {
+        routes: &[To::Serve, To::Client("log", "log")],
+        exports: &["lasting", "temporary"],
+        takes_channels: true,
+        reservation: memory,
+        stack_pages: 16,
+        ..Component::new(name, &info.store_hash, segments[0])
+    };
+    start(info, &component, &[]).expect("start a store")
+}
+
 pub fn check_store(info: &Env) {
     let client = Client::new();
     let top = info.store;
@@ -291,21 +321,25 @@ pub fn check_store(info: &Env) {
     check_links(info, &client, top);
     check_collect(&client, top);
     check_limits(&client, top);
+    check_temporary(&client, top, info.temporary);
     let refused = check_damaged_writes(info, &client, top);
     measure(info, &client, top);
     check_channel(info, &client, top);
     let filled = fill_store(&client, top);
     check_small_store(info, &client);
 
-    let ended = client.end(top);
-    assert!(is_refused(ended, Kind::Unimplemented), "the top account");
+    for top in [top, info.temporary] {
+        let ended = client.end(top);
+        assert!(is_refused(ended, Kind::Unimplemented), "a top account");
+    }
     assert_eq!(client.used(top), Ok(before), "all of it is given back");
     assert_eq!(slots::in_use(), slots_before, "and every slot");
     drop(client);
     println!(
         "the store gives back what was written, with its capabilities, and frees what no root \
          reaches; it refuses other programs' capabilities, stale writes, {refused} of 3000 \
-         damaged ones, and more than its limit ({filled} refs); a channel takes longer values"
+         damaged ones, more than its limit ({filled} refs), and what is temporary in what is \
+         lasting; a channel takes longer values"
     );
 }
 
@@ -511,6 +545,61 @@ fn check_links(info: &Env, client: &Client, top: usize) {
     let unchanged = client.read(&root).expect("read");
     assert_eq!(unchanged.hash, found.hash, "refused writes change nothing");
     client.end(&control).expect("end");
+}
+
+/// What is made with a temporary account works as the rest does, and may have
+/// capabilities to it; only a lasting ref takes none to anything temporary, by
+/// itself or among others, whichever kind of object that is.
+fn check_temporary(client: &Client, lasting: usize, temporary: usize) {
+    let before = [lasting, temporary].map(|top| client.used(top).expect("usage"));
+    let (account, control) = client.child(lasting, LIMIT).expect("a lasting account");
+    let (scratch, scratch_control) = client.child(temporary, LIMIT).expect("a temporary one");
+    let used = client.used(&account).expect("usage");
+
+    // One under it is temporary, too.
+    let (inner, inner_control) = client.child(&scratch, 4096).expect("one under it");
+    let holder = client.create(&inner).expect("a ref");
+    let reader = client.read_only(&holder).expect("for reading");
+    client.set(&holder, 5, &[]);
+    assert_eq!(client.used(&account), Ok(used), "on the other account");
+    assert_eq!(client.save(&inner), Ok(false), "never saved");
+
+    // Lasting ones in a temporary value are what they were.
+    let kept = client.create(&account).expect("a ref");
+    let scratch_root = client.root(&scratch).expect("its root");
+    let links = [&kept, &holder, &inner_control].map(OwnedSlot::number);
+    client.set(&scratch_root, 1, &links);
+    client.collect(&scratch).expect("collect");
+    let found = client.read(&scratch_root).expect("read");
+    client.write(found.link(0), &[], 6, "", &[]).expect("write");
+    assert_eq!(client.read(&kept).expect("read").number, 6);
+    assert_eq!(client.read(found.link(1)).expect("read").number, 5);
+
+    // The other way round, none is taken.
+    let root = client.root(&account).expect("its root");
+    let hash = client.set(&root, 2, &[kept.number()]);
+    let objects = [&holder, &reader, &scratch, &inner_control, &scratch_root];
+    for object in objects.map(OwnedSlot::number) {
+        for links in [&[object][..], &[kept.number(), object]] {
+            let refused = client.write(&root, &hash, 3, "", links);
+            assert!(is_refused(refused, Kind::Failed), "a temporary object");
+        }
+    }
+    assert_eq!(
+        client.read_hash(&root),
+        hash,
+        "refused writes change nothing"
+    );
+
+    client
+        .end(&scratch_control)
+        .expect("end the temporary account");
+    let gone = client.read(&holder).map(drop);
+    assert!(is_refused(gone, Kind::Failed), "with what is under it");
+    assert_eq!(client.read(&kept).expect("read").number, 6);
+    client.end(&control).expect("end the lasting account");
+    let after = [lasting, temporary].map(|top| client.used(top).expect("usage"));
+    assert_eq!(after, before);
 }
 
 /// `collect` keeps what the root reaches, through refs of the account's own, and
@@ -740,23 +829,10 @@ fn fill_store(client: &Client, top: usize) -> u64 {
 /// A store with less memory than its accounts may use: it refuses what it has no
 /// room for, keeps what it has, and takes more once some is freed.
 fn check_small_store(info: &Env, client: &Client) {
-    let mut scratch = [0u64; 16];
-    let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
-    let mut message = Builder::new(&mut allocator);
-    let mut bootstrap = message.init_root::<store_bootstrap::Builder>();
-    bootstrap.set_endpoint(0);
-    bootstrap.set_limit(TOP_LIMIT);
-    bootstrap.set_devices(NO_IMPORT);
-    bootstrap.set_log(1);
-    let segments = message.get_segments_for_output();
-    let component = Component {
-        routes: &[To::Serve, To::Client("log", "log")],
-        exports: &["store"],
-        stack_pages: 16,
-        ..Component::new("small-store", &info.store_hash, segments[0])
-    };
-    let (handle, store) = start(info, &component, &[]).expect("start a store");
+    let (handle, store) = start_in_memory(info, "small-store", 2 << 20);
+    let temporary = store + 1;
     let root = client.root(store).expect("its root");
+    client.create(temporary).expect("a temporary ref");
 
     // Every length, in a chain, so that pieces of each size are freed later.
     let text: String = ('a'..='z').cycle().take(LONGEST / 2).collect();
@@ -794,6 +870,8 @@ fn check_small_store(info: &Env, client: &Client) {
 
     // Nor for refs alone, or longer values; a shorter one it takes.
     while client.create(store).is_ok() {}
+    assert!(client.create(temporary).is_err(), "nor for temporary ones");
+    client.collect(temporary).expect("collect without memory");
     let mut at = client.read(&root).expect("read");
     loop {
         let holder = at.link(0);
@@ -830,5 +908,5 @@ fn check_small_store(info: &Env, client: &Client) {
     }
     stop(handle);
     assert_eq!(wait(handle), Ok(Ended::Stopped));
-    slots::free_range(handle, 2);
+    slots::free_range(handle, 3);
 }

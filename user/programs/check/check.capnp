@@ -9,7 +9,7 @@ using Component = import "/system/component.capnp";
 
 # Its bootstrap message. A capability is the index of one of its imports.
 struct CheckBootstrap $Component.program("check")
-    $Component.defaultLimits((memory = (reservation = 33554432, limit = 50331648, processBits = 21),
+    $Component.defaultLimits((memory = (reservation = 41943040, limit = 58720256, processBits = 21),
                               priority = 255, maxPriority = 255, cnodeBits = 12, stackPages = 16)) {
   # The ASID pool, for address spaces of the processes the checks start.
   asidPool @0 :UInt32 $Component.held("asidPool");
@@ -30,17 +30,15 @@ struct CheckBootstrap $Component.program("check")
   keeper @7 :UInt32 $Component.interface("test/restartable.capnp:Restartable");
   # What the machine's memory is used for (`MemoryStatus`).
   memoryStatus @8 :UInt32 $Component.held("memoryStatus");
-  # The top storage account of a store that is for check alone.
-  store @9 :UInt32 $Component.interface("system/store.capnp:StorageAccount");
-  # The hash of `store`, for a store with little memory.
-  storeHash @10 :Data $Component.programHash("store");
+  # The hash of `store`, for stores of its own.
+  storeHash @9 :Data $Component.programHash("store");
   # The hash of `launcher`, to start it with a state of check's.
-  launcherHash @11 :Data $Component.programHash("launcher");
+  launcherHash @10 :Data $Component.programHash("launcher");
   # The machine's devices, for a device manager that check starts and stops, and
   # its hash and that of the driver it starts.
-  machine @12 :UInt32 $Component.held("machine");
-  devicesHash @13 :Data $Component.programHash("devices");
-  virtioBlockHash @14 :Data $Component.programHash("virtio-block");
+  machine @11 :UInt32 $Component.held("machine");
+  devicesHash @12 :Data $Component.programHash("devices");
+  virtioBlockHash @13 :Data $Component.programHash("virtio-block");
 }
 
 # What the checks of the store keep in it.

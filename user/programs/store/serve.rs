@@ -18,13 +18,25 @@ use sap_rt::channels::MAX_ANSWER;
 
 use crate::graph::{Error, Graph};
 use crate::memory::Memory;
-use crate::object::Object;
+use crate::object::{Object, is_temporary};
 use crate::saved::{NoStore, Saved};
 use crate::value::{self, Link, Value};
+
+/// The store's exports, by their places in `store.capnp`.
+const LASTING: usize = 0;
+const TEMPORARY: usize = 1;
+
+/// What the accounts under each of the two top ones may use together, in bytes.
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub lasting: u64,
+    pub temporary: u64,
+}
 
 /// The store, as `Listener::run_timed` serves it.
 pub struct Service {
     graph: Graph,
+    temporary_limit: u64,
     /// Where the graph is saved; none if it is only in memory.
     saved: Option<Saved>,
     memory: Memory,
@@ -33,10 +45,11 @@ pub struct Service {
 }
 
 impl Service {
-    /// With a new graph in memory, whose accounts may use `limit` bytes together.
-    pub fn new(limit: u64) -> Self {
+    /// With a new graph in memory.
+    pub fn new(limits: Limits) -> Self {
         Service {
-            graph: Graph::new(limit),
+            graph: Graph::new(limits.lasting),
+            temporary_limit: limits.temporary,
             memory: Memory::new(),
             saved: None,
             received: vec![0; MAX_ANSWER].into_boxed_slice(),
@@ -56,14 +69,31 @@ impl Service {
         Ok(())
     }
 
-    /// Answer a call on the object that its badge says (`object`).
+    /// The object that a call with `badge` is on: a top account, for a client of an
+    /// export; none for a capability to a channel, which is to nothing.
+    fn called(&mut self, badge: usize) -> Result<Option<Object>, Error> {
+        Ok(match parent::export_called(badge) {
+            Some(LASTING) => Some(Object::Account(self.graph.top())),
+            Some(TEMPORARY) => Some(Object::Account(self.temporary_top()?)),
+            Some(_) => None,
+            None => Object::from_badge(badge),
+        })
+    }
+
+    /// The top account of what is temporary, which is made the first time.
+    fn temporary_top(&mut self) -> Result<u64, Error> {
+        if let Some(top) = self.graph.temporary_top() {
+            return Ok(top);
+        }
+        self.memory.check()?;
+        self.graph.make_temporary_top(self.temporary_limit)
+    }
+
+    /// Answer a call on the object that its badge says.
     fn answer(&mut self, request: &Request, answer: Answer) -> Answered {
-        // The clients of the export have badges of the supervisor's, and so do the
-        // capabilities to channels, which are to nothing.
-        let object = match request.badge {
-            parent::CONNECTION_BADGES.. => None,
-            parent::ROUTE_BADGES.. => Some(Object::Account(self.graph.top())),
-            badge => Object::from_badge(badge),
+        let object = match self.called(request.badge) {
+            Ok(object) => object,
+            Err(error) => return answer.exception(&error.into()),
         };
         match object {
             Some(object @ (Object::Ref(number) | Object::ReadOnlyRef(number))) => {
@@ -99,8 +129,11 @@ impl Service {
         self.memory.keep_reserve(needed);
     }
 
-    /// Save everything, if it is to be on a disk: whether it is.
-    fn save(&mut self) -> Result<bool, Exception> {
+    /// Save everything, if the object `number` is to be on a disk: whether it is.
+    fn save(&mut self, number: u64) -> Result<bool, Exception> {
+        if is_temporary(number) {
+            return Ok(false);
+        }
         self.keep_reserve();
         let Some(saved) = &mut self.saved else {
             return Ok(false);
@@ -153,6 +186,9 @@ impl From<Error> for Exception {
             Error::LimitTooHigh => Exception::failed("a limit above the account's own"),
             Error::Unsaved => Exception::failed("the store has to save first, and can't"),
             Error::TooDeep => Exception::failed("too many accounts under each other"),
+            Error::Temporary => {
+                Exception::failed("a capability to something temporary, in a lasting value")
+            }
         }
     }
 }
@@ -258,7 +294,7 @@ impl ref_::Server for RefServer<'_> {
         mut results: ref_methods::save_results::Builder,
         _: &mut Gives,
     ) -> Result<(), Exception> {
-        results.set_is_lasting(self.service.save()?);
+        results.set_is_saved(self.service.save(self.number)?);
         Ok(())
     }
 }
@@ -381,7 +417,7 @@ impl storage_account::Server for AccountServer<'_> {
         mut results: account_methods::save_results::Builder,
         _: &mut Gives,
     ) -> Result<(), Exception> {
-        results.set_is_lasting(self.service.save()?);
+        results.set_is_saved(self.service.save(self.number)?);
         Ok(())
     }
 }

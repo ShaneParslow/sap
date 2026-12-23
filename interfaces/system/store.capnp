@@ -16,18 +16,25 @@
 # even one in a value of another account, doesn't keep it: calls on one that
 # is gone fail, and in a value read it is left out.
 #
-# What the store exports is the account that all others are under, with the
-# store's own limit. Unlike the capabilities the store gives itself, one to its
-# export can't be in a value.
+# An account is *lasting* or *temporary*, and so are the refs and accounts made
+# with it. Both work the same, so a program can put the same values in either, but
+# what is temporary is never saved: it goes with the store at the latest. A lasting
+# ref refuses a value with a capability to anything temporary, which would lead
+# nowhere later. The other way round is fine.
+#
+# What the store exports are the two accounts that all others are under, one of
+# each kind, with the store's own limits. Unlike the capabilities the store gives
+# itself, one to an export can't be in a value.
 #
 # A value can be as long as the answer to `read` with it: about 800 bytes by the
 # kernel's calls, and 8000 on a channel, which any capability to the store
 # opens. A program with the first only can't read one that needs the second.
 #
-# A store keeps this in memory, where it goes with the store, or on a disk. What
-# is on the disk is always as it was at one moment, for all accounts together: if
-# the store or the power fails, they are as of the last time the store saved.
-# That is when somebody asks (`save`), and within about a second of any change.
+# A store keeps what is lasting on a disk, or, if it has none, in memory, where that
+# goes with the store too. What is on the disk is always as it was at one moment, for
+# all accounts together: if the store or the power fails, they are as of the last
+# time the store saved. That is when somebody asks (`save`), and within about a
+# second of any change.
 #
 # TODO: longer values (in parts, and mapped, not copied); subscribing; writing
 # several refs at once; taking back one capability given out.
@@ -47,10 +54,11 @@ interface Ref {
   # they were saved.
   readOnly @2 () -> (ref :Ref);
 
-  # Return once everything written to the store so far, by anybody, is saved.
-  # `isLasting` says whether that is on a disk: a store in memory has nothing to
-  # do. If it fails, everything is still there, but may be lost with the store.
-  save @3 () -> (isLasting :Bool);
+  # Return once everything lasting written to the store so far, by anybody, is
+  # saved. `isSaved` says whether that is so for this ref: not if it is temporary,
+  # or if the store has no disk. If it fails, everything is still there, but may be
+  # lost with the store.
+  save @3 () -> (isSaved :Bool);
 }
 
 interface StorageAccount {
@@ -76,7 +84,7 @@ interface StorageAccount {
   collect @4 () -> ();
 
   # As a ref's.
-  save @5 () -> (isLasting :Bool);
+  save @5 () -> (isSaved :Bool);
 }
 
 # For whoever made an account, not whoever uses it.

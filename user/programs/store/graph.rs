@@ -7,8 +7,13 @@
 //! `collect` and `end` take no memory, so they work when there is none left; for
 //! the others, there has to be some (`memory`).
 //!
-//! The graph notes which refs and accounts changed, for `saved` to write to a
-//! disk. How they look there is in `records`.
+//! There are two top accounts. What is under one is lasting, under the other
+//! temporary, which its number says (`object::TEMPORARY`). The two differ only in
+//! this: the lasting ones are saved, and none of their values links to anything
+//! temporary, whether there is a disk or not.
+//!
+//! The graph notes which of the lasting refs and accounts changed, for `saved` to
+//! write to a disk. How they look there is in `records`.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use core::mem;
@@ -16,7 +21,7 @@ use core::mem;
 use sap_interfaces::store_capnp::{ACCOUNT_COST, REF_COST};
 use sap_volume::Changes;
 
-use crate::object::Object;
+use crate::object::{Object, TEMPORARY, is_temporary};
 use crate::value::Value;
 
 /// How many accounts may be above one. What an account pays for is counted on
@@ -38,6 +43,8 @@ pub enum Error {
     TooDeep,
     /// It has to be saved, but the disk fails.
     Unsaved,
+    /// A capability to something temporary, in a lasting value.
+    Temporary,
 }
 
 pub struct Ref {
@@ -50,7 +57,7 @@ pub struct Ref {
 }
 
 pub struct Account {
-    /// The account that made it and pays for it; none for the top one.
+    /// The account that made it and pays for it; none for a top one.
     pub parent: Option<u64>,
     pub root: u64,
     /// Its refs, the root among them, and the accounts it made.
@@ -71,14 +78,17 @@ pub struct Graph {
     /// is used twice, whatever wasn't saved.
     pub next: u64,
     pub end_of_numbers: u64,
+    /// The top account of what is lasting, and of what is temporary, which there is
+    /// once somebody asks for it (`make_temporary_top`).
     top: u64,
-    /// The numbers of those that were made, changed or freed since the last time
-    /// the graph was saved.
+    temporary_top: Option<u64>,
+    /// The numbers of the lasting ones that were made, changed or freed since the
+    /// last time the graph was saved.
     pub changes: Changes,
 }
 
 impl Graph {
-    /// With only the top account, which may use `limit` bytes.
+    /// With only the lasting top account, which may use `limit` bytes.
     pub fn new(limit: u64) -> Self {
         let mut graph = Graph {
             refs: BTreeMap::new(),
@@ -86,9 +96,10 @@ impl Graph {
             next: 1,
             end_of_numbers: u64::MAX,
             top: 0,
+            temporary_top: None,
             changes: Changes::new(),
         };
-        graph.top = graph.add_account(None, limit);
+        graph.top = graph.add_account(None, limit, 0);
         graph
     }
 
@@ -100,18 +111,42 @@ impl Graph {
             next,
             end_of_numbers: next,
             top,
+            temporary_top: None,
             changes: Changes::new(),
         }
     }
 
+    /// The top account of what is lasting.
     pub fn top(&self) -> u64 {
         self.top
     }
 
-    fn number(&mut self) -> u64 {
+    /// The top account of what is temporary, if there is one yet.
+    pub fn temporary_top(&self) -> Option<u64> {
+        self.temporary_top
+    }
+
+    /// Make the top account of what is temporary, which may use `limit` bytes. Not at
+    /// the start, as a store on a disk has no numbers for it until it has saved.
+    pub fn make_temporary_top(&mut self, limit: u64) -> Result<u64, Error> {
+        self.check_numbers()?;
+        let top = self.add_account(None, limit, TEMPORARY);
+        self.temporary_top = Some(top);
+        Ok(top)
+    }
+
+    /// The number of a new object: with `mark`, 0 for a lasting one, or `TEMPORARY`.
+    fn number(&mut self, mark: u64) -> u64 {
         let number = self.next;
         self.next += 1;
-        number
+        number | mark
+    }
+
+    /// Note that the ref or account `number` was made, changed or freed.
+    fn note_change(&mut self, number: u64) {
+        if !is_temporary(number) {
+            self.changes.add(number);
+        }
     }
 
     /// Whether there are numbers for one more ref, or account with its root.
@@ -120,14 +155,14 @@ impl Graph {
         are_left.then_some(()).ok_or(Error::Unsaved)
     }
 
-    /// Make a new account, with its root.
-    fn add_account(&mut self, parent: Option<u64>, limit: u64) -> u64 {
-        let account = self.number();
-        let root = self.number();
+    /// Make a new account, with its root, whose numbers have `mark` (`number`).
+    fn add_account(&mut self, parent: Option<u64>, limit: u64, mark: u64) -> u64 {
+        let account = self.number(mark);
+        let root = self.number(mark);
         self.put_account(account, parent, root, limit);
         self.put_ref(root, account, None);
-        self.changes.add(account);
-        self.changes.add(root);
+        self.note_change(account);
+        self.note_change(root);
         account
     }
 
@@ -226,17 +261,18 @@ impl Graph {
         Ok((account.used, account.limit))
     }
 
-    /// A new ref of `account`'s.
+    /// A new ref of `account`'s, temporary if that is.
     pub fn create(&mut self, account: u64) -> Result<u64, Error> {
         self.check_numbers()?;
         self.charge(account, REF_COST)?;
-        let number = self.number();
+        let number = self.number(account & TEMPORARY);
         self.put_ref(number, account, None);
-        self.changes.add(number);
+        self.note_change(number);
         Ok(number)
     }
 
-    /// A new account under `parent`, which may use `limit` bytes.
+    /// A new account under `parent`, temporary if that is, which may use `limit`
+    /// bytes.
     pub fn child(&mut self, parent: u64, limit: u64) -> Result<u64, Error> {
         if limit > self.account(parent)?.limit {
             return Err(Error::LimitTooHigh);
@@ -253,7 +289,7 @@ impl Graph {
 
         self.check_numbers()?;
         self.charge(parent, ACCOUNT_COST)?;
-        Ok(self.add_account(Some(parent), limit))
+        Ok(self.add_account(Some(parent), limit, parent & TEMPORARY))
     }
 
     /// The value of a ref, if it was ever written.
@@ -265,6 +301,11 @@ impl Graph {
     /// Make `value` the ref's.
     pub fn write(&mut self, number: u64, value: Value) -> Result<(), Error> {
         let holder = self.refs.get(&number).ok_or(Error::Gone)?;
+        let mut links = value.links.iter();
+        if !is_temporary(number) && links.any(|link| link.to.is_temporary()) {
+            return Err(Error::Temporary);
+        }
+
         let account = holder.account;
         let old = holder.value.as_ref().map_or(0, Value::cost);
         let new = value.cost();
@@ -276,7 +317,7 @@ impl Graph {
 
         let holder = self.refs.get_mut(&number).ok_or(Error::Gone)?;
         holder.value = Some(value);
-        self.changes.add(number);
+        self.note_change(number);
         Ok(())
     }
 
@@ -296,7 +337,7 @@ impl Graph {
             if !is_reached {
                 freed += REF_COST + holder.value.as_ref().map_or(0, Value::cost);
                 self.refs.remove(number);
-                self.changes.add(*number);
+                self.note_change(*number);
             }
             is_reached
         });
@@ -356,7 +397,7 @@ impl Graph {
     pub fn end(&mut self, account: u64) -> Result<(), Error> {
         let ended = self.account(account)?;
         let parent = ended.parent;
-        let parent = parent.expect("store: nobody has the top account's control");
+        let parent = parent.expect("store: nobody has a top account's control");
         let used = ended.used;
         self.account_mut(parent).children.remove(&account);
         self.discharge(parent, used + ACCOUNT_COST);
@@ -373,10 +414,10 @@ impl Graph {
             let above = ending.parent;
             for number in mem::take(&mut ending.refs) {
                 self.refs.remove(&number);
-                self.changes.add(number);
+                self.note_change(number);
             }
             self.accounts.remove(&next);
-            self.changes.add(next);
+            self.note_change(next);
             match above {
                 Some(above) if next != account => next = above,
                 _ => return Ok(()),

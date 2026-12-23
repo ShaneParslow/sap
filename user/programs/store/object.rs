@@ -4,6 +4,11 @@
 
 use sap_process::parent;
 
+/// In the number of every object that is temporary: a temporary account, or a ref of
+/// one's. All others are lasting, and the count both get their numbers from is always
+/// lower.
+pub const TEMPORARY: u64 = 1 << 57;
+
 /// An object, as one of its interfaces. The numbers of refs and of accounts are
 /// taken from one count and never used again, so a capability to an object that
 /// is gone is never to another.
@@ -36,14 +41,28 @@ impl Object {
         })
     }
 
-    /// Never 0: no object has the number 0.
-    pub fn badge(self) -> usize {
-        let (number, kind) = match self {
+    /// Its number, and the low bits of its badge.
+    fn parts(self) -> (u64, usize) {
+        match self {
             Object::Ref(number) => (number, 0),
             Object::ReadOnlyRef(number) => (number, 1),
             Object::Account(number) => (number, 2),
             Object::Control(number) => (number, 3),
-        };
+        }
+    }
+
+    /// Never 0: no object has the number 0.
+    pub fn badge(self) -> usize {
+        let (number, kind) = self.parts();
         (number << KIND_BITS) as usize | kind
     }
+
+    pub fn is_temporary(self) -> bool {
+        is_temporary(self.parts().0)
+    }
+}
+
+/// Whether the object `number` is temporary.
+pub fn is_temporary(number: u64) -> bool {
+    number & TEMPORARY != 0
 }

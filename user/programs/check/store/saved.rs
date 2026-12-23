@@ -34,10 +34,12 @@ const MANY: u64 = 400;
 /// How often the store is stopped while it saves.
 const STOPS: u64 = 16;
 
-/// A store that runs, on the disk of the device manager it was started with.
+/// A store that runs, on the disk of the device manager it was started with: its
+/// handle, and its two top accounts.
 struct Store {
     handle: usize,
     top: usize,
+    temporary: usize,
 }
 
 impl Store {
@@ -62,7 +64,7 @@ impl Store {
 
         let component = Component {
             routes: &[To::Serve, To::Client("log", "log"), To::Passed(0)],
-            exports: &["store"],
+            exports: &["lasting", "temporary"],
             takes_channels: true,
             reservation: memory,
             stack_pages: 16,
@@ -70,7 +72,11 @@ impl Store {
         };
         let started = start(info, &component, &[manager.devices]);
         let (handle, top) = started.expect("start a store");
-        Store { handle, top }
+        Store {
+            handle,
+            top,
+            temporary: top + 1,
+        }
     }
 
     /// End it, whatever it is doing.
@@ -88,8 +94,10 @@ impl Store {
     /// Check how it ended.
     fn forget(self, how: Ended) {
         assert_eq!(wait(self.handle), Ok(how));
-        let _ = slots::slot(self.top).delete();
-        slots::free_range(self.handle, 2);
+        for export in [self.top, self.temporary] {
+            let _ = slots::slot(export).delete();
+        }
+        slots::free_range(self.handle, 3);
     }
 }
 
@@ -135,8 +143,9 @@ pub fn check_saved(info: &Env) {
     drop(client);
     assert_eq!(slots::in_use(), slots_before, "every slot is given back");
     println!(
-        "a store on a disk has what was saved when it starts again, also after {STOPS} stops \
-         about when it saved, {done} of them later than that; saving a change takes {}",
+        "a store on a disk has what was saved when it starts again, and nothing temporary, also \
+         after {STOPS} stops about when it saved, {done} of them later than that; saving a \
+         change takes {}",
         microseconds(took)
     );
 }
@@ -159,6 +168,13 @@ fn check_kept(info: &Env, client: &Client, manager: &Manager) {
     let links = links.map(|link| link.number());
     let hash = client.set(&root, 1, &links);
     client.collect(&account).expect("collect");
+
+    // What is temporary isn't, though it is saved in the middle of it.
+    let unused = client.used(store.temporary).expect("usage");
+    let scratch = client.root(store.temporary).expect("its root");
+    client.set(&scratch, 2, &[inner.number()]);
+    client.create(store.temporary).expect("a temporary ref");
+    assert_eq!(client.save(store.temporary), Ok(false), "nothing to save");
     let usage = [client.usage(store.top), client.usage(&account)];
     let (_, limit) = usage[0].expect("usage");
     assert!(
@@ -176,6 +192,9 @@ fn check_kept(info: &Env, client: &Client, manager: &Manager) {
     assert_eq!((found.number, &found.hash), (1, &hash));
     let account = found.link(0);
     assert_eq!([client.usage(store.top), client.usage(account)], usage);
+    assert_eq!(client.used(store.temporary), Ok(unused), "a new one");
+    let scratch = client.root(store.temporary).expect("its root");
+    assert_eq!(client.read(&scratch).expect("read").hash, []);
 
     let inner = client
         .read(&client.root(account).expect("root"))

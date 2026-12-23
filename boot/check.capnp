@@ -1,7 +1,6 @@
 @0xbf27122c15ed85a9;
 # The default boot request (`SAP_BOOT=check`): the runtime and service
-# checks, a service for them to restart, a server that keeps channels, and a
-# store.
+# checks, a service for them to restart, and a server that keeps channels.
 # The resolver adds what else they import (the log); the resolver itself is
 # the supervisor's own.
 
@@ -19,7 +18,6 @@ const request :Resolver.Request = (
                (field = "keeper", export = (component = "keeper", name = "service"))]),
     (name = "restartable", program = "peer", settingsConstant = "restartable", onEnd = restart),
     (name = "keeper", program = "peer", settingsConstant = "keeper", onEnd = restart),
-    (name = "store", program = "store", onEnd = endComposition),
   ],
   grants = [
     (component = "check", held = "asidPool"),
@@ -27,6 +25,5 @@ const request :Resolver.Request = (
     (component = "check", held = "endComposition"),
     (component = "check", held = "memoryStatus"),
     (component = "check", held = "machine"),
-    (component = "store", held = "endComposition"),
   ],
 );

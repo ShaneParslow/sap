@@ -1,14 +1,14 @@
 //! The store (`interfaces/system/store.capnp`): keeps values, in refs that belong
 //! to storage accounts, for whoever has a capability to them.
 //!
-//! All of its objects are behind one endpoint, its export: the supervisor's
-//! clients of that call the top storage account, and each capability the store
-//! gives has a badge that says which object it is to (`object`). `serve`
-//! answers the calls; `graph` has the objects, and counts what each account
-//! uses; `value` is what a ref holds.
+//! All of its objects are behind one endpoint. The clients of its two exports call
+//! the top storage account of what is lasting and of what is temporary, and each
+//! capability the store gives has a badge that says which object it is to
+//! (`object`). `serve` answers the calls; `graph` has the objects, and counts what
+//! each account uses; `value` is what a ref holds.
 //!
-//! All of it is in memory. With a disk, the store also saves it there (`saved`),
-//! and starts from what is there; without, everything goes with the store.
+//! All of it is in memory. With a disk, the store also saves what is lasting there
+//! (`saved`), and starts from what is there; without, everything goes with the store.
 //!
 //! A store that ends takes along what isn't saved, so it mustn't run out of
 //! memory. What accounts may use together is limited to less than it has, and
@@ -58,7 +58,7 @@ use sap_rt::slots::{self, slot};
 use sap_rt::{account, print, println, startup, untyped};
 
 use crate::saved::Saved;
-use crate::serve::Service;
+use crate::serve::{Limits, Service};
 
 /// How many clients have a channel at once, and how many of the store's objects
 /// each uses on it. The others call through the kernel.
@@ -124,15 +124,18 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
 
     // Last, when the store has all else that it needs: what it saved may take
     // the rest of its memory.
-    let limit = bootstrap.get_limit();
+    let limits = Limits {
+        lasting: bootstrap.get_limit(),
+        temporary: bootstrap.get_temporary_limit(),
+    };
     let devices = startup::import(startup, bootstrap.get_devices());
-    let mut service = Service::new(limit);
+    let mut service = Service::new(limits);
     if let Some(devices) = devices {
         let may_make = bootstrap.get_make_volume();
         let timer = acceptor.timer().expect("store: a timer");
         // Its own as long as the store runs.
         let timer = ManuallyDrop::new(timer).number();
-        let find = || Saved::open(devices, may_make, limit, timer, startup.timer_hz);
+        let find = || Saved::open(devices, may_make, limits.lasting, timer, startup.timer_hz);
         if let Err(why) = service.open(find) {
             println!("store: {why:?}");
             sap_rt::exit(1)

@@ -13,7 +13,7 @@ const tally :Tally.TallyBootstrap = (isQuiet = true);
 const request :Resolver.Request = (
   components = [
     (name = "tally", program = "tally", settingsConstant = "tally", onEnd = endComposition,
-     routes = [(field = "state", export = (component = "store", name = "store"))]),
+     routes = [(field = "state", export = (component = "store", name = "lasting"))]),
     (name = "store", program = "store", settingsConstant = "store", onEnd = restart,
      routes = [(field = "devices", export = (component = "devices", name = "devices"))]),
     (name = "devices", program = "devices", onEnd = restart),

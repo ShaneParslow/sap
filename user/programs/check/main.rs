@@ -85,7 +85,7 @@ use sap_rt::slots::slot;
 use sap_rt::sys::Error;
 use sap_rt::{account, println, startup};
 use slots::check_slots;
-use store::{check_saved, check_store};
+use store::{check_saved, check_store, start_store};
 use timers::check_timers;
 
 /// What the checks work with: the startup record, the bootstrap message,
@@ -117,8 +117,10 @@ struct Env {
     keeper: usize,
     /// What the machine's memory is used for.
     memory_status: usize,
-    /// The top storage account of a store.
+    /// The top storage accounts of a store that check starts (`store::start_store`):
+    /// of what is lasting, and of what is temporary.
     store: usize,
+    temporary: usize,
     /// The machine's devices.
     machine: usize,
     /// The process's memory account.
@@ -200,7 +202,8 @@ fn env(startup: &'static Startup) -> Result<Env, capnp::Error> {
         restartable: import(imports.get_restartable()),
         keeper: import(imports.get_keeper()),
         memory_status: import(imports.get_memory_status()),
-        store: import(imports.get_store()),
+        store: 0,
+        temporary: 0,
         machine: import(imports.get_machine()),
         account: process_slot::ACCOUNT,
         untyped,
@@ -227,7 +230,7 @@ fn untyped_at_least(info: &Env, bits: u8) -> usize {
 fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     // SAFETY: the loader started this process with its startup record.
     let startup = unsafe { startup::record(a0) };
-    let env = env(startup).expect("check: bootstrap message");
+    let mut env = env(startup).expect("check: bootstrap message");
     let info = &env;
     sap_rt::print::set_log(info.log);
     runtime::start(Resources {
@@ -258,6 +261,8 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     check_log(info);
     check_restart(info);
     check_arguments(info);
+    (env.store, env.temporary) = start_store(info);
+    let info = &env;
     check_store(info);
     check_launcher(info);
     check_disk(info);

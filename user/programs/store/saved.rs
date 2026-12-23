@@ -61,8 +61,8 @@ pub struct Saved {
 
 impl Saved {
     /// Find the volume among the disks of the device manager at `devices`, or make
-    /// one on a blank disk if `may_make`; and the graph in it, whose accounts may
-    /// use `limit` bytes together. It is saved by itself by the server's timer, at
+    /// one on a blank disk if `may_make`; and the graph in it, whose lasting
+    /// accounts may use `limit` bytes together. It is saved by itself by the server's timer, at
     /// `timer`.
     pub fn open(
         devices: usize,

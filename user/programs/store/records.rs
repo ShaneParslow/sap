@@ -1,4 +1,4 @@
-//! The graph as the records of a volume (`sap_volume`), one for each ref and
+//! The graph as the records of a volume (`sap_volume`), one for each lasting ref and
 //! account, by its number. This is a part of the format on the disk: what is here
 //! can only be added to.
 //!
@@ -24,7 +24,7 @@ use sap_rpc::MAX_CAPABILITIES;
 use sap_volume::{Error, MAX_HEAD, Records};
 
 use crate::graph::Graph;
-use crate::object::Object;
+use crate::object::{Object, TEMPORARY};
 use crate::value::{Hash, Link, Value};
 
 const ACCOUNT: u64 = 1;
@@ -35,8 +35,9 @@ const _: () = assert!(3 + size_of::<Hash>() / 8 + 2 * MAX_CAPABILITIES <= MAX_HE
 
 impl Records for Graph {
     fn next(&self, from: u64, head: &mut Vec<u64>) -> Option<(u64, &[u64])> {
-        let account = self.accounts.range(from..).next();
-        let holder = self.refs.range(from..).next();
+        let lasting = from..TEMPORARY.max(from);
+        let account = self.accounts.range(lasting.clone()).next();
+        let holder = self.refs.range(lasting).next();
         // Refs and accounts share one count of numbers.
         let is_account = match (account, holder) {
             (Some((account, _)), Some((holder, _))) => account < holder,
@@ -101,8 +102,8 @@ pub fn add(graph: &mut Graph, number: u64, head: &[u64], body: &[u64]) -> Result
             let links = links.as_chunks().0.iter().map(|&[word, badge]| {
                 let to = Object::from_badge(badge as usize).ok_or(Error::Damaged)?;
                 let word = word as usize;
-                let is_inside = word < body.len();
-                is_inside.then_some(Link { word, to }).ok_or(Error::Damaged)
+                let is_valid = word < body.len() && !to.is_temporary();
+                is_valid.then_some(Link { word, to }).ok_or(Error::Damaged)
             });
             let links: Vec<Link> = links.collect::<Result<_, _>>()?;
             let value = Value {
