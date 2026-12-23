@@ -22,6 +22,7 @@ mod accounts;
 mod attacks;
 mod channels;
 mod cheri;
+mod disk;
 mod launcher;
 mod processes;
 mod resolver;
@@ -45,6 +46,10 @@ mod components {
         include!(concat!(env!("OUT_DIR"), "/counter/counter_capnp.rs"));
     }
     #[allow(clippy::all, dead_code)]
+    pub mod devices_capnp {
+        include!(concat!(env!("OUT_DIR"), "/devices/devices_capnp.rs"));
+    }
+    #[allow(clippy::all, dead_code)]
     pub mod launcher_capnp {
         include!(concat!(env!("OUT_DIR"), "/launcher/launcher_capnp.rs"));
     }
@@ -65,6 +70,7 @@ use channels::{
 };
 use cheri::check_cheri;
 use components::check_capnp::check_bootstrap;
+use disk::check_disk;
 use launcher::check_launcher;
 use processes::{check_compose, check_instances, check_log, check_process, check_restart};
 use resolver::check_arguments;
@@ -96,6 +102,8 @@ struct Env {
     counter_hash: [u8; 32],
     store_hash: [u8; 32],
     launcher_hash: [u8; 32],
+    devices_hash: [u8; 32],
+    virtio_block_hash: [u8; 32],
     resolver: usize,
     /// Whether user mode may use CHERI capabilities.
     cheri: bool,
@@ -108,6 +116,8 @@ struct Env {
     memory_status: usize,
     /// The top storage account of a store.
     store: usize,
+    /// The machine's devices.
+    machine: usize,
     /// The process's memory account.
     account: usize,
     /// Untyped memory, chunks of the account in consecutive slots,
@@ -173,6 +183,14 @@ fn env(startup: &'static Startup) -> Result<Env, capnp::Error> {
             .get_launcher_hash()?
             .try_into()
             .expect("check: the launcher's hash is 32 bytes"),
+        devices_hash: imports
+            .get_devices_hash()?
+            .try_into()
+            .expect("check: the device manager's hash is 32 bytes"),
+        virtio_block_hash: imports
+            .get_virtio_block_hash()?
+            .try_into()
+            .expect("check: the driver's hash is 32 bytes"),
         resolver: import(imports.get_resolver()),
         cheri: startup.flags & startup_flags::CHERI != 0,
         log: import(imports.get_log()),
@@ -180,6 +198,7 @@ fn env(startup: &'static Startup) -> Result<Env, capnp::Error> {
         keeper: import(imports.get_keeper()),
         memory_status: import(imports.get_memory_status()),
         store: import(imports.get_store()),
+        machine: import(imports.get_machine()),
         account: process_slot::ACCOUNT,
         untyped,
         untyped_list,
@@ -237,6 +256,7 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     check_arguments(info);
     check_store(info);
     check_launcher(info);
+    check_disk(info);
     check_accounts(info);
     check_attacks(info);
     check_cheri(info);

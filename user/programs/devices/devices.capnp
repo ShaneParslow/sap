@@ -1,0 +1,26 @@
+@0xf3a6d07b52e81c94;
+# The device manager as a component (`interfaces/system/component.capnp`): it
+# serves the machine's devices (`interfaces/system/devices.capnp`), through
+# drivers that it starts and pays for.
+#
+# It can be started again at any time: it takes everything made from the
+# machine's devices back first.
+
+using Component = import "/system/component.capnp";
+
+# Its bootstrap message. A capability is the index of one of its imports.
+# Its reservation covers the drivers of a few devices.
+struct DevicesBootstrap $Component.program("devices")
+    $Component.exports([(name = "devices", interface = "system/devices.capnp:Devices")])
+    $Component.defaultLimits((memory = (reservation = 10485760, limit = 33554432, processBits = 20),
+                              priority = 255, maxPriority = 255, cnodeBits = 9, stackPages = 16)) {
+  # The receive side of its export.
+  endpoint @0 :UInt32 $Component.serves("devices");
+  # The machine's devices (`machine.capnp`).
+  machine @1 :UInt32 $Component.held("machine");
+  # What it starts the drivers with.
+  supervisor @2 :UInt32 $Component.held("supervisor");
+  log @3 :UInt32 $Component.interface("system/log.capnp:Log");
+  # The driver of virtio block devices.
+  virtioBlock @4 :Data $Component.programHash("virtio-block");
+}

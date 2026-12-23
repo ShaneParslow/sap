@@ -6,13 +6,12 @@
 //! - the memory manager gets the machine's RAM, and serves memory accounts
 //!   from it (`interfaces/system/memory.capnp`);
 //! - the supervisor gets the root account, which is all of that memory, the
-//!   ASID pool, the programs it can start, and a composition to run
-//!   (`user/programs/supervisor`). Everything else runs under it.
+//!   ASID pool, the machine's devices (`machine`), the programs it can start,
+//!   and a composition to run (`user/programs/supervisor`). Everything else
+//!   runs under it.
 //!
 //! Then the root task only waits for one of them to end, which ends the
 //! boot. It keeps the originals of what it gave them.
-//! TODO: device memory and interrupts, for the supervisor to give to drivers
-//! (M8).
 //!
 //! Its output goes to the debug console, as there is no log yet.
 
@@ -23,6 +22,8 @@
 #![deny(implicit_provenance_casts, integer_to_ptr_transmutes)]
 
 extern crate alloc;
+
+mod machine;
 
 use alloc::vec::Vec;
 
@@ -114,7 +115,8 @@ fn sap_main(boot_info: usize, _: usize, _: usize) -> ! {
     let holder_rights = rights::WRITE | rights::GRANT_REPLY;
     let account = new_badged(accounts, holder_rights, ROOT_ACCOUNT as usize);
     let status = new_badged(accounts, holder_rights, MEMORY_STATUS as usize);
-    start_supervisor(&loader, account, status, ends);
+    let machine = machine::make(info, own);
+    start_supervisor(&loader, account, [status, machine], ends);
 
     wait(ends, new_object(own, object::REPLY, 0))
 }
@@ -201,9 +203,9 @@ fn start_memory_manager(loader: &Parent, accounts: usize, ram: &[usize], ends: u
 }
 
 /// Start the supervisor, made from memory of the root account, `account`,
-/// which it gets as its own, with the memory manager's `status`; its end is
-/// reported on `ends`.
-fn start_supervisor(loader: &Parent, account: usize, status: usize, ends: usize) {
+/// which it gets as its own, with the memory manager's status and the machine's
+/// devices, `holds`; its end is reported on `ends`.
+fn start_supervisor(loader: &Parent, account: usize, holds: [usize; 2], ends: usize) {
     let memory = new_slot();
     account::allocate(account, SUPERVISOR_BITS, slot(memory))
         .expect("root task: memory for the supervisor");
@@ -212,6 +214,8 @@ fn start_supervisor(loader: &Parent, account: usize, status: usize, ends: usize)
         ..*loader
     };
 
+    // As the build numbers them (`tools/manifests`).
+    let [status, machine] = holds;
     let launch = Launch {
         // It gives its components their priorities.
         max_priority: 255,
@@ -221,6 +225,7 @@ fn start_supervisor(loader: &Parent, account: usize, status: usize, ends: usize)
         imports: &[
             (slot::ASID_POOL, Give::Copy(rights::ALL)),
             (status, Give::Copy(rights::ALL)),
+            (machine, Give::Copy(rights::ALL)),
         ],
         bootstrap: SUPERVISOR_BOOTSTRAP,
         ..LAUNCH

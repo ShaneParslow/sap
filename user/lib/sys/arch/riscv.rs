@@ -39,6 +39,14 @@ pub fn time() -> u64 {
     value
 }
 
+/// Order memory and device accesses before this against those after it.
+#[inline(always)]
+pub fn device_fence() {
+    // SAFETY: only orders accesses. Without `nomem`, the compiler keeps them in
+    // order too.
+    unsafe { asm!("fence iorw, iorw", options(nostack)) };
+}
+
 /// The thread pointer register (`tp`), which holds the IPC buffer's
 /// address (the thread start convention).
 #[inline(always)]

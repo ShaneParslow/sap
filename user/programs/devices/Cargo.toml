@@ -1,0 +1,23 @@
+[package]
+name = "devices"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "devices"
+path = "main.rs"
+test = false
+bench = false
+
+[dependencies]
+capnp = { version = "0.27.2", default-features = false }
+fdt = "=0.1.5"
+sap-interfaces = { path = "../../lib/interfaces" }
+sap-process = { path = "../../lib/process" }
+sap-ring = { path = "../../lib/ring" }
+sap-rpc = { path = "../../lib/rpc" }
+sap-rt = { path = "../../lib/rt" }
+sap-virtio = { path = "../../lib/virtio" }
+
+[build-dependencies]
+sap-bindings = { path = "../../../tools/bindings" }

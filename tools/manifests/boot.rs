@@ -45,9 +45,9 @@ pub fn memory_bootstrap() -> Vec<u8> {
 }
 
 /// The supervisor's bootstrap message, for a process whose imports are the ASID
-/// pool and the memory manager's status: it can start `programs`, and its own
-/// composition is the resolver, which adds what the boot request `request` wants to
-/// it.
+/// pool, the memory manager's status and the machine's devices: it can start
+/// `programs`, and its own composition is the resolver, which adds what the boot
+/// request `request` wants to it.
 pub fn supervisor_bootstrap(programs: &[Program], request: &Request) -> Vec<u8> {
     let resolver = programs
         .iter()
@@ -60,6 +60,7 @@ pub fn supervisor_bootstrap(programs: &[Program], request: &Request) -> Vec<u8> 
     let mut root = message.init_root::<supervisor::Builder>();
     root.set_asid_pool(0);
     root.set_memory_status(1);
+    root.set_machine(2);
 
     let components = root.reborrow().init_composition().init_components(1);
     fill_resolver(components.get(0), resolver, &resolver_message);

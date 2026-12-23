@@ -26,6 +26,7 @@ const request :Resolver.Request = (
     (component = "check", held = "supervisor"),
     (component = "check", held = "endComposition"),
     (component = "check", held = "memoryStatus"),
+    (component = "check", held = "machine"),
     (component = "store", held = "endComposition"),
   ],
 );

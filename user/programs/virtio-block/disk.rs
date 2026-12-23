@@ -1,0 +1,266 @@
+//! A virtio block device (the specification, 5.2), one request at a time: a
+//! header that says what to do and where, the blocks, and a byte in which the
+//! device says how it went.
+
+use sap_rpc::Exception;
+use sap_rt::abi::rights;
+use sap_rt::address::mapped;
+use sap_rt::{account, interrupt, mapping, notification, vspace};
+use sap_virtio::{Buffer, Error, Queue, Registers, device};
+
+/// The unit in which the device counts.
+pub const BLOCK_SIZE: usize = 512;
+/// The most blocks in one request: a page of them, which is the buffer, and
+/// close to the longest answer on a channel.
+pub const MAX_COUNT: usize = PAGE / BLOCK_SIZE;
+
+const PAGE: usize = 4096;
+
+/// Where the device's three pages are mapped.
+const REGISTERS: usize = 0x30_0000_0000;
+const QUEUE: usize = REGISTERS + PAGE;
+const BUFFER: usize = QUEUE + PAGE;
+
+/// Where the header and the status byte are, in the queue's page.
+const HEADER: usize = Queue::REST;
+const STATUS: usize = HEADER + size_of::<Header>();
+
+/// Features of block devices, as bits.
+mod feature {
+    /// Writing fails.
+    pub const READ_ONLY: u64 = 1 << 5;
+    /// Writes may stay in a cache until a flush. Without it, they never do.
+    pub const FLUSH: u64 = 1 << 9;
+}
+
+/// Offset of the number of blocks, 64 bits, in the device's configuration.
+const COUNT: usize = 0;
+
+/// What a request asks for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+enum Kind {
+    Read = 0,
+    Write = 1,
+    Flush = 4,
+}
+
+#[repr(C)]
+struct Header {
+    kind: u32,
+    reserved: u32,
+    first: u64,
+}
+
+/// What the device may leave in the status byte, and what is there before.
+const DONE: u8 = 0;
+const UNSUPPORTED: u8 = 2;
+const UNWRITTEN: u8 = 0xff;
+
+/// The capabilities a disk is made of.
+pub struct Parts {
+    /// The frame with its registers, and the handler of its interrupt.
+    pub registers: usize,
+    pub interrupt: usize,
+    /// Two frames of RAM for the device: for the queue, the header and the
+    /// status; and for blocks.
+    pub queue: usize,
+    pub buffer: usize,
+    /// A notification for its interrupts alone.
+    pub notification: usize,
+}
+
+/// Why a disk can't be started.
+#[derive(Debug)]
+#[allow(dead_code, reason = "read by the panic message")]
+pub enum StartError {
+    /// The registers aren't those of a virtio block device.
+    NotADisk,
+    Device(Error),
+    Account(account::Error),
+    Kernel(sap_rt::sys::Error),
+}
+
+impl From<Error> for StartError {
+    fn from(error: Error) -> Self {
+        StartError::Device(error)
+    }
+}
+
+impl From<account::Error> for StartError {
+    fn from(error: account::Error) -> Self {
+        StartError::Account(error)
+    }
+}
+
+impl From<sap_rt::sys::Error> for StartError {
+    fn from(error: sap_rt::sys::Error) -> Self {
+        StartError::Kernel(error)
+    }
+}
+
+/// A block device that has started.
+pub struct Disk {
+    registers: Registers,
+    queue: Queue,
+    interrupt: usize,
+    notification: usize,
+    /// The physical addresses of the two pages of RAM.
+    queue_address: u64,
+    buffer_address: u64,
+    /// How many blocks it has.
+    count: u64,
+    /// The features chosen (`feature`).
+    features: u64,
+}
+
+impl Disk {
+    /// Start the device made of `parts`, whatever state it was left in.
+    pub fn start(parts: Parts) -> Result<Self, StartError> {
+        let granted = rights::READ | rights::WRITE;
+        mapping::map(parts.registers, REGISTERS, granted)?;
+        mapping::map(parts.queue, QUEUE, granted)?;
+        mapping::map(parts.buffer, BUFFER, granted)?;
+
+        // SAFETY: the page is mapped for good, and holds a device's registers.
+        let registers = unsafe { Registers::new(REGISTERS) };
+        if registers.device() != Some(device::BLOCK) {
+            return Err(StartError::NotADisk);
+        }
+        // This resets it, so it is done with whatever the last driver asked of
+        // it, and with the two pages.
+        let features = registers.begin(feature::READ_ONLY | feature::FLUSH)?;
+
+        let queue_address = vspace::frame_address(parts.queue)?;
+        // SAFETY: the page is mapped for good; this and the device alone use it,
+        // and the rest of it is for the header and the status.
+        let queue = unsafe { Queue::new(QUEUE, queue_address) };
+        registers.start_queue(0, &queue)?;
+
+        // From here on its interrupts arrive.
+        interrupt::set_notification(parts.interrupt, parts.notification)?;
+        interrupt::acknowledge(parts.interrupt)?;
+        registers.ready();
+
+        let [low, high] = [COUNT, COUNT + 4].map(|at| u64::from(registers.configuration(at)));
+        Ok(Disk {
+            registers,
+            queue,
+            interrupt: parts.interrupt,
+            notification: parts.notification,
+            queue_address: queue_address as u64,
+            buffer_address: vspace::frame_address(parts.buffer)? as u64,
+            count: high << 32 | low,
+            features,
+        })
+    }
+
+    /// How many blocks it has.
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.features & feature::READ_ONLY != 0
+    }
+
+    /// Fill `out`, whole blocks and at most `MAX_COUNT`, from block `first` on.
+    pub fn read(&mut self, first: u64, out: &mut [u8]) -> Result<(), Exception> {
+        assert!(out.len() <= PAGE);
+        self.request(Kind::Read, first, out.len())?;
+        // SAFETY: the buffer is mapped, a page long, and the device is done
+        // with it.
+        unsafe { mapped::<u8>(BUFFER).copy_to_nonoverlapping(out.as_mut_ptr(), out.len()) };
+        Ok(())
+    }
+
+    /// Write `data`, as long as `read` takes, from block `first` on.
+    pub fn write(&mut self, first: u64, data: &[u8]) -> Result<(), Exception> {
+        assert!(data.len() <= PAGE);
+        if self.is_read_only() {
+            return Err(Exception::failed("a read-only disk"));
+        }
+        // SAFETY: as in `read`: there is no request under way.
+        unsafe { mapped::<u8>(BUFFER).copy_from_nonoverlapping(data.as_ptr(), data.len()) };
+        self.request(Kind::Write, first, data.len())
+    }
+
+    /// Make the device keep everything written so far.
+    pub fn flush(&mut self) -> Result<(), Exception> {
+        if self.features & feature::FLUSH == 0 {
+            return Ok(());
+        }
+        self.request(Kind::Flush, 0, 0)
+    }
+
+    /// Have the device do `kind` with `length` bytes of the buffer, from block
+    /// `first` on, and wait until it has.
+    fn request(&mut self, kind: Kind, first: u64, length: usize) -> Result<(), Exception> {
+        let header = Header {
+            kind: kind as u32,
+            reserved: 0,
+            first,
+        };
+        let status = mapped::<u8>(QUEUE + STATUS);
+        // SAFETY: both are in the queue's page, past what the queue uses, and
+        // the device is done with them.
+        unsafe {
+            mapped::<Header>(QUEUE + HEADER).write_volatile(header);
+            status.write_volatile(UNWRITTEN);
+        }
+
+        let to_do = Buffer {
+            address: self.queue_address + HEADER as u64,
+            length: size_of::<Header>() as u32,
+            device_writes: false,
+        };
+        let blocks = Buffer {
+            address: self.buffer_address,
+            length: length as u32,
+            device_writes: kind == Kind::Read,
+        };
+        let outcome = Buffer {
+            address: self.queue_address + STATUS as u64,
+            length: 1,
+            device_writes: true,
+        };
+        // SAFETY: the driver's two pages, which nothing touches until `wait`
+        // returns.
+        unsafe {
+            if length == 0 {
+                self.queue.submit(&[to_do, outcome]);
+            } else {
+                self.queue.submit(&[to_do, blocks, outcome]);
+            }
+        }
+        self.registers.notify(0);
+        self.wait();
+
+        // SAFETY: as above.
+        match unsafe { status.read_volatile() } {
+            DONE => Ok(()),
+            UNSUPPORTED => Err(Exception::failed("the disk can't do that")),
+            _ => Err(Exception::failed("the disk failed")),
+        }
+    }
+
+    /// Sleep until the device is done with its request. A device that breaks
+    /// takes the driver with it, to be started again.
+    ///
+    /// TODO: give up on a device that never answers, once a program can wait
+    /// with a time limit.
+    fn wait(&self) {
+        while !self.queue.is_done() {
+            let waited = notification::wait(self.notification);
+            waited.expect("virtio-block: wait for an interrupt");
+            self.registers.take_interrupt();
+            // What the device did up to here is seen by the check above; what
+            // it does from here on interrupts again.
+            interrupt::acknowledge(self.interrupt).expect("virtio-block: acknowledge");
+            assert!(
+                !self.registers.is_broken(),
+                "virtio-block: the device is broken"
+            );
+        }
+    }
+}

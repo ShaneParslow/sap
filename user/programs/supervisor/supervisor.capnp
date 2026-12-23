@@ -25,6 +25,9 @@ struct SupervisorBootstrap $Component.program("supervisor") {
   # What the machine's memory is used for (`MemoryStatus`), to grant as
   # "memoryStatus" to components that look after the machine.
   memoryStatus @4 :UInt32 $Component.held("memoryStatus");
+  # The machine's devices (`machine.capnp`), to grant as "machine" to the
+  # device manager.
+  machine @5 :UInt32 $Component.held("machine");
 }
 
 struct Program {

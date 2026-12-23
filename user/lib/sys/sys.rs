@@ -41,6 +41,12 @@ pub fn time() -> u64 {
     crate::arch::time()
 }
 
+/// Order what this thread did before and does after, as a device sees it: writes
+/// to memory it shares with the device, and accesses to the device's registers.
+pub fn device_fence() {
+    crate::arch::device_fence();
+}
+
 /// The message registers within a system call's registers.
 pub(crate) fn message_registers(regs: &mut Registers) -> &mut [usize] {
     &mut regs[ipc::FIRST_MESSAGE..ipc::FIRST_MESSAGE + MESSAGE_REGISTERS]

@@ -36,6 +36,11 @@ struct CheckBootstrap $Component.program("check")
   storeHash @10 :Data $Component.programHash("store");
   # The hash of `launcher`, to start it with a state of check's.
   launcherHash @11 :Data $Component.programHash("launcher");
+  # The machine's devices, for a device manager that check starts and stops, and
+  # its hash and that of the driver it starts.
+  machine @12 :UInt32 $Component.held("machine");
+  devicesHash @13 :Data $Component.programHash("devices");
+  virtioBlockHash @14 :Data $Component.programHash("virtio-block");
 }
 
 # What the checks of the store keep in it.

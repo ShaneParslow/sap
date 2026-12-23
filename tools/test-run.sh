@@ -27,8 +27,8 @@
 #   catches a kernel spinning without progress.
 # - limit: SAP_LIMIT seconds in all (default 7200).
 #
-# SAP_QEMU_MEMORY gives the machine that much memory (QEMU's -m, e.g. 1G);
-# plain QEMU's default is 128 MiB, CHERI-QEMU's here 1 GiB.
+# The machine is that of tools/qemu.sh, which SAP_QEMU_MEMORY is for, with an
+# empty disk.
 #
 # The last line says how it ended: PASS, FAIL, IDLE, SILENT or LIMIT, with
 # the time taken. The exit status is 0 only for PASS.
@@ -96,18 +96,15 @@ main() {
     } >"$run/info"
   fi
 
+  # An empty disk of its own for each run. The script becomes QEMU (`exec`), so
+  # `pid` is QEMU's.
+  rm -f "$run/disk.img"
+  qemu=("$root/tools/qemu.sh")
   if [ "$cheri" = 1 ]; then
-    qemu=("$root/toolchain/out/qemu/bin/qemu-system-riscv64y" -machine virt -m 1G -nographic
-      -bios "$root/toolchain/out/opensbi/share/opensbi/l64pc128/generic/firmware/fw_jump.bin")
-  else
-    qemu=(qemu-system-riscv64 -machine virt -nographic -bios default)
-    if [ -n "${SAP_QEMU_MEMORY:-}" ]; then
-      qemu+=(-m "$SAP_QEMU_MEMORY")
-    fi
+    qemu+=(--cheri)
   fi
-
   start=$(date +%s)
-  "${qemu[@]}" -kernel "$run/sap-kernel" </dev/null >"$run/log" 2>&1 &
+  SAP_DISK="$run/disk.img" "${qemu[@]}" "$run/sap-kernel" </dev/null >"$run/log" 2>&1 &
   pid=$!
 
   # CPU ticks QEMU has used so far.

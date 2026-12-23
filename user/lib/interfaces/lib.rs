@@ -69,8 +69,18 @@ pub mod echo {
 }
 
 #[allow(clippy::all)]
+pub mod block_capnp {
+    include!(concat!(env!("OUT_DIR"), "/system/block_capnp.rs"));
+}
+
+#[allow(clippy::all)]
 pub mod component_capnp {
     include!(concat!(env!("OUT_DIR"), "/system/component_capnp.rs"));
+}
+
+#[allow(clippy::all)]
+pub mod devices_capnp {
+    include!(concat!(env!("OUT_DIR"), "/system/devices_capnp.rs"));
 }
 
 #[allow(clippy::all)]
@@ -81,6 +91,11 @@ pub mod launcher_capnp {
 #[allow(clippy::all)]
 pub mod log_capnp {
     include!(concat!(env!("OUT_DIR"), "/system/log_capnp.rs"));
+}
+
+#[allow(clippy::all)]
+pub mod machine_capnp {
+    include!(concat!(env!("OUT_DIR"), "/system/machine_capnp.rs"));
 }
 
 #[allow(clippy::all)]

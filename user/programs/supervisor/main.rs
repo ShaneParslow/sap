@@ -128,6 +128,9 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let memory_status = startup::import(startup, bootstrap.get_memory_status())
         .expect("supervisor: no memory status import");
     supervisor.hold("memoryStatus", memory_status);
+    let machine =
+        startup::import(startup, bootstrap.get_machine()).expect("supervisor: no machine import");
+    supervisor.hold("machine", machine);
     let compositions = supervisor
         .compositions()
         .expect("supervisor: its compositions");
