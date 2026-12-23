@@ -27,7 +27,9 @@ segment without a segment table; capability fields are indices into its table of
 words of the kernel message, with the label `sap_rpc::label::MESSAGE`, or it
 goes through the ring of a channel between client and server, which the
 supervisor makes on request (`sap_rt::channels`): for longer calls, and ones
-whose answer isn't waited for at once. `user/lib/rpc` implements both, and
+whose answer isn't waited for at once. On such a connection objects have
+numbers, and capability fields may hold those (`system/connection.capnp`).
+`user/lib/rpc` implements both, and
 programs use the generated client, server trait and `serve` of each interface
 (`sap_interfaces::rpc`). What goes wrong comes back as an exception.
 

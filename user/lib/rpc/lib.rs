@@ -21,16 +21,17 @@
 //!   their answers, for messages of any length and several calls at once; a
 //!   short one goes in the kernel's CALL all the same when the caller waits
 //!   for it anyway.
-//! - `listener` is the server's side of both.
+//! - `listener` is the server's side of both, and `objects` what each number is
+//!   that a connection's client uses instead of a capability.
 //!
 //! What differs from Cap'n Proto RPC between machines, all of it allowed by
 //! the protocol: a kernel capability in a message is a descriptor of kind
-//! `none` whose `attachedFd` is its place beside the message; the object a
-//! call is on is always `importedCap` 0, the one its capability is to; and
-//! a call answered by the kernel's REPLY has question 0.
+//! `none` whose `attachedFd` is its place beside the message; a call by the
+//! kernel is on `importedCap` 0, the object its capability is to, and its
+//! REPLY answers question 0; and a connection starts without `Bootstrap`: the
+//! client brings the capabilities it has (`Connection::adopt`).
 //!
-//! TODO: objects that are numbers of a connection; giving a call up;
-//! pipelining.
+//! TODO: giving a call up; pipelining.
 
 #![no_std]
 #![feature(strict_provenance_lints)]
@@ -43,6 +44,7 @@ mod direct;
 mod exception;
 mod listener;
 mod message;
+mod objects;
 mod opaque;
 
 /// Generated from `interfaces/system/rpc.capnp`.
@@ -51,8 +53,14 @@ mod rpc_capnp {
     include!(concat!(env!("OUT_DIR"), "/rpc_capnp.rs"));
 }
 
-pub use capabilities::{Capabilities, Gives, Window};
-pub use connection::{Connection, OPEN_CALLS, Question, Stash};
+/// Generated from `interfaces/system/connection.capnp`.
+#[allow(clippy::all, dead_code)]
+mod connection_capnp {
+    include!(concat!(env!("OUT_DIR"), "/connection_capnp.rs"));
+}
+
+pub use capabilities::{Capabilities, Field, Gives, Sent, Window};
+pub use connection::{Connection, Import, OPEN_CALLS, OnConnection, Question, Stash};
 pub use direct::{Object, label};
 pub use exception::{Exception, Kind};
 pub use listener::{Channels, ClientChannel, Listener, NoChannels};
@@ -60,6 +68,7 @@ pub use message::reader_options;
 pub use message::{
     Answer, Answered, CALL_WORDS, CAPABILITY_WORDS, Method, RETURN_WORDS, Reply, Request,
 };
+pub use objects::{Entry, Objects};
 pub use opaque::place as place_opaque;
 pub use sap_channel::{Give, MAX_CAPABILITIES};
 

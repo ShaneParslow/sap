@@ -172,6 +172,7 @@ fn write_exports(
         let mut out = list.reborrow().get(i as u32);
         out.set_name(export.get_name().unwrap());
         out.set_interface(schemas.interface(interface));
+        out.set_takes_channels(export.get_takes_channels());
     }
 }
 

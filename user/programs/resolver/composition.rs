@@ -99,6 +99,7 @@ fn describe(
         let mut entry = exports.reborrow().get(i as u32);
         entry.set_name(export.get_name()?);
         entry.set_interface(export.get_interface());
+        entry.set_takes_channels(export.get_takes_channels());
     }
 
     let mut imports = component.init_imports(this.routes.len() as u32);

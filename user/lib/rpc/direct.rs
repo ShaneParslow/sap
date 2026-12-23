@@ -30,9 +30,8 @@ pub mod label {
 /// The question of a call that is answered by the kernel's REPLY: there is no
 /// other to mistake it for.
 const QUESTION: u32 = 0;
-/// The object a capability is to, among those of its connection: the only
-/// one.
-/// TODO: more objects of one connection, by number.
+/// The object that a capability is to, or that a channel was made for. Others
+/// of a connection have numbers from 1 (`objects`).
 pub(crate) const TARGET: u32 = 0;
 
 /// Message words as the kernel's wrappers take them.

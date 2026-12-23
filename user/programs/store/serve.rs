@@ -9,21 +9,15 @@ use sap_interfaces::store_capnp::{
     ref_ as ref_methods, storage_account as account_methods, storage_control as control_methods,
 };
 use sap_process::parent;
-use sap_rpc::{Answer, Answered, Exception, Give, Gives, Kind, MAX_CAPABILITIES, Request};
-use sap_rt::abi::rights;
-use sap_rt::slots::{self, slot};
+use sap_rpc::{Answer, Answered, Exception, Field, Gives, Kind, MAX_CAPABILITIES, Request, Sent};
 
 use crate::graph::{Error, Graph};
 use crate::memory::Memory;
 use crate::object::Object;
 use crate::value::{self, Link, MAX_WORDS, Value};
 
-/// What capabilities to objects may do: call, with and for capabilities.
-const CLIENT_RIGHTS: usize = rights::WRITE | rights::GRANT | rights::GRANT_REPLY;
-
 /// Answer `request`, a call on the store or one of its objects.
 pub fn serve(service: &mut Service, request: &Request, answer: Answer) -> Answered {
-    service.outgoing.used = 0;
     service.memory.keep_reserve();
     // The clients of the export have badges of the supervisor's.
     let object = match request.badge {
@@ -52,50 +46,14 @@ pub fn serve(service: &mut Service, request: &Request, answer: Answer) -> Answer
 pub struct Service {
     graph: Graph,
     memory: Memory,
-    outgoing: Outgoing,
 }
 
 impl Service {
-    /// With a new graph, whose accounts may use `limit` bytes together, for the
-    /// capabilities to the endpoint in slot `endpoint`.
-    pub fn new(endpoint: usize, limit: u64) -> Self {
-        let first = slots::alloc_range(MAX_CAPABILITIES).expect("store: slots");
+    /// With a new graph, whose accounts may use `limit` bytes together.
+    pub fn new(limit: u64) -> Self {
         Service {
             graph: Graph::new(limit),
             memory: Memory::new(),
-            outgoing: Outgoing {
-                endpoint,
-                first,
-                used: 0,
-            },
-        }
-    }
-}
-
-/// Makes the capabilities that an answer gives.
-struct Outgoing {
-    endpoint: usize,
-    /// The first of `MAX_CAPABILITIES` slots for them, and how many of those
-    /// the answer being written uses.
-    first: usize,
-    used: usize,
-}
-
-impl Outgoing {
-    /// A new capability to `object`, to go with the answer.
-    fn give(&mut self, object: Object) -> Result<Give, Exception> {
-        assert!(self.used < MAX_CAPABILITIES);
-        let made = self.first + self.used;
-        self.used += 1;
-
-        // There may be one from an answer that ended as an exception.
-        let minted = slot(made).delete().and_then(|()| {
-            let endpoint = slot(self.endpoint);
-            slot(made).mint_from(endpoint, CLIENT_RIGHTS, object.badge())
-        });
-        match minted {
-            Ok(()) => Ok(Give::moved(made)),
-            Err(_) => Err(Exception::failed("making a capability")),
         }
     }
 }
@@ -129,9 +87,7 @@ impl ref_::Server for RefServer<'_> {
         mut results: ref_methods::read_results::Builder,
         gives: &mut Gives,
     ) -> Result<(), Exception> {
-        let Service {
-            graph, outgoing, ..
-        } = &mut *self.service;
+        let graph = &self.service.graph;
         let Some(value) = graph.read(self.number)? else {
             return Ok(());
         };
@@ -140,7 +96,7 @@ impl ref_::Server for RefServer<'_> {
         let mut capabilities = [None; MAX_CAPABILITIES];
         for (link, place) in value.links.iter().zip(&mut capabilities) {
             if graph.has(link.to) {
-                *place = Some((link.word, outgoing.give(link.to)?));
+                *place = Some((link.word, sent(link.to)));
             }
         }
 
@@ -161,11 +117,7 @@ impl ref_::Server for RefServer<'_> {
             return Err(Exception::failed("a ref that is only for reading"));
         }
 
-        let Service {
-            graph,
-            memory,
-            outgoing,
-        } = &mut *self.service;
+        let Service { graph, memory } = &mut *self.service;
         let old = graph.read(self.number)?;
         let current = old.map_or(&[][..], |value| &value.hash);
         if params.get_expected()? != current {
@@ -176,7 +128,7 @@ impl ref_::Server for RefServer<'_> {
         // One that makes room for others has to work when there is no memory.
         let is_growth_possible = memory.check();
         memory.use_reserve()?;
-        let value = received_value(outgoing.endpoint, request, params)?;
+        let value = received_value(request, params)?;
         if value.cost() > old.map_or(0, Value::cost) {
             is_growth_possible?;
         }
@@ -194,34 +146,34 @@ impl ref_::Server for RefServer<'_> {
         mut results: ref_methods::read_only_results::Builder,
         gives: &mut Gives,
     ) -> Result<(), Exception> {
-        let Service {
-            graph, outgoing, ..
-        } = &mut *self.service;
         let object = Object::ReadOnlyRef(self.number);
-        if !graph.has(object) {
+        if !self.service.graph.has(object) {
             return Err(Error::Gone.into());
         }
-        results.give_ref(gives, outgoing.give(object)?);
+        results.give_ref(gives, sent(object));
         Ok(())
     }
 }
 
+/// `object`, for an answer to give.
+fn sent(object: Object) -> Sent {
+    Sent::object(object.badge())
+}
+
 /// The value in the params of `write`. Its capabilities have to be the store's
-/// own, to `endpoint`.
+/// own.
 fn received_value(
-    endpoint: usize,
     request: &Request,
     params: ref_methods::write_params::Reader,
 ) -> Result<Value, Exception> {
     let mut words = [0; MAX_WORDS];
     let mut links = Vec::new();
     let len = params.value_opaque(request, &mut words, |arrived, word| {
-        let arrived = arrived.ok_or_else(|| Exception::failed("a capability didn't arrive"))?;
         // One that arrived may be in the value more than once.
         if links.len() == MAX_CAPABILITIES {
             return Err(Exception::failed("too many capabilities in a value"));
         }
-        let to = saved_object(endpoint, arrived)?;
+        let to = saved_object(arrived)?;
         links.push(Link { word, to });
         Ok(())
     })?;
@@ -231,10 +183,10 @@ fn received_value(
     Ok(Value::new(params.get_type(), &words[..len], &links))
 }
 
-/// What the capability in slot `arrived` is to, if it is one the store made to
-/// an object.
-fn saved_object(endpoint: usize, arrived: usize) -> Result<Object, Exception> {
-    let badge = slot(arrived).badge_on(endpoint).ok().flatten();
+/// What the capability that arrived in a field is to, if it is one the store made
+/// to an object.
+fn saved_object(arrived: Option<Field>) -> Result<Object, Exception> {
+    let badge = arrived.and_then(|arrived| arrived.own());
     badge
         .and_then(Object::from_badge)
         .ok_or_else(|| Exception::failed("a capability that isn't to an object of the store's"))
@@ -255,7 +207,7 @@ impl storage_account::Server for AccountServer<'_> {
         gives: &mut Gives,
     ) -> Result<(), Exception> {
         let root = self.service.graph.root(self.number)?;
-        results.give_ref(gives, self.service.outgoing.give(Object::Ref(root))?);
+        results.give_ref(gives, sent(Object::Ref(root)));
         Ok(())
     }
 
@@ -268,7 +220,7 @@ impl storage_account::Server for AccountServer<'_> {
     ) -> Result<(), Exception> {
         self.service.memory.check()?;
         let created = self.service.graph.create(self.number)?;
-        results.give_ref(gives, self.service.outgoing.give(Object::Ref(created))?);
+        results.give_ref(gives, sent(Object::Ref(created)));
         Ok(())
     }
 
@@ -292,15 +244,11 @@ impl storage_account::Server for AccountServer<'_> {
         mut results: account_methods::child_results::Builder,
         gives: &mut Gives,
     ) -> Result<(), Exception> {
-        let Service {
-            graph,
-            memory,
-            outgoing,
-        } = &mut *self.service;
+        let Service { graph, memory } = &mut *self.service;
         memory.check()?;
         let child = graph.child(self.number, params.get_limit())?;
-        results.give_account(gives, outgoing.give(Object::Account(child))?);
-        results.give_control(gives, outgoing.give(Object::Control(child))?);
+        results.give_account(gives, sent(Object::Account(child)));
+        results.give_control(gives, sent(Object::Control(child)));
         Ok(())
     }
 

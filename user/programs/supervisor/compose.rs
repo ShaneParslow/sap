@@ -90,7 +90,7 @@ impl Supervisor {
                 // with the composition, even if not all of it can be made.
                 self.composed_mut(c).members.push(name.clone());
                 let payer = self.instance(self.composed(c).caller).memory.control;
-                self.new_overhead(&name, Some(payer))?;
+                self.new_overhead(&name, component, Some(payer))?;
                 self.make_exports(&name, component)?;
                 self.composed_mut(c).pending.push(kept);
             }

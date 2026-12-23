@@ -77,13 +77,14 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
         endpoint,
         reply: new_reply(),
         space: process_slot::CNODE,
+        outgoing: slots::alloc_range(MAX_CAPABILITIES).expect("store: slots"),
         window: Window {
             space: process_slot::CNODE,
             first: slots::alloc_range(MAX_CAPABILITIES).expect("store: slots"),
             count: MAX_CAPABILITIES,
         },
     };
-    let mut service = Service::new(endpoint, bootstrap.get_limit());
+    let mut service = Service::new(bootstrap.get_limit());
     let mut answer = [0; MAX_MESSAGE_LENGTH];
     let error = listener.run(&mut [], &mut NoChannels, &mut answer, |request, answer| {
         serve::serve(&mut service, request, answer)

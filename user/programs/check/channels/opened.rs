@@ -8,13 +8,16 @@ use sap_interfaces::supervisor_capnp::OnEnd;
 use sap_interfaces::words;
 use sap_process::process_slot;
 use sap_ring::as_bytes_mut;
-use sap_rpc::{Connection, Error, Give, MAX_CAPABILITIES, Object, Stash, Window};
-use sap_rt::abi::fault;
+use sap_rpc::{
+    Caller, Connection, Error, Give, Import, MAX_CAPABILITIES, Object, OnConnection, Sent, Stash,
+    Window, label,
+};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
+use sap_rt::abi::{fault, rights};
 use sap_rt::account::ACCOUNT_COST;
 use sap_rt::channels::{self, Room};
 use sap_rt::sys::yield_now;
-use sap_rt::{account, println, slots};
+use sap_rt::{account, println, slots, sys};
 
 use super::slot;
 use crate::Env;
@@ -49,6 +52,7 @@ pub fn check_opened(info: &Env) {
     let room = Room::new(first, ROOM, 2).expect("room for channels");
 
     check_log_channel(info, &room);
+    check_undeclared(info, &room);
     check_server(info, &room, window);
 
     drop(room);
@@ -91,6 +95,8 @@ fn check_limit(info: &Env) {
         let serves = Component {
             routes: &[To::Serve("calls")],
             exports: &["calls"],
+            takes_channels: true,
+            stack_pages: 8,
             reservation: 0,
             ..Component::new(name, &info.peer_hash, &bootstrap[..len])
         };
@@ -192,6 +198,8 @@ fn check_kept_channel(info: &Env) {
     let server = Component {
         routes: &[To::Serve("calls")],
         exports: &["calls"],
+        takes_channels: true,
+        stack_pages: 8,
         ..Component::new("keeps", &info.peer_hash, &keeps[..keeps_len])
     };
     let client = Component {
@@ -233,23 +241,41 @@ fn check_dying_clients(info: &Env) {
 fn check_log_channel(info: &Env, room: &Room) {
     let mut buffer = [0; WORDS];
     let mut memory = [0; WORDS];
-    let channel = room.open(0, info.log, &mut buffer).expect("the log's");
-    let server = Object {
-        capability: info.log,
-        window: Window::NONE,
-    };
-    let mut log = log::Client(Connection::new(channel, server, Stash::none()));
+    let opened = room.open(0, info.log, &mut buffer).expect("the log's");
+    let mut connection = opened.connect(Window::NONE, Stash::none());
+    let object = connection.adopt(Give::copy(info.log), &mut memory);
+    let object = object.expect("the capability to the log");
 
     check_dying_clients(info);
 
     let text = [b'.'; LONG];
     let text = core::str::from_utf8(&text).unwrap();
+    let mut log = log::Client(connection.object(&object));
     let written = log.write(&mut memory, |params, _| {
         let mut line = params.init_text(LONG as u32 + 1);
         line.push_str(text);
         line.push_str("\n");
     });
     written.map(drop).expect("a long line");
+}
+
+/// A server whose export doesn't say that it takes channels gets none, though
+/// this one would: others may take the badge of a connection for a client's.
+fn check_undeclared(info: &Env, room: &Room) {
+    let (bootstrap, len) = peer_bootstrap(Mode::ServeOpened, 0);
+    let serves = Component {
+        routes: &[To::Serve("calls")],
+        exports: &["calls"],
+        stack_pages: 8,
+        ..Component::new("undeclared", &info.peer_hash, &bootstrap[..len])
+    };
+    let (handle, server) = start(info, &serves, &[]).expect("start");
+    let refused = room.open(0, server, &mut [0; 8]).map(drop);
+    assert_eq!(refused, Err(channels::Error::Refused), "it takes none");
+
+    stop(handle);
+    assert_eq!(wait(handle), Ok(Ended::Stopped));
+    slots::free_range(handle, 2);
 }
 
 /// A server that a client opens channels to, over and over, and that fails
@@ -259,67 +285,251 @@ fn check_server(info: &Env, room: &Room, window: Window) {
     let serves = Component {
         routes: &[To::Serve("calls")],
         exports: &["calls"],
+        takes_channels: true,
+        stack_pages: 8,
         on_end: OnEnd::Restart,
         ..Component::new("opened", &info.peer_hash, &bootstrap[..len])
     };
     let (handle, server) = start(info, &serves, &[]).expect("start");
-    let object = Object {
-        capability: server,
-        window,
-    };
     let mut buffer = [0; WORDS];
+    let mut memory = [0; WORDS];
 
     for _ in 0..MANY {
-        let channel = room.open(0, server, &mut buffer).expect("open");
-        let mut client = calls::Client(Connection::new(channel, object, Stash::none()));
-        check_calls_on(&mut client);
+        let mut connection = connect(room, server, &mut buffer, window);
+        let object = connection.adopt(Give::copy(server), &mut memory);
+        check_calls_on(&mut connection, &object.expect("adopt"));
     }
+    check_objects(room, server, window);
 
-    let channel = room.open(0, server, &mut buffer).expect("open");
-    for refused in [server, info.supervisor, process_slot::ACCOUNT, handle] {
+    let mut connection = connect(room, server, &mut buffer, window);
+    let object = connection.adopt(Give::copy(server), &mut memory);
+    let object = object.expect("adopt");
+    for refused in [
+        server,
+        info.resolver,
+        info.supervisor,
+        process_slot::ACCOUNT,
+        handle,
+    ] {
         let result = room.open(1, refused, &mut [0; WORDS]).map(drop);
         assert_eq!(
             result,
             Err(channels::Error::Refused),
-            "a second one, and what isn't an export's"
+            "a second one, a server that takes none, and other capabilities"
         );
     }
 
     // It fails: what was sent to it is lost, and the next one, behind the
     // same export, doesn't have the channel.
-    let mut client = calls::Client(Connection::new(channel, object, Stash::none()));
-    let mut memory = [0; WORDS];
+    let mut client = calls::Client(connection.object(&object));
     client.stop(&mut memory, |_, _| ()).map(drop).expect("stop");
     let failed = client.add(&mut memory, |_, _| ()).map(drop);
     assert!(matches!(failed, Err(Error::Kernel(_))), "{failed:?}");
-    let through = reverse(&mut client);
-    assert_eq!(through, Err(Error::Closed), "a channel to the old one");
-    drop(client);
+    let short = client.add(&mut memory, |_, _| ()).map(drop);
+    assert_eq!(short, Err(Error::Closed), "a channel to the old one");
+    assert_eq!(reverse(&mut client), Err(Error::Closed), "a long call");
+    drop(connection);
 
-    let channel = room.open(0, server, &mut buffer).expect("to the new one");
-    let mut client = calls::Client(Connection::new(channel, object, Stash::none()));
-    check_calls_on(&mut client);
+    let mut connection = connect(room, server, &mut buffer, window);
+    let foreign = calls::Client(connection.object(&object)).add(&mut memory, |_, _| ());
+    assert!(is_refused(foreign.map(drop)), "a number of the last one's");
+    let object = connection.adopt(Give::copy(server), &mut memory);
+    let object = object.expect("adopt");
+    check_calls_on(&mut connection, &object);
 
     // It is stopped for good.
     stop(handle);
-    let started = client.start_add(&mut memory, |_, _| ());
-    let ended = started.and_then(|sum| client.0.wait(sum, &mut memory).map(drop));
+    let started = calls::Client(connection.object(&object)).start_add(&mut memory, |_, _| ());
+    let ended = started.and_then(|sum| connection.wait(sum, &mut memory).map(drop));
     assert_eq!(ended, Err(Error::Closed), "its server is gone");
-    drop(client);
+    drop(connection);
     assert_eq!(wait(handle), Ok(Ended::Stopped));
     slots::free_range(handle, 2);
 }
 
-/// A short call, a long one, one not waited for at once, and capabilities
-/// both ways.
-fn check_calls_on(client: &mut calls::Client<Connection>) {
+/// A connection to the server that `server` calls, in place 0 of `room`.
+fn connect<'r>(
+    room: &'r Room,
+    server: usize,
+    buffer: &'r mut [u64],
+    window: Window,
+) -> Connection<'r> {
+    let opened = room.open(0, server, buffer).expect("open");
+    opened.connect(window, Stash::none())
+}
+
+/// Whether the server itself refused a call.
+fn is_refused(result: Result<(), Error>) -> bool {
+    matches!(result, Err(Error::Exception(_)))
+}
+
+/// What the objects of a connection are, and that a channel gives its client no
+/// more than its capabilities do. `server` calls the server.
+fn check_objects(room: &Room, server: usize, window: Window) {
+    let mut buffer = [0; WORDS];
     let mut memory = [0; WORDS];
+    let badge_of = |client: &mut calls::Client<OnConnection>| {
+        let mut memory = [0; WORDS];
+        let badge = client.who_am_i(&mut memory, |_, _| ())?;
+        Ok::<_, Error>(badge.get()?.get_badge())
+    };
+    let mut by_kernel = calls::Client(Object {
+        capability: server,
+        window,
+    });
+    let who = by_kernel.who_am_i(&mut memory, |_, _| ()).expect("who");
+    let own_badge = who.get().unwrap().get_badge();
+    drop(who);
+
+    // Another object of the server's, as a capability of check's own, and
+    // copies of it: one like it, and one that can't pass capabilities.
+    let given = slots::alloc_range(4).expect("slots");
+    let (copy, weak, minted) = (given + 1, given + 2, given + 3);
+    let next = by_kernel.next(&mut memory, |_, _| ()).expect("next");
+    let arrived = next.get().unwrap().calls_slot(&next.capabilities());
+    let arrived = arrived.expect("a capability, without a connection");
+    slot(given).move_from(slot(arrived)).expect("keep it");
+    drop(next);
+    slot(copy)
+        .copy_from(slot(given), rights::ALL)
+        .expect("copy");
+    slot(weak)
+        .copy_from(slot(given), rights::WRITE | rights::GRANT_REPLY)
+        .expect("a weaker copy");
+
+    // The server's own capability opens a channel, a weaker one doesn't.
+    let refused = room.open(0, weak, &mut buffer).map(drop);
+    assert_eq!(refused, Err(channels::Error::Refused), "it can't grant");
+    let opened = room.open(0, given, &mut buffer).expect("open with its own");
+    let on_channel = opened.server;
+    let mut connection = opened.connect(window, Stash::none());
+
+    // It gives access to nothing by itself, by the kernel and through the ring.
+    let nothing = calls::Client(&mut connection).who_am_i(&mut memory, |_, _| ());
+    assert!(
+        is_refused(nothing.map(drop)),
+        "the connection isn't an object"
+    );
+    let mut direct = calls::Client(Object::new(on_channel));
+    let nothing = direct.who_am_i(&mut memory, |_, _| ());
+    assert!(is_refused(nothing.map(drop)), "nor its capability");
+    let long = reverse(&mut calls::Client(&mut connection));
+    assert!(is_refused(long), "nor through the ring");
+    for refused in [weak, on_channel, process_slot::ACCOUNT, process_slot::NULL] {
+        let result = connection.adopt(Give::copy(refused), &mut memory);
+        assert!(is_refused(result.map(drop)), "not to be adopted");
+    }
+
+    // What it brings is what the capability is to; the server gives numbers.
+    let adopt = |connection: &mut Connection, capability| {
+        connection.adopt(Give::copy(capability), &mut [0; WORDS])
+    };
+    let first = adopt(&mut connection, server).expect("the export's");
+    let second = adopt(&mut connection, copy).expect("the server's own");
+    let badge = badge_of(&mut calls::Client(connection.object(&first)));
+    assert_eq!(badge, Ok(own_badge));
+    let badge = badge_of(&mut calls::Client(connection.object(&second)));
+    assert_eq!(badge, Ok(own_badge + 1));
+    let next = |connection: &mut Connection, object: &Import, memory: &mut [u64]| {
+        let mut client = calls::Client(connection.object(object));
+        let next = client.next(memory, |_, _| ()).expect("next");
+        let results = next.get().unwrap();
+        let given = next.capabilities();
+        (results.calls_import(&given), results.calls_slot(&given))
+    };
+    let (third, arrived) = next(&mut connection, &second, &mut memory);
+    assert_eq!(arrived, None, "a number, no capability");
+    let third = third.expect("a number");
+    let badge = badge_of(&mut calls::Client(connection.object(&third)));
+    assert_eq!(badge, Ok(own_badge + 2));
+
+    // Passed to the server, a number and a capability are the same object.
+    let who_is = |connection: &mut Connection, sent: Sent| {
+        let mut client = calls::Client(connection.object(&first));
+        let is = client
+            .who_is(&mut [0; WORDS], |mut params, gives| {
+                params.give_calls(gives, sent);
+            })
+            .map(|is| is.get().unwrap().get_badge());
+        is.ok()
+    };
+    assert_eq!(
+        who_is(&mut connection, Sent::from(&second)),
+        Some(own_badge + 1)
+    );
+    assert_eq!(
+        who_is(&mut connection, Sent::from(&third)),
+        Some(own_badge + 2)
+    );
+    let by_capability = Sent::from(Give::copy(copy));
+    assert_eq!(who_is(&mut connection, by_capability), Some(own_badge + 1));
+    let foreign = Sent::from(Give::copy(process_slot::ACCOUNT));
+    assert_eq!(who_is(&mut connection, foreign), None, "not the server's");
+
+    // A capability to a number that the server gave, which others can use.
+    let made = connection.capability(&third, slot(minted), &mut memory);
+    made.expect("a capability to it");
+    let who = calls::Client(Object::new(minted)).who_am_i(&mut memory, |_, _| ());
+    assert_eq!(who.unwrap().get().unwrap().get_badge(), own_badge + 2);
+    let brought = connection.capability(&second, slot(copy), &mut memory);
+    assert!(is_refused(brought), "the client has that one");
+
+    // With every number in use, an answer brings a capability.
+    let (fourth, _) = next(&mut connection, &first, &mut memory);
+    let fourth = fourth.expect("the last number");
+    let (fifth, arrived) = next(&mut connection, &first, &mut memory);
+    assert!(fifth.is_none() && arrived.is_some(), "no number left");
+    let full = adopt(&mut connection, server).map(drop);
+    assert!(is_refused(full), "nor for one more capability");
+    connection.release(fourth).expect("release");
+    let again = adopt(&mut connection, copy).expect("room again");
+
+    // Revoked by whoever has the first of them, all that was made from it is
+    // gone, on the connection too.
+    slot(given).revoke().expect("revoke");
+    for revoked in [&second, &again] {
+        let badge = badge_of(&mut calls::Client(connection.object(revoked)));
+        assert!(is_refused(badge.map(drop)), "revoked");
+        assert_eq!(who_is(&mut connection, Sent::from(revoked)), None);
+    }
+    let badge = badge_of(&mut calls::Client(connection.object(&first)));
+    assert_eq!(badge, Ok(own_badge), "another one stays");
+
+    // Once the channel is gone, its capability is to nothing.
+    slot(copy)
+        .copy_from(slot(on_channel), rights::ALL)
+        .expect("copy the connection's");
+    drop(connection);
+    let mut left = calls::Client(Object::new(copy));
+    let mut result = left.who_am_i(&mut memory, |_, _| ()).map(drop);
+    while is_refused(result) {
+        // The server hears of it in its own time.
+        yield_now();
+        result = left.who_am_i(&mut memory, |_, _| ()).map(drop);
+    }
+    let no_channel = Err(Error::Kernel(sys::Error(label::NO_CHANNEL)));
+    assert_eq!(result, no_channel, "not a client of the export's");
+
+    for index in given..given + 4 {
+        let _ = slot(index).delete();
+    }
+    slots::free_range(given, 4);
+}
+
+/// A short call, a long one, one not waited for at once, and capabilities
+/// both ways, on `object`.
+fn check_calls_on(connection: &mut Connection, object: &Import) {
+    let mut memory = [0; WORDS];
+    let client = &mut calls::Client(connection.object(object));
     let sum = client.add(&mut memory, |mut params, _| params.set_a(3));
     assert_eq!(sum.unwrap().get().unwrap().get_sum(), 3);
     reverse(client).expect("a long call");
 
     let started = client.start_add(&mut memory, |mut params, _| params.set_b(4));
-    let sum = client.0.wait(started.expect("start"), &mut memory);
+    let sum = client
+        .0
+        .connection
+        .wait(started.expect("start"), &mut memory);
     assert_eq!(sum.unwrap().get().unwrap().get_sum(), 4);
 
     let stored = client.store(&mut memory, |mut params, gives| {
@@ -334,7 +544,7 @@ fn check_calls_on(client: &mut calls::Client<Connection>) {
 }
 
 /// Have a text turned round that is too long for a kernel call.
-fn reverse(client: &mut calls::Client<Connection>) -> Result<(), Error> {
+fn reverse(client: &mut calls::Client<impl Caller>) -> Result<(), Error> {
     let mut text = [b'x'; LONG];
     text[0] = b'a';
     let text = core::str::from_utf8(&text).unwrap();

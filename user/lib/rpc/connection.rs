@@ -11,19 +11,25 @@
 use core::marker::PhantomData;
 
 use capnp::traits::Owned;
-use sap_channel::{Channel, Message, Received};
+use sap_channel::{Channel, Give, Message, Received};
 use sap_sys::abi::message::MAX_MESSAGE_LENGTH;
+use sap_sys::cnode::SlotRef;
 
 use crate::capabilities::{Arrived, Window};
+use crate::connection_capnp::connection as methods;
 use crate::direct::{self, Object, TARGET, label};
 use crate::message::{self, Method, Reply, as_bytes, as_words};
-use crate::{Caller, Error, Gives, Start};
+use crate::objects::{ADOPT, CAPABILITY, INTERFACE};
+use crate::{Caller, Error, Gives, Sent, Start};
 
 /// How many calls started and not waited for a connection holds.
 pub const OPEN_CALLS: usize = 8;
 
 /// The kind of a channel's messages that are RPC messages.
 pub(crate) const KIND: u32 = 1;
+
+/// The words of a message that releases an object.
+const RELEASE_WORDS: usize = 8;
 
 /// Where answers are kept that arrive before anyone waits for them: each open
 /// call has an equal part. What doesn't fit its part is lost, and waiting for
@@ -65,6 +71,13 @@ pub struct Question<R> {
     results: PhantomData<R>,
 }
 
+/// An object of the server's that this end of a connection may use, by its
+/// number there, which means nothing elsewhere. The server has a place for each
+/// until the connection ends or `Connection::release` gets it.
+#[must_use = "the server keeps a place for it until it is released"]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Import(pub(crate) u32);
+
 /// An open call.
 struct Open {
     question: u32,
@@ -95,6 +108,62 @@ impl<'b> Connection<'b> {
             stash,
             open: [const { None }; OPEN_CALLS],
             next_question: 1,
+        }
+    }
+
+    /// The object that `capability` is to, a capability to this connection's
+    /// server, to call and pass on it. `words` is the memory for the messages.
+    pub fn adopt(&mut self, capability: Give, words: &mut [u64]) -> Result<Import, Error> {
+        let method = Method {
+            interface: INTERFACE,
+            ordinal: ADOPT,
+        };
+        let reply = self.call::<methods::adopt_params::Owned, methods::adopt_results::Owned>(
+            method,
+            words,
+            |params, gives| gives.set(params.into_reader(), 0, capability),
+        )?;
+        let object = reply.capabilities().import(reply.get()?, 0);
+        object.ok_or(Error::Malformed)
+    }
+
+    /// A capability to `object`, which came in an answer, moved into the empty
+    /// slot `to`: to pass to others than its server.
+    pub fn capability(
+        &mut self,
+        object: &Import,
+        to: SlotRef,
+        words: &mut [u64],
+    ) -> Result<(), Error> {
+        let method = Method {
+            interface: INTERFACE,
+            ordinal: CAPABILITY,
+        };
+        let space = self.server.window.space;
+        let reply = self
+            .call::<methods::capability_params::Owned, methods::capability_results::Owned>(
+                method,
+                words,
+                |params, gives| gives.set(params.into_reader(), 0, Sent::from(object)),
+            )?;
+        let arrived = reply.capabilities().get(reply.get()?, 0);
+        let arrived = arrived.ok_or(Error::Malformed)?;
+        to.move_from(SlotRef::new(space, arrived))
+            .map_err(Error::Kernel)
+    }
+
+    /// Say that `object` isn't used any more. Doesn't wait for the server.
+    pub fn release(&mut self, object: Import) -> Result<(), Error> {
+        let mut words = [0; RELEASE_WORDS];
+        let len = message::write_release(&mut words, object.0);
+        self.send(0, &words[..len], &Gives::new(0, None))
+    }
+
+    /// The object `.0`, to call it on this connection.
+    pub fn object<'c>(&'c mut self, object: &Import) -> OnConnection<'c, 'b> {
+        OnConnection {
+            connection: self,
+            target: object.0,
         }
     }
 
@@ -217,15 +286,17 @@ fn copy(message: &Message, words: &mut [u64]) -> Result<usize, Error> {
     Ok(body.len())
 }
 
-impl Caller for Connection<'_> {
-    fn call<'m, P: Owned, R: Owned>(
+impl Connection<'_> {
+    /// `Caller::call` on object `target`.
+    fn call_on<'m, P: Owned, R: Owned>(
         &mut self,
+        target: u32,
         method: Method,
         words: &'m mut [u64],
         build: impl FnOnce(P::Builder<'_>, &mut Gives),
     ) -> Result<Reply<'m, R>, Error> {
         let question = self.number();
-        let (len, gives) = message::write_call::<P>(words, question, TARGET, method, build);
+        let (len, gives) = message::write_call::<P>(words, question, target, method, build);
         if self.server.capability == 0 {
             self.send(question, &words[..len], &gives)?;
             return self.answer(question, words);
@@ -233,13 +304,14 @@ impl Caller for Connection<'_> {
 
         // In the CALL itself, unless capabilities go along: the kernel would
         // move them even if the server doesn't take the call.
-        let none = Gives::new(0);
+        let none = Gives::new(0, None);
         if len <= MAX_MESSAGE_LENGTH && gives.as_slice().is_empty() {
             let reply = direct::ask(&self.server, label::MESSAGE, words, len, &none)?;
             match reply.label {
                 label::MESSAGE => return Reply::read(&words[..reply.len], question, reply.arrived),
                 label::IN_RING => return self.answer(question, words),
                 label::BUSY => {}
+                label::NO_CHANNEL => return Err(Error::Closed),
                 error => return Err(Error::Kernel(sap_sys::sys::Error(error))),
             }
         }
@@ -255,9 +327,11 @@ impl Caller for Connection<'_> {
     }
 }
 
-impl Start for Connection<'_> {
-    fn start<P: Owned, R: Owned>(
+impl Connection<'_> {
+    /// `Start::start` on object `target`.
+    fn start_on<P: Owned, R: Owned>(
         &mut self,
+        target: u32,
         method: Method,
         words: &mut [u64],
         build: impl FnOnce(P::Builder<'_>, &mut Gives),
@@ -265,7 +339,7 @@ impl Start for Connection<'_> {
         let free = self.open.iter().position(Option::is_none);
         let free = free.ok_or(Error::TooManyOpen)?;
         let number = self.number();
-        let (len, gives) = message::write_call::<P>(words, number, TARGET, method, build);
+        let (len, gives) = message::write_call::<P>(words, number, target, method, build);
 
         // Open before it is sent: its answer may arrive while the end of it
         // still waits for room.
@@ -281,6 +355,60 @@ impl Start for Connection<'_> {
             number,
             results: PhantomData,
         })
+    }
+}
+
+/// The object that the channel was made for, if it was made for one. On a
+/// channel that a client opened, only the connection itself answers here.
+impl Caller for Connection<'_> {
+    fn call<'m, P: Owned, R: Owned>(
+        &mut self,
+        method: Method,
+        words: &'m mut [u64],
+        build: impl FnOnce(P::Builder<'_>, &mut Gives),
+    ) -> Result<Reply<'m, R>, Error> {
+        self.call_on::<P, R>(TARGET, method, words, build)
+    }
+}
+
+impl Start for Connection<'_> {
+    fn start<P: Owned, R: Owned>(
+        &mut self,
+        method: Method,
+        words: &mut [u64],
+        build: impl FnOnce(P::Builder<'_>, &mut Gives),
+    ) -> Result<Question<R>, Error> {
+        self.start_on::<P, R>(TARGET, method, words, build)
+    }
+}
+
+/// An object of a connection's (`Connection::object`).
+pub struct OnConnection<'c, 'b> {
+    pub connection: &'c mut Connection<'b>,
+    target: u32,
+}
+
+impl Caller for OnConnection<'_, '_> {
+    fn call<'m, P: Owned, R: Owned>(
+        &mut self,
+        method: Method,
+        words: &'m mut [u64],
+        build: impl FnOnce(P::Builder<'_>, &mut Gives),
+    ) -> Result<Reply<'m, R>, Error> {
+        self.connection
+            .call_on::<P, R>(self.target, method, words, build)
+    }
+}
+
+impl Start for OnConnection<'_, '_> {
+    fn start<P: Owned, R: Owned>(
+        &mut self,
+        method: Method,
+        words: &mut [u64],
+        build: impl FnOnce(P::Builder<'_>, &mut Gives),
+    ) -> Result<Question<R>, Error> {
+        self.connection
+            .start_on::<P, R>(self.target, method, words, build)
     }
 }
 

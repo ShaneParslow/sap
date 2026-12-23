@@ -333,6 +333,8 @@ pub struct Component<'a> {
     pub bootstrap: &'a [u8],
     pub routes: &'a [To<'a>],
     pub exports: &'a [&'a str],
+    /// Whether all of its exports do.
+    pub takes_channels: bool,
     pub on_end: OnEnd,
     pub reservation: u64,
     /// What the program's own schema declares: only the resolver reads that.
@@ -347,6 +349,7 @@ impl<'a> Component<'a> {
             bootstrap,
             routes: &[],
             exports: &[],
+            takes_channels: false,
             on_end: OnEnd::Forget,
             reservation: 2 << 20,
             stack_pages: 4,
@@ -362,7 +365,9 @@ pub fn fill(mut c: component::Builder, component: &Component) {
     c.set_on_end(component.on_end);
     let mut exports = c.reborrow().init_exports(component.exports.len() as u32);
     for (i, name) in component.exports.iter().enumerate() {
-        exports.reborrow().get(i as u32).set_name(name);
+        let mut export = exports.reborrow().get(i as u32);
+        export.set_name(name);
+        export.set_takes_channels(component.takes_channels);
     }
     let mut limits = c.reborrow().init_limits();
     let mut terms = limits.reborrow().init_memory();
@@ -638,12 +643,32 @@ pub fn check_compose(info: &Env) {
     );
 }
 
+/// Starting a component leaves nothing behind, in the supervisor's own memory
+/// either, which no account of check's shows: after a few, the machine has as
+/// much in use as after many more.
+fn check_starts_leave_nothing(info: &Env) {
+    let (bootstrap, len) = peer_bootstrap(Mode::Exit(7), 0);
+    let exits = Component::new("exits", &info.peer_hash, &bootstrap[..len]);
+    let held_after = |rounds| {
+        for _ in 0..rounds {
+            let (handle, _) = start(info, &exits, &[]).expect("start");
+            assert_eq!(wait(handle), Ok(Ended::Exited(7)), "an exit");
+            slots::free(handle);
+        }
+        let books = account::machine_memory(info.memory_status);
+        books.expect("the status").held
+    };
+    let few = held_after(4);
+    assert_eq!(held_after(40), few, "what the machine holds");
+}
+
 /// The Supervisor interface: start `peer` by its hash, paid from check's
 /// account; hear how it ended (an exit code, a fault, a stop) and see the
 /// memory come back; each kind of route; restart behind an export of its
 /// own; and the refusals.
 pub fn check_instances(info: &Env) {
     let peer = info.peer_hash;
+    check_starts_leave_nothing(info);
     let used = || account::usage(info.account).expect("check's account").used;
     let before = used();
 

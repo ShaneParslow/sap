@@ -1,7 +1,8 @@
 //! Capability fields. In a message, a field that is a capability holds an
 //! index into the message's table of capabilities (`Payload.capTable` in
 //! `interfaces/system/rpc.capnp`), and the table says where each is: here,
-//! at which place beside the message the kernel moves it.
+//! at which place beside the message the kernel moves it, or which number of the
+//! connection it is (`objects`).
 //!
 //! capnp-rust has accessors for these fields only with its own RPC code,
 //! which sap doesn't use, so the accessors are generated
@@ -14,6 +15,9 @@ use capnp::traits::IntoInternalStructReader;
 use sap_channel::{Give, MAX_CAPABILITIES, Received};
 use sap_sys::cnode::SlotRef;
 
+use crate::connection::Import;
+use crate::exception::Exception;
+use crate::objects::{Hosting, Objects};
 use crate::opaque;
 use crate::rpc_capnp::{cap_descriptor, payload};
 
@@ -99,19 +103,70 @@ impl Drop for Arrived {
     }
 }
 
+/// What a server's own objects are recognised by in a call: the endpoint it
+/// receives on, in the root CNode `space`, and the numbers of the caller's
+/// connection, if it has one.
+#[derive(Clone, Copy)]
+pub(crate) struct Host<'a> {
+    pub endpoint: usize,
+    pub space: usize,
+    pub objects: Option<&'a Objects<'a>>,
+}
+
 /// The capabilities that came with a message.
 #[derive(Clone, Copy)]
 pub struct Capabilities<'a> {
     table: Option<struct_list::Reader<'a, cap_descriptor::Owned>>,
     received: Received,
+    /// Of a call: its server's.
+    host: Option<Host<'a>>,
+}
+
+/// What a capability field of a message has.
+#[derive(Clone, Copy)]
+pub struct Field<'a> {
+    descriptor: cap_descriptor::Reader<'a>,
+    received: Received,
+    host: Option<Host<'a>>,
+}
+
+impl Field<'_> {
+    /// The slot its capability arrived in; none if it is a number, or didn't
+    /// arrive.
+    pub fn slot(&self) -> Option<usize> {
+        let place = usize::from(self.descriptor.get_attached_fd());
+        self.received.get(place)
+    }
+
+    /// The badge of the object it is to, one of the server's that got the call,
+    /// whether a capability arrived or a number of the connection's. None if it
+    /// is anything else, or was revoked.
+    pub fn own(&self) -> Option<usize> {
+        let host = self.host?;
+        match self.descriptor.which() {
+            Ok(cap_descriptor::ReceiverHosted(number)) => {
+                host.objects?.badge(number, host.endpoint)
+            }
+            _ => {
+                let arrived = SlotRef::new(host.space, self.slot()?);
+                arrived.badge_on(host.endpoint).ok().flatten()
+            }
+        }
+    }
 }
 
 impl<'a> Capabilities<'a> {
-    /// Those of `payload`, whose kernel capabilities are `received`.
-    pub(crate) fn new(payload: Option<payload::Reader<'a>>, received: Received) -> Self {
+    /// Those of `payload`, whose kernel capabilities are `received`; of a call,
+    /// with its server's `host`.
+    pub(crate) fn new(
+        payload: Option<payload::Reader<'a>>,
+        received: Received,
+        host: Option<Host<'a>>,
+    ) -> Self {
         Capabilities {
             table: payload.and_then(|payload| payload.get_cap_table().ok()),
             received,
+            host,
         }
     }
 
@@ -123,6 +178,44 @@ impl<'a> Capabilities<'a> {
     /// (`CNODE_IDENTIFY`), or the server whose object it is
     /// (`CNODE_READ_BADGE`): the sender chose it.
     pub fn get<'s>(&self, of: impl IntoInternalStructReader<'s>, field: usize) -> Option<usize> {
+        self.field(of, field)?.slot()
+    }
+
+    /// For a server: the badge of the object of its own that pointer field
+    /// `field` of `of` is to (`Field::own`).
+    pub fn own<'s>(&self, of: impl IntoInternalStructReader<'s>, field: usize) -> Option<usize> {
+        self.field(of, field)?.own()
+    }
+
+    /// For a caller: the object that pointer field `field` of `of`, in results,
+    /// is, if it came as a number of the connection's. It is in use until it is
+    /// given to `Connection::release`.
+    pub fn import<'s>(
+        &self,
+        of: impl IntoInternalStructReader<'s>,
+        field: usize,
+    ) -> Option<Import> {
+        match self.field(of, field)?.descriptor.which() {
+            Ok(cap_descriptor::SenderHosted(number)) => Some(Import(number)),
+            _ => None,
+        }
+    }
+
+    /// The number the caller passed in pointer field `field` of `of`, whatever
+    /// it is.
+    pub(crate) fn number<'s>(
+        &self,
+        of: impl IntoInternalStructReader<'s>,
+        field: usize,
+    ) -> Option<u32> {
+        match self.field(of, field)?.descriptor.which() {
+            Ok(cap_descriptor::ReceiverHosted(number)) => Some(number),
+            _ => None,
+        }
+    }
+
+    /// What pointer field `field` of `of` has. None if it is empty.
+    fn field<'s>(&self, of: impl IntoInternalStructReader<'s>, field: usize) -> Option<Field<'a>> {
         // A sender with an older version of the struct has no such field.
         let (words, _) = pointers(of).as_chunks::<WORD>();
         let word = u64::from_le_bytes(*words.get(field)?);
@@ -133,10 +226,13 @@ impl<'a> Capabilities<'a> {
         self.at((word >> 32) as u32)
     }
 
-    /// The slot of the capability that is entry `index` of the message's table.
-    pub(crate) fn at(&self, index: u32) -> Option<usize> {
-        let descriptor = self.table?.try_get(index)?;
-        self.received.get(usize::from(descriptor.get_attached_fd()))
+    /// Entry `index` of the message's table.
+    pub(crate) fn at(&self, index: u32) -> Option<Field<'a>> {
+        Some(Field {
+            descriptor: self.table?.try_get(index)?,
+            received: self.received,
+            host: self.host,
+        })
     }
 }
 
@@ -153,47 +249,108 @@ pub(crate) fn word_of<'a>(
     is_there.then(|| (pointers.as_ptr().addr() - start) / WORD + field)
 }
 
+/// What goes into a capability field of a message.
+#[derive(Clone, Copy, Debug)]
+pub struct Sent(What);
+
+#[derive(Clone, Copy, Debug)]
+enum What {
+    /// A capability, moved or copied by the kernel.
+    Capability(Give),
+    /// The object that the sender's connection calls by this number.
+    Import(u32),
+    /// The server's own object with this badge: a number of the caller's
+    /// connection, or a capability.
+    Object(usize),
+    /// The same, always as a capability.
+    Minted(usize),
+    /// A number the caller's connection has already.
+    Numbered(u32),
+    /// The server's object with the badge, by the number it got for this answer.
+    Given { number: u32, badge: usize },
+}
+
+impl Sent {
+    /// In an answer: the server's own object whose capabilities have `badge`.
+    pub fn object(badge: usize) -> Self {
+        Sent(What::Object(badge))
+    }
+
+    pub(crate) fn minted(badge: usize) -> Self {
+        Sent(What::Minted(badge))
+    }
+
+    pub(crate) fn numbered(number: u32) -> Self {
+        Sent(What::Numbered(number))
+    }
+}
+
+impl From<Give> for Sent {
+    fn from(give: Give) -> Self {
+        Sent(What::Capability(give))
+    }
+}
+
+impl From<&Import> for Sent {
+    fn from(import: &Import) -> Self {
+        Sent(What::Import(import.0))
+    }
+}
+
 /// The capabilities to send with a message, noted as its fields are written.
 pub struct Gives {
     /// Where the message being written starts.
     start: usize,
-    gives: [Give; MAX_CAPABILITIES],
+    sent: [Sent; MAX_CAPABILITIES],
     /// The word of the message whose field each is.
     fields: [usize; MAX_CAPABILITIES],
     count: usize,
+    /// Those the kernel moves beside the message, once it is written.
+    gives: [Give; MAX_CAPABILITIES],
+    gives_count: usize,
+    /// For an answer: where the server's own objects come from.
+    hosting: Option<Hosting>,
     /// The value of unknown type in the message, if it has one: the word of its
     /// field, and the first of its own.
     opaque: Option<(usize, usize)>,
 }
 
 impl Gives {
-    pub(crate) fn new(start: usize) -> Self {
+    pub(crate) fn new(start: usize, hosting: Option<Hosting>) -> Self {
         Gives {
             start,
-            gives: [Give::copy(0); MAX_CAPABILITIES],
+            sent: [Give::copy(0).into(); MAX_CAPABILITIES],
             fields: [0; MAX_CAPABILITIES],
             count: 0,
+            gives: [Give::copy(0); MAX_CAPABILITIES],
+            gives_count: 0,
+            hosting,
             opaque: None,
         }
     }
 
-    /// Put `give` into pointer field `field` of `of`, a struct of the message
+    /// Put `sent` into pointer field `field` of `of`, a struct of the message
     /// being written. Panics beyond `MAX_CAPABILITIES` in one message.
-    pub fn set<'a>(&mut self, of: impl IntoInternalStructReader<'a>, field: usize, give: Give) {
+    pub fn set<'a>(
+        &mut self,
+        of: impl IntoInternalStructReader<'a>,
+        field: usize,
+        sent: impl Into<Sent>,
+    ) {
         let word = word_of(self.start, of, field).expect("rpc: no such field");
-        self.set_word(word, give);
+        self.set_word(word, sent.into());
     }
 
-    /// Put `give` at word `word` of the message.
-    fn set_word(&mut self, word: usize, give: Give) {
+    /// Put `sent` at word `word` of the message.
+    fn set_word(&mut self, word: usize, sent: Sent) {
         // A field set again.
         if let Some(i) = self.fields[..self.count].iter().position(|&f| f == word) {
-            self.gives[i] = give;
+            self.sent[i] = sent;
             return;
         }
         assert!(self.count < MAX_CAPABILITIES, "rpc: too many capabilities");
         self.fields[self.count] = word;
-        self.gives[self.count] = give;
+        self.sent[self.count] = sent;
         self.count += 1;
     }
 
@@ -202,38 +359,79 @@ impl Gives {
     /// `value` in the message, with `capabilities`: each with the word of the
     /// value it goes in. One that is left out reads as a field not set. At most
     /// one value in a message, set once.
-    pub fn set_opaque<'a>(
+    pub fn set_opaque<'a, S: Into<Sent>>(
         &mut self,
         of: impl IntoInternalStructReader<'a>,
         field: usize,
         value: usize,
-        capabilities: impl IntoIterator<Item = (usize, Give)>,
+        capabilities: impl IntoIterator<Item = (usize, S)>,
     ) {
         assert!(self.opaque.is_none(), "rpc: a second value of unknown type");
         let field = word_of(self.start, of, field).expect("rpc: no such field");
         let start = (value - self.start) / WORD;
         self.opaque = Some((field, start));
-        for (word, give) in capabilities {
-            self.set_word(start + word, give);
+        for (word, sent) in capabilities {
+            self.set_word(start + word, sent.into());
         }
     }
 
     /// What to send beside the message, in order.
     pub fn as_slice(&self) -> &[Give] {
-        &self.gives[..self.count]
+        &self.gives[..self.gives_count]
     }
 
-    /// Write the message's table into `payload`.
-    pub(crate) fn describe(&self, payload: &mut payload::Builder) {
+    /// The numbers the message gives, each with its object's badge.
+    pub(crate) fn numbered(&self) -> impl Iterator<Item = (u32, usize)> {
+        let sent = self.sent[..self.count].iter();
+        sent.filter_map(|sent| match sent.0 {
+            What::Given { number, badge } => Some((number, badge)),
+            _ => None,
+        })
+    }
+
+    /// Write the message's table into `payload`. Fails if a capability to one of
+    /// the server's objects can't be made.
+    pub(crate) fn describe(&mut self, payload: &mut payload::Builder) -> Result<(), Exception> {
         if self.count == 0 {
-            return;
+            return Ok(());
         }
         let mut table = payload.reborrow().init_cap_table(self.count as u32);
         for i in 0..self.count {
             let mut descriptor = table.reborrow().get(i as u32);
+            let give = match self.sent[i].0 {
+                What::Capability(give) => give,
+                What::Import(number) => {
+                    descriptor.set_receiver_hosted(number);
+                    continue;
+                }
+                What::Numbered(number) | What::Given { number, .. } => {
+                    descriptor.set_sender_hosted(number);
+                    continue;
+                }
+                What::Object(badge) => {
+                    if let Some(number) = self.hosting.as_mut().and_then(Hosting::number) {
+                        self.sent[i] = Sent(What::Given { number, badge });
+                        descriptor.set_sender_hosted(number);
+                        continue;
+                    }
+                    self.mint(badge)?
+                }
+                What::Minted(badge) => self.mint(badge)?,
+            };
+
             descriptor.set_none(());
-            descriptor.set_attached_fd(i as u8);
+            descriptor.set_attached_fd(self.gives_count as u8);
+            self.gives[self.gives_count] = give;
+            self.gives_count += 1;
         }
+        Ok(())
+    }
+
+    /// A capability to the server's object with `badge`, to be moved.
+    fn mint(&self, badge: usize) -> Result<Give, Exception> {
+        let hosting = self.hosting.as_ref();
+        let hosting = hosting.expect("rpc: only an answer gives objects");
+        Ok(Give::moved(hosting.mint(self.gives_count, badge)?))
     }
 
     /// Write the fields into the finished message `words`: the builder has no

@@ -31,4 +31,10 @@ interface Calls {
 
   # The server stops once it has answered.
   stop @8 () -> ();
+
+  # Another object of the server's: its badge is one more than this one's.
+  next @9 () -> (calls :Calls);
+
+  # The badge of the object that `calls` is to, if it is one of the server's.
+  whoIs @10 (calls :Calls) -> (badge :UInt64);
 }

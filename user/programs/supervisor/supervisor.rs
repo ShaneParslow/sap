@@ -23,7 +23,7 @@ use crate::exports::{Client, Export};
 use crate::instance::Instance;
 use crate::message::{Kept, text};
 use crate::objects::{new_object, slot};
-use crate::overhead::{Overhead, PROCESS_OBJECTS};
+use crate::overhead::Overhead;
 use crate::programs::Programs;
 
 /// Badges on an instance's capabilities, each plus the instance's index: its
@@ -112,9 +112,6 @@ pub struct Supervisor {
     /// What the loader needs of the supervisor to build processes; its
     /// untyped memory is what the supervisor's own objects are made from.
     pub parent: Parent,
-    /// The first of the `PROCESS_OBJECTS` slots a process is loaded in, empty
-    /// otherwise.
-    pub loading: usize,
     /// The programs it can start.
     pub programs: Programs,
 
@@ -158,13 +155,11 @@ impl Supervisor {
             slots::alloc_range(MAX_EXTRA_CAPS).expect("supervisor: slots for the receive window");
         let outgoing =
             slots::alloc_range(MAX_EXTRA_CAPS).expect("supervisor: slots for what it gives");
-        let loading = slots::alloc_range(PROCESS_OBJECTS).expect("supervisor: slots to load in");
         Self {
             endpoint,
             window,
             outgoing,
             parent,
-            loading,
             programs,
             held: Vec::new(),
             grants: Vec::new(),
@@ -225,7 +220,7 @@ impl Supervisor {
         if self.overhead(name).is_ok() {
             return Err(StartError::BadComponent);
         }
-        self.new_overhead(name, None)?;
+        self.new_overhead(name, component, None)?;
         self.make_exports(name, component)
     }
 

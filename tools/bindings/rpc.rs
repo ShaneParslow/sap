@@ -154,13 +154,28 @@ fn accessors(of: &Struct) -> String {
     /// The slot this capability arrived in (`Capabilities::get`).
     pub fn {name}_slot(&self, capabilities: &sap_rpc::Capabilities<'_>) -> Option<usize> {{
         capabilities.get(self.reborrow(), {index})
+    }}
+
+    /// In a call: the badge of the server's own object this is to
+    /// (`Capabilities::own`).
+    pub fn {name}_own(&self, capabilities: &sap_rpc::Capabilities<'_>) -> Option<usize> {{
+        capabilities.own(self.reborrow(), {index})
+    }}
+
+    /// In results on a connection: the object this is
+    /// (`Capabilities::import`).
+    pub fn {name}_import(
+        &self,
+        capabilities: &sap_rpc::Capabilities<'_>,
+    ) -> Option<sap_rpc::Import> {{
+        capabilities.import(self.reborrow(), {index})
     }}"
         );
         setters += &format!(
             "
-    /// Send `give` as this capability.
-    pub fn give_{name}(&mut self, gives: &mut sap_rpc::Gives, give: sap_rpc::Give) {{
-        gives.set(self.reborrow_as_reader(), {index}, give);
+    /// Send `sent` as this capability.
+    pub fn give_{name}(&mut self, gives: &mut sap_rpc::Gives, sent: impl Into<sap_rpc::Sent>) {{
+        gives.set(self.reborrow_as_reader(), {index}, sent);
     }}"
         );
     }
@@ -174,7 +189,7 @@ fn accessors(of: &Struct) -> String {
         &self,
         request: &sap_rpc::Request<'_>,
         out: &mut [u64],
-        capability: impl FnMut(Option<usize>, usize) -> Result<(), sap_rpc::Exception>,
+        capability: impl FnMut(Option<sap_rpc::Field<'_>>, usize) -> Result<(), sap_rpc::Exception>,
     ) -> Result<usize, sap_rpc::Exception> {{
         request.opaque(self.reborrow(), {index}, out, capability)
     }}"
@@ -183,11 +198,11 @@ fn accessors(of: &Struct) -> String {
             "
     /// Set this to `value`, words that `Request::opaque` gave
     /// (`Gives::set_opaque`).
-    pub fn set_{name}_opaque(
+    pub fn set_{name}_opaque<S: Into<sap_rpc::Sent>>(
         &mut self,
         gives: &mut sap_rpc::Gives,
         value: &[u64],
-        capabilities: impl IntoIterator<Item = (usize, sap_rpc::Give)>,
+        capabilities: impl IntoIterator<Item = (usize, S)>,
     ) {{
         let field = self.reborrow().init_{name}();
         let start = sap_rpc::place_opaque(field, value);

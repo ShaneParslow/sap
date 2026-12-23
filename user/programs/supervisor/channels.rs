@@ -1,9 +1,19 @@
 //! Channels between a client and the server of an export, for clients that
 //! want more than calls through the kernel (`sap-channel`, `sap-rpc`).
 //!
-//! The client asks for one with the capability it calls the server with
-//! (`parent::OPEN_CHANNEL`), then calls the server, which sees a client it
-//! has no channel for and asks for its own end (`parent::ACCEPT_CHANNEL`).
+//! The client asks for one with any capability it has to call the server
+//! (`parent::OPEN_CHANNEL`). Whose endpoint that is to says which server it is;
+//! its badge may be the server's own, and is none of the supervisor's business.
+//! So the client gets another capability, to call the server with on this
+//! channel, with a badge that no other has. It takes its end
+//! (`parent::TAKE_END`), then calls the server with that capability: the server
+//! sees a client it has no channel for and asks for its own end by that badge
+//! (`parent::ACCEPT_CHANNEL`).
+//!
+//! A channel gives its client no more than it had. The new capability is to
+//! nothing but the connection (`parent::CONNECTION_BADGES`), only servers that
+//! say they know this get to see such a badge (`Export.takesChannels`), and a
+//! client whose own capability can't pass others gets no channel, which could.
 //!
 //! The client pays for a channel, from its overhead (`crate::overhead`), but
 //! only the supervisor can free it, once neither end uses it any more: were
@@ -11,6 +21,10 @@
 //! server, and its end would. An end is done when its process says so
 //! (`parent::CLOSE_CHANNEL`) or is gone; the other then hears of it, by the
 //! signal `HANG_UP`.
+//!
+//! TODO: when a supervisor runs under another, pass on to that one what is to a
+//! server it doesn't know; it has to be settled first who pays, how many each
+//! may have, and what ends them with the supervisor that asked.
 
 use alloc::string::String;
 use alloc::vec;
@@ -20,11 +34,12 @@ use sap_channel::{SLOT_BITS, signal};
 use sap_process::{channel, parent};
 use sap_ring::Layout;
 use sap_rt::abi::{object, rights};
+use sap_rt::cnode::SlotRef;
 use sap_rt::endpoint::Give;
 use sap_rt::{account, notification, slots, untyped};
 
-use crate::objects::{drop_slot, slot};
-use crate::supervisor::{Answer, Supervisor};
+use crate::objects::{drop_slot, new_badged, slot};
+use crate::supervisor::{Answer, CLIENT_RIGHTS, Supervisor};
 
 /// How many channels there are at once, at most: as many as there are slots for.
 const MAX_CHANNELS: usize = 64;
@@ -58,10 +73,10 @@ enum Side {
 
 /// A channel, until neither end uses it.
 pub struct Channel {
-    /// Its number, by which both ends name it.
+    /// Its number, by which both ends name it, never used again.
     id: usize,
-    /// The badge the client calls the server with.
-    badge: usize,
+    /// The export it is to, by its index in `Supervisor::exports`.
+    export: usize,
     /// The names of the two components, and whether each may still use its
     /// end. The server's counts from the start: it is yet to accept it.
     client: String,
@@ -82,6 +97,11 @@ pub struct Channel {
 }
 
 impl Channel {
+    /// The badge the client calls the server with on this channel.
+    fn badge(&self) -> usize {
+        parent::CONNECTION_BADGES + self.id
+    }
+
     /// The client doesn't use its end any more.
     fn close_client(&mut self) {
         if !self.client_open {
@@ -179,50 +199,68 @@ fn refused() -> Answer {
 impl Supervisor {
     /// Answer instance `index`'s `parent::OPEN_CHANNEL`, which came with
     /// `caps` capabilities: a channel to the server that the first of them
-    /// calls, if it was made for this instance and has none yet.
+    /// calls, if it takes any and has none with this client yet.
     pub fn open_channel(&mut self, index: usize, caps: usize) -> Answer {
-        let asker = &self.instance(index).name;
-        let mut clients = self.clients.iter();
-        let client = clients.find(|client| {
-            let export = self.exports[client.export].endpoint;
-            caps == 1
-                && client.component == *asker
-                && slot(self.window).badge_on(export) == Ok(Some(client.badge))
-        });
-        let Some(client) = client else {
+        let asker = self.instance(index).name.clone();
+        if caps != 1 || self.channels.len() == MAX_CHANNELS {
+            return refused();
+        }
+        let Some(export) = self.export_called(slot(self.window)) else {
             return refused();
         };
-
-        let export = &self.exports[client.export];
-        let badge = client.badge;
-        let has_one = self
-            .channels
-            .iter()
-            .any(|channel| channel.badge == badge && channel.client_open);
-        let is_full = self.channels.len() == MAX_CHANNELS;
-        if export.component == *asker || has_one || is_full {
+        let mut channels = self.channels.iter();
+        let has_one = channels.any(|channel| {
+            channel.client_open && channel.client == asker && channel.export == export
+        });
+        if self.exports[export].component == asker || has_one {
             return refused();
         }
 
-        let (client, server) = (asker.clone(), export.component.clone());
-        let Some(channel) = self.new_channel(badge, client, server, export.notification) else {
+        let Some(channel) = self.new_channel(asker, export) else {
             return refused();
         };
-        let id = channel.id;
+        let (id, badge) = (channel.id, channel.badge());
         self.channels.push(channel);
-        self.give_end(self.channels.len() - 1, Side::Client, vec![id])
+        match new_badged(self.exports[export].endpoint, CLIENT_RIGHTS, badge) {
+            Ok(server) => Answer::Reply(0, vec![id], vec![Give::moved(server)]),
+            Err(_) => {
+                self.close_channel(index, id);
+                refused()
+            }
+        }
     }
 
-    /// A channel from component `client`, which calls with `badge`, to
-    /// `server`, which waits on `notification`; none if the client has as many
-    /// as it may, or memory or slots are missing.
-    fn new_channel(
-        &mut self,
-        badge: usize,
-        client: String,
-        server: String,
-        notification: usize,
-    ) -> Option<Channel> {
+    /// The export whose server the capability in `asked` calls, by its index, if
+    /// it takes channels and the capability may do all that one allows.
+    fn export_called(&self, asked: SlotRef) -> Option<usize> {
+        self.exports.iter().position(|export| {
+            let is_asked = export.endpoint != 0 && export.takes_channels;
+            let sender = is_asked.then(|| asked.sender_on(export.endpoint));
+            let sender = sender.and_then(Result::ok).flatten();
+            sender.is_some_and(|sender| sender.rights & CLIENT_RIGHTS == CLIENT_RIGHTS)
+        })
+    }
+
+    /// Answer instance `index`'s `parent::TAKE_END`: its end of channel `id`,
+    /// which it opened.
+    pub fn take_end(&mut self, index: usize, id: usize) -> Answer {
+        let asker = &self.instance(index).name;
+        let mut channels = self.channels.iter();
+        let opened = channels.position(|channel| {
+            channel.id == id && channel.client_open && channel.client == *asker
+        });
+        match opened {
+            Some(opened) => self.give_end(opened, Side::Client, vec![id]),
+            None => refused(),
+        }
+    }
+
+    /// A channel from component `client` to the server of `export` (by index);
+    /// none if the client has as many as it may, or memory or slots are missing.
+    fn new_channel(&mut self, client: String, export: usize) -> Option<Channel> {
+        let server = self.exports[export].component.clone();
+        let notification = self.exports[export].notification;
+
         // Of the server's channels, those it may still hear about.
         let used = self
             .channels
@@ -250,7 +288,7 @@ impl Supervisor {
 
         let channel = Channel {
             id: self.next_channel,
-            badge,
+            export,
             client,
             client_open: true,
             server,
@@ -275,7 +313,7 @@ impl Supervisor {
     pub fn accept_channel(&mut self, index: usize, badge: usize) -> Answer {
         let asker = &self.instance(index).name;
         let opened = self.channels.iter().position(|channel| {
-            channel.badge == badge
+            channel.badge() == badge
                 && channel.server == *asker
                 && channel.client_open
                 && channel.server_open

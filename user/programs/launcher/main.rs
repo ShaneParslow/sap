@@ -85,6 +85,8 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
         endpoint: import(bootstrap.get_endpoint()),
         reply: new_reply(),
         space: process_slot::CNODE,
+        // It has no objects to give.
+        outgoing: 0,
         // No call on a launcher brings capabilities.
         window: Window::NONE,
     };

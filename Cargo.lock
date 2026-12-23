@@ -359,6 +359,7 @@ dependencies = [
  "capnp 0.27.2",
  "capnpc",
  "sap-channel",
+ "sap-process",
  "sap-sys",
 ]
 

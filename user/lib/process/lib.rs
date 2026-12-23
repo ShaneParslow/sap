@@ -63,15 +63,22 @@ pub mod parent {
     /// isn't a client of the caller's exports.
     pub const CLIENT: usize = 0x101;
     pub const NO_SUCH_CLIENT: usize = 1;
-    /// A call for a channel to the server of an export: with it goes the
-    /// capability the process calls that server with, which its parent gave
-    /// it. The reply's label is 0, its word 0 the channel's number, and its
-    /// capabilities the process's end of it (`channel`); or its label is
-    /// `NO_CHANNEL`, if the parent won't make one, or not a second one. The
-    /// server then has to hear of it, by a call (`sap_rpc::label::IN_RING`).
+    /// A call for a channel to the server of an export: with it goes any
+    /// capability to call that server, from wherever the process has it, which
+    /// may pass capabilities both ways. The reply's label is 0, its word 0 the
+    /// channel's number, and with it comes a capability to call the server with
+    /// on this channel, which gives access to nothing else; or its label is
+    /// `NO_CHANNEL`, if the parent won't make one, or not a second one.
+    ///
+    /// The process then takes its end (`TAKE_END`), and the server has to hear
+    /// of the channel, by a call (`sap_rpc::label::IN_RING`).
     pub const OPEN_CHANNEL: usize = 0x102;
+    /// A call for the process's end of the channel it opened, whose number is
+    /// word 0. The reply's label is 0, its word 0 that number, and its
+    /// capabilities the end (`channel`); or its label is `NO_CHANNEL`.
+    pub const TAKE_END: usize = 0x106;
     /// A call for the other end, by the server: word 0 is the badge its
-    /// client calls with. The reply is that of `OPEN_CHANNEL`, and its word 1
+    /// client calls with. The reply is that of `TAKE_END`, and its word 1
     /// the bit of the server's notification that says that the client is
     /// gone. All the server's channels signal the same notification.
     pub const ACCEPT_CHANNEL: usize = 0x103;
@@ -93,11 +100,15 @@ pub mod parent {
     /// minting capabilities to its own export uses badges below, enough for
     /// one that never uses a badge twice.
     pub const ROUTE_BADGES: usize = 1 << 63;
+    /// Among those, the badges of capabilities to call a server on a channel
+    /// (`OPEN_CHANNEL`) start here. They are to the connection, not to anything
+    /// the server has: it answers `sap_rpc`'s calls on them only.
+    pub const CONNECTION_BADGES: usize = 3 << 62;
 }
 
 /// An end of a channel (`sap-channel`) as a parent gives it to a process:
 /// what each capability is, by its place among those of the reply to
-/// `parent::OPEN_CHANNEL` and `parent::ACCEPT_CHANNEL`.
+/// `parent::TAKE_END` and `parent::ACCEPT_CHANNEL`.
 pub mod channel {
     /// The data pages of each of the two rings, and all pages of one, in the
     /// order of `sap_ring::Layout`. Each is a frame to map, with no more

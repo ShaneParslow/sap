@@ -33,6 +33,8 @@ pub struct Export {
     pub notification: usize,
     /// The interface's type id; 0 for unchecked.
     pub interface: u64,
+    /// Whether its server takes channels (`crate::channels`).
+    pub takes_channels: bool,
 }
 
 /// A capability made for a client of an export.
@@ -90,6 +92,7 @@ impl Supervisor {
             endpoint,
             notification,
             interface: export.get_interface(),
+            takes_channels: export.get_takes_channels(),
         };
         match self.exports.iter_mut().find(|e| e.endpoint == 0) {
             Some(gone) => *gone = export,

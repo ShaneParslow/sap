@@ -10,8 +10,9 @@ use capnp::message::{Allocator, Builder, Reader, ReaderOptions, ReaderSegments};
 use capnp::traits::{IntoInternalStructReader, Owned};
 use sap_channel::Received;
 
-use crate::capabilities::{Arrived, Capabilities, Gives, word_of};
+use crate::capabilities::{Arrived, Capabilities, Field, Gives, Host, word_of};
 use crate::exception::Exception;
+use crate::objects::Hosting;
 use crate::opaque;
 use crate::rpc_capnp::{call, message, message_target, payload, return_};
 use crate::{Error, rpc_capnp};
@@ -71,12 +72,13 @@ unsafe impl Allocator for Segment<'_> {
 }
 
 /// Write a message into `words` with `write`: its length in words, and the
-/// capabilities to send with it.
+/// capabilities to send with it. An answer has its server's `hosting`.
 fn write(
     words: &mut [u64],
+    hosting: Option<Hosting>,
     write: impl FnOnce(message::Builder<'_>, &mut Gives) -> Result<(), Exception>,
 ) -> Result<(usize, Gives), Exception> {
-    let mut gives = Gives::new(words.as_ptr().addr());
+    let mut gives = Gives::new(words.as_ptr().addr(), hosting);
     let mut builder = Builder::new(Segment { words: &mut *words });
     write(builder.init_root(), &mut gives)?;
     let len = builder.get_segments_for_output()[0].len() / size_of::<u64>();
@@ -94,8 +96,7 @@ fn write_payload<T: Owned>(
 ) -> Result<(), Exception> {
     let content = payload.reborrow().init_content();
     build(content.init_as::<T::Builder<'_>>(), gives)?;
-    gives.describe(&mut payload);
-    Ok(())
+    gives.describe(&mut payload)
 }
 
 /// Write a call into `words`: its length, and the capabilities to send.
@@ -106,7 +107,7 @@ pub(crate) fn write_call<P: Owned>(
     method: Method,
     build: impl FnOnce(P::Builder<'_>, &mut Gives),
 ) -> (usize, Gives) {
-    let written = write(words, |message, gives| {
+    let written = write(words, None, |message, gives| {
         let mut call = message.init_call();
         call.set_question_id(question);
         call.reborrow().init_target().set_imported_cap(target);
@@ -121,6 +122,30 @@ pub(crate) fn write_call<P: Owned>(
     match written {
         Ok(written) => written,
         Err(_) => unreachable!("nothing above fails"),
+    }
+}
+
+/// Write into `words` that number `number` of the connection isn't used any
+/// more: the message's length.
+pub(crate) fn write_release(words: &mut [u64], number: u32) -> usize {
+    let written = write(words, None, |message, _| {
+        let mut release = message.init_release();
+        release.set_id(number);
+        release.set_reference_count(1);
+        Ok(())
+    });
+    match written {
+        Ok((len, _)) => len,
+        Err(_) => unreachable!("nothing above fails"),
+    }
+}
+
+/// The number that the message in `words` releases, if it is a `Release`.
+pub(crate) fn released(words: &[u64]) -> Option<u32> {
+    let reader = Reader::new(Words(words), reader_options(words.len()));
+    match reader.get_root::<message::Reader>().ok()?.which().ok()? {
+        message::Release(release) => Some(release.ok()?.get_id()),
+        _ => None,
     }
 }
 
@@ -153,9 +178,13 @@ impl ReaderSegments for Words<'_> {
 /// A call received, to be served.
 pub struct Request<'m> {
     /// Which object the call is on, and for which client, by the badge the
-    /// server gave the capability it came through.
+    /// server gave the capability to it.
     pub badge: usize,
     pub method: Method,
+    /// Which object of the connection it is on, by number.
+    pub(crate) target: u32,
+    /// The server's, once it is known what the call is on.
+    pub(crate) host: Option<Host<'m>>,
     question: u32,
     words: &'m [u64],
     reader: Reader<Words<'m>>,
@@ -164,29 +193,23 @@ pub struct Request<'m> {
 
 impl<'m> Request<'m> {
     /// The call in `words`, with the capabilities `received` with it. None if
-    /// it isn't one, or on an object other than `target`.
-    pub(crate) fn read(
-        words: &'m [u64],
-        target: u32,
-        badge: usize,
-        received: Received,
-    ) -> Option<Self> {
+    /// it isn't one.
+    pub(crate) fn read(words: &'m [u64], received: Received) -> Option<Self> {
         let reader = Reader::new(Words(words), reader_options(words.len()));
         let call = call_in(&reader).ok()?;
-        let Ok(message_target::ImportedCap(id)) = call.get_target().ok()?.which() else {
+        let Ok(message_target::ImportedCap(target)) = call.get_target().ok()?.which() else {
             return None;
         };
-        if id != target {
-            return None;
-        }
 
         let method = Method {
             interface: call.get_interface_id(),
             ordinal: call.get_method_id(),
         };
         Some(Request {
-            badge,
+            badge: 0,
             method,
+            target,
+            host: None,
             question: call.get_question_id(),
             words,
             reader,
@@ -208,19 +231,19 @@ impl<'m> Request<'m> {
     /// The capabilities in its params.
     pub fn capabilities(&self) -> Capabilities<'_> {
         let params = call_in(&self.reader).and_then(|call| call.get_params());
-        Capabilities::new(params.ok(), self.received)
+        Capabilities::new(params.ok(), self.received, self.host)
     }
 
     /// Copy the value in pointer field `field` of `of`, a struct of the params,
     /// into `out`, whatever its type (`opaque`): how many words it takes. It has
-    /// to be a struct. For each capability in it, `capability` gets the slot it
-    /// arrived in, as `Capabilities::get`, and the word of the value it goes in.
+    /// to be a struct. For each capability in it, `capability` gets what the field
+    /// has, and the word of the value it goes in.
     pub fn opaque<'a>(
         &self,
         of: impl IntoInternalStructReader<'a>,
         field: usize,
         out: &mut [u64],
-        mut capability: impl FnMut(Option<usize>, usize) -> Result<(), Exception>,
+        mut capability: impl FnMut(Option<Field<'_>>, usize) -> Result<(), Exception>,
     ) -> Result<usize, Exception> {
         let field = word_of(self.words.as_ptr().addr(), of, field)
             .ok_or_else(|| Exception::failed("a value left out"))?;
@@ -243,6 +266,7 @@ fn call_in<'a>(reader: &'a Reader<Words<'_>>) -> Result<call::Reader<'a>, capnp:
 pub struct Answer<'m> {
     words: &'m mut [u64],
     question: u32,
+    hosting: Hosting,
 }
 
 /// An answer, written.
@@ -254,8 +278,12 @@ pub struct Answered {
 
 impl<'m> Answer<'m> {
     /// An answer to `question`, to be written into `words`.
-    pub(crate) fn new(words: &'m mut [u64], question: u32) -> Self {
-        Answer { words, question }
+    pub(crate) fn new(words: &'m mut [u64], question: u32, hosting: Hosting) -> Self {
+        Answer {
+            words,
+            question,
+            hosting,
+        }
     }
 
     /// Answer with the results `build` writes, or the exception it returns.
@@ -266,20 +294,24 @@ impl<'m> Answer<'m> {
         self,
         build: impl FnOnce(R::Builder<'_>, &mut Gives) -> Result<(), Exception>,
     ) -> Answered {
-        let Answer { words, question } = self;
-        let written = write(words, |message, gives| {
+        let Answer {
+            words,
+            question,
+            hosting,
+        } = self;
+        let written = write(words, Some(hosting), |message, gives| {
             let answer = begin(message, question);
             write_payload::<R>(answer.init_results(), gives, build)
         });
         match written {
             Ok((len, gives)) => Answered { len, gives },
-            Err(exception) => Answer { words, question }.exception(&exception),
+            Err(exception) => Answer::new(words, question, hosting).exception(&exception),
         }
     }
 
     /// Answer that the call failed.
     pub fn exception(self, exception: &Exception) -> Answered {
-        let written = write(self.words, |message, _| {
+        let written = write(self.words, None, |message, _| {
             exception.write(begin(message, self.question).init_exception());
             Ok(())
         });
@@ -341,7 +373,7 @@ impl<'m, R: Owned> Reply<'m, R> {
 
     /// The capabilities in them.
     pub fn capabilities(&self) -> Capabilities<'_> {
-        Capabilities::new(self.payload().ok(), self.arrived.received())
+        Capabilities::new(self.payload().ok(), self.arrived.received(), None)
     }
 
     fn payload(&self) -> Result<rpc_capnp::payload::Reader<'_>, capnp::Error> {

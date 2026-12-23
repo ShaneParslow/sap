@@ -1,9 +1,13 @@
 //! Channels to the servers a program calls, and to its own clients, made by
 //! the program's parent (`sap_process::parent::OPEN_CHANNEL`): the client
-//! opens one with the capability it calls the server with (`Room::open`),
+//! opens one with any capability it has to call the server (`Room::open`),
 //! and the server accepts it (`Acceptor`, for a `sap_rpc::Listener`). Each
 //! gets its end's capabilities and maps the rings; when a channel is dropped,
 //! its place is empty again and the parent hears of it.
+//!
+//! A channel starts as a connection to nothing: the client says which objects
+//! it has capabilities to (`sap_rpc::Connection::adopt`), the one it opened the
+//! channel with included.
 
 use sap_channel::{Capabilities, Channel, End, MAX_CAPABILITIES, Release};
 use sap_process::channel::{
@@ -12,7 +16,7 @@ use sap_process::channel::{
 };
 use sap_process::{parent, process_slot};
 use sap_ring::Layout;
-use sap_rpc::{Channels, ClientChannel, label};
+use sap_rpc::{Channels, ClientChannel, Connection, Entry, Object, Objects, Stash, Window, label};
 use sap_sys::abi::{attr, error, object, rights};
 use sap_sys::endpoint::{self, Give};
 use sap_sys::{sys, tcb, untyped, vspace};
@@ -24,9 +28,11 @@ use crate::account;
 const PAGE: usize = 4096;
 
 /// The addresses one channel takes, and its slots: its capabilities, then
-/// those that land with messages.
+/// those that land with messages, and a client's capability to call the server
+/// with.
 const PLACE_SIZE: usize = 2 * RING_PAGES * PAGE;
-const PLACE_SLOTS: usize = CAPABILITIES + MAX_CAPABILITIES;
+const SERVER: usize = CAPABILITIES + MAX_CAPABILITIES;
+const PLACE_SLOTS: usize = SERVER + 1;
 
 /// Slots for the memory of a room's page tables and the tables themselves,
 /// and log2 of that memory, which is as much as they take.
@@ -40,9 +46,10 @@ const TABLE_SPAN: usize = 2 << 20;
 /// Why there is no channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// The parent won't make one: the capability isn't one it made for this
-    /// program to call a server with, or there is one already, or too many.
-    /// Or the server takes none. Calls through the kernel still work.
+    /// The parent won't make one: the capability isn't to a server it knows and
+    /// that takes channels, or can't pass capabilities, or there is a channel to
+    /// that server already, or too many. Or the server has no place for it.
+    /// Calls through the kernel still work.
     Refused,
     /// The room's memory couldn't be had.
     Account(account::Error),
@@ -64,6 +71,24 @@ pub struct Room {
     places: usize,
     /// The memory of its page tables, in the program's account.
     tables: u64,
+}
+
+/// A channel to a server, and the capability to call the server with on it,
+/// which goes with the channel.
+pub struct Opened<'r> {
+    pub channel: Channel<'r>,
+    pub server: usize,
+}
+
+impl<'r> Opened<'r> {
+    /// A connection over it, whose answers' capabilities arrive in `window`.
+    pub fn connect(self, window: Window, stash: Stash<'r>) -> Connection<'r> {
+        let server = Object {
+            capability: self.server,
+            window,
+        };
+        Connection::new(self.channel, server, stash)
+    }
 }
 
 impl Room {
@@ -106,66 +131,72 @@ impl Room {
         Ok(())
     }
 
-    /// A channel in place `place` to the server that `server` calls, a
-    /// capability the program's parent made for it, receiving into `buffer`.
-    /// Waits for the server to take it, as a call does.
+    /// The first slot of place `place`.
+    fn place(&self, place: usize) -> usize {
+        assert!(place < self.places, "channels: no such place");
+        self.slots + TABLE_SLOTS + place * PLACE_SLOTS
+    }
+
+    /// A channel in place `place` to the server that `server` calls, any
+    /// capability to it, receiving into `buffer`. Waits for the server to take
+    /// it, as a call does.
     pub fn open<'r>(
         &'r self,
         place: usize,
         server: usize,
         buffer: &'r mut [u64],
-    ) -> Result<Channel<'r>, Error> {
+    ) -> Result<Opened<'r>, Error> {
+        let first = self.place(place);
+        let on_channel = first + SERVER;
         let gives = [Give::copy(server)];
-        let (end, release, _) = self.ask(place, parent::OPEN_CHANNEL, &[], &gives)?;
-        // SAFETY: `ask` mapped both rings for this end alone, until `release`
+        let ([id, _], caps) = call(parent::OPEN_CHANNEL, &[], &gives, on_channel, 1)?;
+        let release = Release {
+            run: close,
+            with: [id, first],
+        };
+        if caps != 1 {
+            return Err(Error::Refused);
+        }
+        let ([..], caps) = call(parent::TAKE_END, &[id], &[], first, CAPABILITIES)?;
+        if caps != CAPABILITIES {
+            return Err(Error::Refused);
+        }
+        let end = self.map(place)?;
+        // SAFETY: `map` mapped both rings for this end alone, until `release`
         // is dropped, which the channel does last.
         let channel = unsafe { Channel::new(end, buffer) }.releasing(release);
 
-        let taken = endpoint::call(server, label::IN_RING, &[], &[], &mut [])?;
+        let taken = endpoint::call(on_channel, label::IN_RING, &[], &[], &mut [])?;
         match taken.info.label() {
-            label::IN_RING => Ok(channel),
+            label::IN_RING => Ok(Opened {
+                channel,
+                server: on_channel,
+            }),
             _ => Err(Error::Refused),
         }
     }
 
-    /// Ask the parent for an end of a channel, by a call with `label`,
-    /// `words` and `gives`, and map it in place `place`. Also what to do when
-    /// it isn't used any more, and word 1 of the answer.
-    fn ask(
-        &self,
-        place: usize,
-        label: usize,
-        words: &[usize],
-        gives: &[Give],
-    ) -> Result<(End, Release, usize), Error> {
-        assert!(place < self.places, "channels: no such place");
-        let first = self.slots + TABLE_SLOTS + place * PLACE_SLOTS;
-
-        // The thread's own receive window is put back afterwards.
-        let (programs, count) = endpoint::receive_window();
-        endpoint::set_receive_window(slot(first), CAPABILITIES);
-        let mut out = [0; 2];
-        let reply = endpoint::call(process_slot::PARENT, label, words, gives, &mut out);
-        endpoint::set_receive_window(programs, count);
-
-        let reply = reply?;
-        if reply.info.label() != 0 || reply.info.length() == 0 {
-            return Err(Error::Refused);
-        }
+    /// The end of the channel that a client opened, which calls with `badge`, in
+    /// place `place`. Also what to do when it isn't used any more, and the bit
+    /// that says that the client is gone.
+    fn accept(&self, place: usize, badge: usize) -> Result<(End, Release, usize), Error> {
+        let first = self.place(place);
+        let accept = parent::ACCEPT_CHANNEL;
+        let ([id, hang_up], caps) = call(accept, &[badge], &[], first, CAPABILITIES)?;
         let release = Release {
             run: close,
-            with: [out[0], first],
+            with: [id, first],
         };
-        if reply.info.extra_caps() != CAPABILITIES {
+        if caps != CAPABILITIES {
             return Err(Error::Refused);
         }
-        let end = self.map(place, first)?;
-        Ok((end, release, out[1]))
+        Ok((self.map(place)?, release, hang_up))
     }
 
-    /// Map the end of a channel whose capabilities are in the slots from
-    /// `first`, in place `place`.
-    fn map(&self, place: usize, first: usize) -> Result<End, sys::Error> {
+    /// Map the end of a channel whose capabilities are in the slots of place
+    /// `place`, there.
+    fn map(&self, place: usize) -> Result<End, sys::Error> {
+        let first = self.place(place);
         let base = self.address + place * PLACE_SIZE;
         let inbound = Layout::new(base, DATA_PAGES);
         let outbound = Layout::new(base + RING_PAGES * PAGE, DATA_PAGES);
@@ -209,10 +240,34 @@ impl Drop for Room {
     }
 }
 
+/// Call the parent about channels, with `label`, `words` and `gives`: the words
+/// of its answer, and how many capabilities came with it, of at most `count`
+/// into the slots from `first`.
+fn call(
+    label: usize,
+    words: &[usize],
+    gives: &[Give],
+    first: usize,
+    count: usize,
+) -> Result<([usize; 2], usize), Error> {
+    // The thread's own receive window is put back afterwards.
+    let (programs, programs_count) = endpoint::receive_window();
+    endpoint::set_receive_window(slot(first), count);
+    let mut out = [0; 2];
+    let reply = endpoint::call(process_slot::PARENT, label, words, gives, &mut out);
+    endpoint::set_receive_window(programs, programs_count);
+
+    let info = reply?.info;
+    if info.label() != 0 || info.length() == 0 {
+        return Err(Error::Refused);
+    }
+    Ok((out, info.extra_caps()))
+}
+
 /// End the use of channel `id`, whose capabilities are in the slots from
 /// `first`: without them nothing of it is mapped. Then tell the parent.
 fn close([id, first]: [usize; 2]) {
-    for at in first..first + CAPABILITIES {
+    for at in (first..first + CAPABILITIES).chain([first + SERVER]) {
         let _ = slot(at).delete();
     }
     let _ = endpoint::call(
@@ -224,6 +279,39 @@ fn close([id, first]: [usize; 2]) {
     );
 }
 
+/// What the server's end of one channel needs.
+pub struct Place<'r> {
+    /// What it receives into: the client's longest call is as long.
+    pub buffer: &'r mut [u64],
+    /// The objects the client may use on the channel.
+    pub objects: Objects<'r>,
+}
+
+impl<'r> Place<'r> {
+    /// How many slots `Place::each` needs for `places` places with `objects`
+    /// objects each.
+    pub const fn slots(places: usize, objects: usize) -> usize {
+        places * objects
+    }
+
+    /// A place with each of `buffers` and `entries`, using the `Place::slots`
+    /// empty slots from `slots`.
+    pub fn each<const N: usize, const WORDS: usize, const OBJECTS: usize>(
+        buffers: &'r mut [[u64; WORDS]; N],
+        entries: &'r mut [[Option<Entry>; OBJECTS]; N],
+        slots: usize,
+    ) -> [Self; N] {
+        let mut first = slots;
+        let mut entries = entries.iter_mut();
+        buffers.each_mut().map(|buffer| {
+            let entries = entries.next().expect("as many as buffers");
+            let objects = Objects::new(entries, process_slot::CNODE, first);
+            first += OBJECTS;
+            Place { buffer, objects }
+        })
+    }
+}
+
 /// The channels of a server's clients, for `Listener::run`: up to `N` at once,
 /// in the places of a room. The clients of a server with no place left call
 /// it through the kernel.
@@ -232,21 +320,20 @@ fn close([id, first]: [usize; 2]) {
 /// binds to the thread that accepts the first one.
 pub struct Acceptor<'r, const N: usize> {
     room: &'r Room,
-    /// What each place's channel receives into, while there is none.
-    buffers: [Option<&'r mut [u64]>; N],
+    /// What each place's channel uses, while there is none.
+    places: [Option<Place<'r>>; N],
     /// What tells the channel in each place apart: `ClientChannel::hang_up`.
     hang_ups: [usize; N],
     is_bound: bool,
 }
 
 impl<'r, const N: usize> Acceptor<'r, N> {
-    /// In the first `N` places of `room`, receiving into `buffers`: a client's
-    /// longest call is as long as one of them.
-    pub fn new(room: &'r Room, buffers: [&'r mut [u64]; N]) -> Self {
+    /// In the first `N` places of `room`, with what is in `places`.
+    pub fn new(room: &'r Room, places: [Place<'r>; N]) -> Self {
         assert!(N <= room.places);
         Acceptor {
             room,
-            buffers: buffers.map(Some),
+            places: places.map(Some),
             hang_ups: [0; N],
             is_bound: false,
         }
@@ -255,9 +342,7 @@ impl<'r, const N: usize> Acceptor<'r, N> {
     /// The parent's end of the channel that the client with `badge` opened,
     /// in place `place`.
     fn ask(&mut self, place: usize, badge: usize) -> Result<(End, Release, usize), Error> {
-        let asked = self
-            .room
-            .ask(place, parent::ACCEPT_CHANNEL, &[badge], &[])?;
+        let asked = self.room.accept(place, badge)?;
         if !self.is_bound {
             tcb::bind_notification(process_slot::TCB, asked.0.notification)?;
             self.is_bound = true;
@@ -268,26 +353,32 @@ impl<'r, const N: usize> Acceptor<'r, N> {
 
 impl<'r, const N: usize> Channels<'r> for Acceptor<'r, N> {
     fn accept(&mut self, badge: usize) -> Option<ClientChannel<'r>> {
-        let place = self.buffers.iter().position(Option::is_some)?;
+        let place = self.places.iter().position(Option::is_some)?;
         let (end, release, hang_up) = self.ask(place, badge).ok()?;
-        let buffer = self.buffers[place].take()?;
+        let Place { buffer, objects } = self.places[place].take()?;
         self.hang_ups[place] = hang_up;
         // SAFETY: as in `Room::open`.
         let channel = unsafe { Channel::new(end, buffer) }.releasing(release);
         Some(ClientChannel {
             badge,
             channel,
+            object: None,
+            objects,
             hang_up,
         })
     }
 
-    fn ended(&mut self, client: ClientChannel<'r>) {
+    fn ended(&mut self, mut client: ClientChannel<'r>) {
+        client.objects.clear();
         let mut hang_ups = self.hang_ups.iter();
         let place = hang_ups.position(|&hang_up| hang_up == client.hang_up);
         let buffer = client.channel.into_buffer();
         if let Some(place) = place {
             self.hang_ups[place] = 0;
-            self.buffers[place] = Some(buffer);
+            self.places[place] = Some(Place {
+                buffer,
+                objects: client.objects,
+            });
         }
     }
 }

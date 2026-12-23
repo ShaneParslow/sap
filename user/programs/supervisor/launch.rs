@@ -10,13 +10,12 @@ use sap_interfaces::component_capnp::limits;
 use sap_interfaces::supervisor_capnp::{component, export_ref, held, route};
 use sap_loader::{self as loader, Give, Launch, Parent, Slots};
 use sap_rt::abi::{error, rights};
-use sap_rt::{println, tcb};
+use sap_rt::{println, slots, tcb};
 
 use crate::exports::Client;
 use crate::instance::Instance;
 use crate::message::text;
 use crate::objects::{drop_slot, slot};
-use crate::overhead::PROCESS_OBJECTS;
 use crate::programs::Hash;
 use crate::supervisor::{StartError, Supervisor};
 
@@ -73,7 +72,11 @@ impl Supervisor {
         // Find every import before making anything.
         let sources = self.find_imports(component, instance)?;
         instance.memory.allocate_process(limits)?;
-        let imports = self.make_imports(sources, &instance.name)?;
+        // Where the process's objects are until it is loaded.
+        let count = self.overhead(&instance.name)?.most_objects();
+        let first = slots::alloc_range(count).ok_or(StartError::Full)?;
+        let imports = self.make_imports(sources, &instance.name);
+        let imports = imports.inspect_err(|_| slots::free_range(first, count))?;
 
         // The kernel holds priorities to the supervisor's own maximum.
         let launch = Launch {
@@ -91,15 +94,16 @@ impl Supervisor {
             untyped: instance.memory.process,
             ..self.parent
         };
-        let mut slots = Slots {
-            next: self.loading,
-            end: self.loading + PROCESS_OBJECTS,
+        let mut loading = Slots {
+            next: first,
+            end: first + count,
         };
-        let started = loader::load(image, &parent, &mut slots, &launch).and_then(|process| {
+        let started = loader::load(image, &parent, &mut loading, &launch).and_then(|process| {
             tcb::set_fault_handler(process.tcb, Some(instance.parent_cap))?;
             Ok(process.start()?)
         });
-        let kept = self.keep_objects(&instance.name, self.loading..slots.next);
+        let kept = self.keep_objects(&instance.name, first..loading.next);
+        slots::free_range(first, count);
 
         // Moved capabilities are gone from what the supervisor holds either
         // way, and the clients' capabilities from the supervisor's slots.

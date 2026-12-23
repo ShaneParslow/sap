@@ -46,6 +46,11 @@ struct Export {
   # The interface it serves, by type id (the stand-in for its hash); 0
   # for unchecked.
   interface @1 :UInt64;
+  # Whether clients may open channels to it. Its server then gets calls with
+  # the badges of connections (`parent::CONNECTION_BADGES` in `sap_process`),
+  # which must give access to nothing by themselves: `sap_rpc::Listener` sees
+  # to that.
+  takesChannels @2 :Bool;
 }
 
 # The limits a component's instances run with, which its supervisor
@@ -71,7 +76,8 @@ struct AccountTerms {
   reservation @0 :UInt64;
   limit @1 :UInt64;
   # log2 of the chunk the instance is built from: its image, CNode,
-  # stack, page tables.
+  # stack, page tables. Its supervisor needs memory of its own for each page
+  # there may be in it, 64 bytes and as much again, so no more than it takes.
   processBits @2 :UInt8;
 }
 
@@ -79,6 +85,8 @@ struct AccountTerms {
 struct DeclaredExport {
   name @0 :Text;
   interface @1 :Text;
+  # As in `Export`.
+  takesChannels @2 :Bool;
 }
 
 # What the build makes of a program's declarations.

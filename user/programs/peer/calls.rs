@@ -4,18 +4,19 @@
 use sap_channel::signal;
 use sap_interfaces::calls_capnp;
 use sap_interfaces::calls_capnp::calls::{
-    add_params, add_results, fail_params, fail_results, reverse_params, reverse_results,
-    stop_params, stop_results, store_params, store_results, swap_params, swap_results, take_params,
-    take_results, who_am_i_params, who_am_i_results,
+    add_params, add_results, fail_params, fail_results, next_params, next_results, reverse_params,
+    reverse_results, stop_params, stop_results, store_params, store_results, swap_params,
+    swap_results, take_params, take_results, who_am_i_params, who_am_i_results, who_is_params,
+    who_is_results,
 };
 use sap_interfaces::rpc::calls::{self, Server};
 use sap_interfaces::rpc::log;
 use sap_process::{channel as channel_end, parent, process_slot};
 use sap_rpc::{
-    ClientChannel, Connection, Exception, Give, Gives, Listener, MAX_CAPABILITIES, NoChannels,
-    Object, Request, Stash, Window, label,
+    ClientChannel, Exception, Give, Gives, Listener, MAX_CAPABILITIES, NoChannels, Objects,
+    Request, Sent, Stash, Window, label,
 };
-use sap_rt::channels::{Acceptor, Room};
+use sap_rt::channels::{Acceptor, Place, Room};
 use sap_rt::slots::slot;
 use sap_rt::{endpoint, tcb};
 
@@ -47,6 +48,7 @@ pub fn serve(peer: Peer) {
         endpoint: peer.endpoint,
         reply: peer.reply,
         space: process_slot::CNODE,
+        outgoing: 0,
         window: Window {
             space: process_slot::CNODE,
             first: peer.free + LANDING + MAX_CAPABILITIES,
@@ -65,6 +67,8 @@ pub fn serve(peer: Peer) {
     let mut clients = [Some(ClientChannel {
         badge: calls_capnp::BADGE as usize,
         channel: channel(peer, &mut buffer[..CALL_WORDS]),
+        object: Some(calls_capnp::BADGE as usize),
+        objects: Objects::none(),
         hang_up: signal::HANG_UP,
     })];
 
@@ -81,6 +85,8 @@ pub fn serve(peer: Peer) {
 /// As a component, for clients that open channels, `PLACES` of them at once.
 pub fn serve_opened(peer: Peer) {
     const PLACES: usize = 2;
+    /// How many objects each client uses at once.
+    const OBJECTS: usize = 4;
     let kept = peer.free;
     let reply = reply_object(kept + 1);
     let window = Window {
@@ -88,10 +94,14 @@ pub fn serve_opened(peer: Peer) {
         first: reply + 1,
         count: MAX_CAPABILITIES,
     };
+    let outgoing = window.first + window.count;
+    let adopted = outgoing + MAX_CAPABILITIES;
+    let channels = adopted + Place::slots(PLACES, OBJECTS);
     let listener = Listener {
         endpoint: peer.endpoint,
         reply,
         space: process_slot::CNODE,
+        outgoing,
         window,
     };
     let mut service = Service {
@@ -99,11 +109,13 @@ pub fn serve_opened(peer: Peer) {
         stopped: false,
     };
 
-    let room = Room::new(window.first + window.count, CHANNELS, PLACES);
-    let room = room.expect("peer: room for channels");
+    let room = Room::new(channels, CHANNELS, PLACES).expect("peer: room for channels");
     let [buffer, answer] = long_buffers();
-    let (first, second) = buffer.split_at_mut(CALL_WORDS);
-    let mut acceptor = Acceptor::new(&room, [first, &mut second[..CALL_WORDS]]);
+    let (buffers, _) = buffer.as_chunks_mut::<CALL_WORDS>();
+    let buffers = buffers.first_chunk_mut::<PLACES>().expect("one each");
+    let mut objects = [[None; OBJECTS]; PLACES];
+    let places = Place::each(buffers, &mut objects, adopted);
+    let mut acceptor = Acceptor::new(&room, places);
     let mut clients = [const { None }; PLACES];
 
     let answer = &mut answer[..ANSWER_WORDS];
@@ -158,14 +170,13 @@ pub fn open_and_exit(peer: Peer) {
 pub fn write_to_log(peer: Peer) {
     let room = Room::new(peer.free, CHANNELS, 1).expect("peer: room for a channel");
     let [buffer, words] = long_buffers();
-    let Ok(channel) = room.open(0, peer.endpoint, buffer) else {
+    let Ok(opened) = room.open(0, peer.endpoint, buffer) else {
         sap_rt::exit(1);
     };
-    let server = Object {
-        capability: peer.endpoint,
-        window: Window::NONE,
-    };
-    let mut log = log::Client(Connection::new(channel, server, Stash::none()));
+    let mut connection = opened.connect(Window::NONE, Stash::none());
+    let object = connection.adopt(Give::copy(peer.endpoint), words);
+    let object = object.expect("peer: its capability to the log");
+    let mut log = log::Client(connection.object(&object));
 
     let written = log.write(words, |mut params, _| params.set_text("peer: opened\n"));
     written.map(drop).expect("peer: write");
@@ -178,7 +189,7 @@ pub fn write_to_log(peer: Peer) {
     });
     started.map(drop).expect("peer: start a write");
     // Its end is this process's: nothing closes the channel.
-    core::mem::forget(log);
+    core::mem::forget(connection);
     core::mem::forget(room);
 }
 
@@ -277,6 +288,30 @@ impl Server for Service {
         _: &mut Gives,
     ) -> Result<(), Exception> {
         results.set_badge(request.badge as u64);
+        Ok(())
+    }
+
+    fn next(
+        &mut self,
+        request: &Request,
+        _: next_params::Reader,
+        mut results: next_results::Builder,
+        gives: &mut Gives,
+    ) -> Result<(), Exception> {
+        results.give_calls(gives, Sent::object(request.badge + 1));
+        Ok(())
+    }
+
+    fn who_is(
+        &mut self,
+        request: &Request,
+        params: who_is_params::Reader,
+        mut results: who_is_results::Builder,
+        _: &mut Gives,
+    ) -> Result<(), Exception> {
+        let badge = params.calls_own(&request.capabilities());
+        let badge = badge.ok_or_else(|| Exception::failed("not one of mine"))?;
+        results.set_badge(badge as u64);
         Ok(())
     }
 
