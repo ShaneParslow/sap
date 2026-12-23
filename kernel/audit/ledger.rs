@@ -26,6 +26,7 @@ use crate::mm::{BootAllocator, PAGE_SIZE};
 use crate::notification::NOTIFICATION_BITS;
 use crate::slots::{SLOT_BITS, Slot};
 use crate::thread::{TCB_BITS, TCB_SLOTS, Tcb};
+use crate::timer::TIMER_BITS;
 
 /// How many objects the ledger holds.
 pub const CAPACITY: usize = 1 << 15;
@@ -67,6 +68,7 @@ impl Identity {
             object::ENDPOINT => ENDPOINT_BITS,
             object::NOTIFICATION => NOTIFICATION_BITS,
             object::REPLY => REPLY_BITS,
+            object::TIMER => TIMER_BITS,
             object::PAGE_TABLE => 12,
             other => panic!("audit: objects of type {other} have no fixed size"),
         };
@@ -90,6 +92,7 @@ impl fmt::Debug for Identity {
             object::ENDPOINT => "endpoint",
             object::NOTIFICATION => "notification",
             object::REPLY => "reply object",
+            object::TIMER => "timer",
             object::CNODE => "CNode",
             object::PAGE_TABLE => "page table",
             object::FRAME_4K | object::FRAME_2M | object::FRAME_1G => "frame",
@@ -210,8 +213,8 @@ impl Ledger {
         self.find(identity).filter(|&i| self.sorted()[i].live)
     }
 
-    /// Whether `slot` is a slot of a live CNode or thread, or of an interrupt
-    /// line.
+    /// Whether `slot` is a slot of a live CNode, thread or timer, or of an
+    /// interrupt line.
     pub fn is_slot(&self, slot: *const Slot) -> bool {
         if crate::interrupt::audit::is_slot(slot) {
             return true;
@@ -234,6 +237,7 @@ impl Ledger {
                 let index = offset.wrapping_sub(first) / size;
                 offset >= first && (offset - first) % size == 0 && index < TCB_SLOTS
             }
+            object::TIMER => offset == crate::timer::audit::SLOT_OFFSET,
             _ => false,
         }
     }

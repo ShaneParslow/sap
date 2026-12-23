@@ -3,10 +3,9 @@
 //! a driver uses its line through. `crate::interrupt` does the work.
 
 use sap_abi::args::{interrupt_make_handler, interrupt_set_notification};
-use sap_abi::{error, label, rights};
+use sap_abi::{error, label};
 
-use super::{Message, Result};
-use crate::cap::Cap;
+use super::{Message, Result, signaller};
 use crate::cspace;
 use crate::interrupt;
 use crate::slots::{self, Slot};
@@ -43,20 +42,15 @@ pub unsafe fn control(slot: *mut Slot, m: &mut Message) -> Result {
 pub fn handler(line: usize, m: &mut Message) -> Result {
     match m.label() {
         label::INTERRUPT_SET_NOTIFICATION => {
-            let (source, cap) = m.extra_cap(interrupt_set_notification::NOTIFICATION_CAP)?;
-            let may_signal = matches!(
-                cap,
-                Cap::Notification { rights, .. } if rights as usize & rights::WRITE != 0
-            );
-            if !may_signal {
-                return Err(error::INVALID_CAPABILITY);
-            }
+            let (source, cap) = signaller(m, interrupt_set_notification::NOTIFICATION_CAP)?;
 
-            slots::empty_line(line)?;
-            // SAFETY: `extra_cap` returns the live slot holding `cap`, which
-            // emptying the line's own slot leaves alone; `cap` is a
-            // notification capability that may signal (checked).
-            unsafe { interrupt::set_notification(line, source, cap) };
+            // SAFETY: a line's slot is live for good. `signaller` returns the
+            // live slot holding `cap`, a notification capability that may
+            // signal, which emptying the line's own slot leaves alone.
+            unsafe {
+                slots::empty_signal_slot(interrupt::notification_slot(line))?;
+                interrupt::set_notification(line, source, cap);
+            }
             Ok(0)
         }
 

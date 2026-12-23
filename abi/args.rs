@@ -181,3 +181,17 @@ pub mod interrupt_set_notification {
     /// The notification, with the WRITE right.
     pub const NOTIFICATION_CAP: usize = 0;
 }
+
+/// TIMER_SET_NOTIFICATION.
+pub mod timer_set_notification {
+    /// The notification, with the WRITE right.
+    pub const NOTIFICATION_CAP: usize = 0;
+}
+
+/// TIMER_ARM.
+pub mod timer_arm {
+    /// When to signal: a time as user mode reads it (`rdtime` on RISC-V), in
+    /// units of `root_task::BootInfo::timer_hz`.
+    pub const DEADLINE: usize = 0;
+    pub const LENGTH: usize = 1;
+}

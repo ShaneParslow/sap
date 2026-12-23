@@ -17,6 +17,7 @@ use crate::endpoint::{ENDPOINT_BITS, REPLY_BITS};
 use crate::notification::NOTIFICATION_BITS;
 use crate::slots::SLOT_BITS;
 use crate::thread::TCB_BITS;
+use crate::timer::TIMER_BITS;
 
 // `repr(u8)` gives a defined layout with the tag first and tag 0 = Null;
 // small fields come first in each variant so they pack after the tag.
@@ -74,6 +75,11 @@ pub enum Cap {
     /// A reply object at kernel address `ptr`, which a receiver lends to
     /// RECV so it can answer a CALL.
     Reply {
+        ptr: usize,
+    },
+
+    /// A timer at kernel address `ptr` (`crate::timer`).
+    Timer {
         ptr: usize,
     },
 
@@ -195,6 +201,7 @@ impl Cap {
             Cap::Notification { ptr, .. } => (ptr, NOTIFICATION_BITS),
             Cap::Endpoint { ptr, .. } => (ptr, ENDPOINT_BITS),
             Cap::Reply { ptr } => (ptr, REPLY_BITS),
+            Cap::Timer { ptr } => (ptr, TIMER_BITS),
         };
         Some((arch::kernel_to_phys(ptr), bits as u8))
     }
@@ -220,6 +227,7 @@ impl Cap {
             (Cap::Notification { ptr, .. }, Cap::Notification { ptr: p, .. }) => ptr == p,
             (Cap::Endpoint { ptr, .. }, Cap::Endpoint { ptr: p, .. }) => ptr == p,
             (Cap::Reply { ptr }, Cap::Reply { ptr: p }) => ptr == p,
+            (Cap::Timer { ptr }, Cap::Timer { ptr: p }) => ptr == p,
             (Cap::InterruptControl, Cap::InterruptControl | Cap::InterruptHandler { .. }) => true,
             (Cap::InterruptHandler { line }, Cap::InterruptHandler { line: l }) => line == l,
             (Cap::Arch(a), Cap::Arch(b)) => a.same_region_as(&b),
@@ -270,6 +278,7 @@ impl Cap {
             Cap::Notification { .. } => object::NOTIFICATION,
             Cap::Endpoint { .. } => object::ENDPOINT,
             Cap::Reply { .. } => object::REPLY,
+            Cap::Timer { .. } => object::TIMER,
             Cap::InterruptControl => object::INTERRUPT_CONTROL,
             Cap::InterruptHandler { .. } => object::INTERRUPT_HANDLER,
             Cap::Arch(a) => a.object_type(),

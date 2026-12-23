@@ -33,7 +33,7 @@ pub mod startup;
 pub mod sync;
 
 pub use sap_sys::{
-    abi, address, cnode, endpoint, interrupt, notification, sys, tcb, untyped, vspace,
+    abi, address, cnode, endpoint, interrupt, notification, sys, tcb, timer, untyped, vspace,
 };
 pub use startup::exit;
 

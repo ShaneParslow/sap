@@ -28,6 +28,7 @@ mod random;
 mod support;
 mod teardown;
 mod threads;
+mod timers;
 mod transfer;
 
 use sap_rt::abi::root_task::BootInfo;
@@ -48,9 +49,13 @@ fn sap_main(boot_info: usize, _: usize, _: usize) -> ! {
     memory::reuse(info);
     devices::registers(info);
     devices::interrupts(info);
-    devices::last_holder(info);
     threads::scheduling(info);
     notifications::signalling(info);
+    notifications::last_holder(info);
+    timers::deadlines(info);
+    timers::revocation(info);
+    timers::many(info);
+    timers::turns(info);
     endpoints::calls(info);
     transfer::capabilities(info);
     transfer::recognising(info);

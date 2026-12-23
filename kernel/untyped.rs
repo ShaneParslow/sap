@@ -30,12 +30,14 @@ use crate::notification::NOTIFICATION_BITS;
 use crate::preempt::{self, Preempted};
 use crate::slots::{self, SLOT_BITS, Slot};
 use crate::thread::{TCB_BITS, Tcb};
+use crate::timer::TIMER_BITS;
 
 /// log2 of the smallest untyped region: the smallest object, an endpoint.
 /// Anything smaller could hold nothing.
 const MIN_UNTYPED_BITS: usize = ENDPOINT_BITS;
 const _: () = assert!(NOTIFICATION_BITS >= MIN_UNTYPED_BITS && REPLY_BITS >= MIN_UNTYPED_BITS);
 const _: () = assert!(TCB_BITS >= MIN_UNTYPED_BITS && SLOT_BITS >= MIN_UNTYPED_BITS);
+const _: () = assert!(TIMER_BITS >= MIN_UNTYPED_BITS);
 
 /// The largest CNode, in bits of slots (seL4 allows up to the word size; 26
 /// bits is a 4 GiB table).
@@ -77,6 +79,7 @@ fn object_bits(object_type: usize, size_bits: usize) -> Result<usize, usize> {
         object::NOTIFICATION => Ok(NOTIFICATION_BITS),
         object::ENDPOINT => Ok(ENDPOINT_BITS),
         object::REPLY => Ok(REPLY_BITS),
+        object::TIMER => Ok(TIMER_BITS),
         other => arch::object_bits(other).ok_or(error::INVALID_ARGUMENT),
     }
 }
@@ -295,6 +298,7 @@ fn create(object_type: usize, size_bits: usize, pa: usize, device: bool) -> Cap 
         },
 
         object::REPLY => Cap::Reply { ptr },
+        object::TIMER => Cap::Timer { ptr },
         other => Cap::Arch(arch::create_object(other, pa, device)),
     }
 }

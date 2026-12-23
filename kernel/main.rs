@@ -23,6 +23,7 @@ mod sched;
 mod slots;
 mod syscall;
 mod thread;
+mod timer;
 mod untyped;
 
 use core::panic::PanicInfo;

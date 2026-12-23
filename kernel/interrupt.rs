@@ -153,7 +153,7 @@ pub unsafe fn make_handler(
 
 /// Make the interrupts of line `number` signal the notification whose
 /// capability, `cap`, is in `source`, from now on; its slot must have been
-/// emptied (`slots::empty_line`).
+/// emptied (`slots::empty_signal_slot`).
 ///
 /// # Safety
 /// `source` must be a live slot holding `cap`, a notification capability that

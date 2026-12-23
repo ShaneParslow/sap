@@ -5,24 +5,18 @@
 //! goldfish RTC), which can raise an alarm; on a machine without one, only the
 //! device tree is checked.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
-
 use sap_rt::abi::root_task::BootInfo;
 use sap_rt::abi::{attr, error, identify, object, rights, root_task};
 use sap_rt::address::mapped;
-use sap_rt::cnode::SlotRef;
 use sap_rt::{interrupt, notification, println, sys, tcb, vspace};
 
 use crate::support::{
-    CNODE, RW, TCB, VSPACE, fails, make, make_many, map_tables, ok, slot, spawn, try_retype,
-    untyped_at_least,
+    CNODE, RW, VSPACE, fails, make, make_many, map_tables, ok, slot, try_retype, untyped_at_least,
 };
 
 /// Where the device tree and the clock's registers are mapped.
 const DEVICE_TREE_VA: usize = 0xa000_0000;
 const CLOCK_VA: usize = 0xe000_0000;
-/// Where the threads of `last_holder` have their stacks, 1 GiB each.
-const SLEEPERS_VA: usize = 0x1_4000_0000;
 
 const PAGE: usize = 4096;
 
@@ -246,82 +240,6 @@ pub fn interrupts(info: &BootInfo) {
     ok("revoke the region", slot(first).revoke());
     ok("revoke", slot(parent).revoke());
     println!("interrupts reach the notification their driver chose");
-}
-
-/// How many threads learned that the notification they waited on is gone.
-static WOKEN: AtomicUsize = AtomicUsize::new(0);
-
-/// Wait on the notification at `ntfn` until that fails, count that, and
-/// suspend itself (`me`).
-extern "C" fn sleeper(ntfn: usize, me: usize, _: usize) -> ! {
-    while notification::wait(ntfn).is_ok() {}
-    WOKEN.fetch_add(1, Ordering::Relaxed);
-    loop {
-        let _ = tcb::suspend(me);
-    }
-}
-
-/// A line's notification can outlive every capability user mode has to it, with
-/// threads asleep on it. When the handler goes, by itself or with the CNode
-/// it is in, the notification does too, and the threads wake.
-pub fn last_holder(info: &BootInfo) {
-    /// More than one step's work, so a deletion is interrupted.
-    const SLEEPERS: usize = 9;
-    const SLEEPER_SLOTS: usize = 6;
-    const RADIX: usize = 4;
-    let parent = untyped_at_least(info, 20);
-    let base = info.empty.start + 8;
-    let own = base;
-    let handler = base + 1;
-    let cnode = base + 2;
-    let threads = base + 3;
-    let control = root_task::slot::INTERRUPT_CONTROL;
-
-    for in_cnode in [false, true] {
-        WOKEN.store(0, Ordering::Relaxed);
-        make(parent, object::NOTIFICATION, own);
-        let made = interrupt::make_handler(control, CLOCK_LINE, slot(handler));
-        ok("a handler", made);
-        ok("set it", interrupt::set_notification(handler, own));
-        for i in 0..SLEEPERS {
-            let slots = threads + i * SLEEPER_SLOTS;
-            spawn(
-                parent,
-                slots,
-                SLEEPERS_VA + (i << 30),
-                sleeper,
-                [own, slots, 0],
-            );
-        }
-        sys::yield_now();
-
-        ok("delete the notification", slot(own).delete());
-        sys::yield_now();
-        assert_eq!(WOKEN.load(Ordering::Relaxed), 0, "the line keeps it");
-
-        if in_cnode {
-            let made = try_retype(parent, object::CNODE, RADIX, cnode, 1);
-            ok("a CNode", made);
-            let inner = SlotRef {
-                root: cnode,
-                index: 5,
-                depth: RADIX,
-            };
-            ok("move the handler", inner.move_from(slot(handler)));
-            ok("delete the CNode", slot(cnode).delete());
-        } else {
-            ok("delete the handler", slot(handler).delete());
-        }
-        sys::yield_now();
-        assert_eq!(WOKEN.load(Ordering::Relaxed), SLEEPERS, "all of them wake");
-
-        // The line is free again.
-        let made = interrupt::make_handler(control, CLOCK_LINE, slot(handler));
-        ok("another handler", made);
-        ok("delete it", slot(handler).delete());
-        ok("revoke", slot(parent).revoke());
-    }
-    println!("an interrupt line lets go of a notification others sleep on");
 }
 
 /// Make the clock's alarm ring in `delay` nanoseconds, and interrupt until it

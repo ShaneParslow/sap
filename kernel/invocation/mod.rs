@@ -13,6 +13,7 @@
 //! - `untyped`: make new kernel objects out of untyped memory.
 //! - `tcb`: configure and control threads.
 //! - `interrupt`: receive interrupts from devices.
+//! - `timer`: be signalled at a set time.
 //! - Architecture objects (page tables, frames, ASID pools) are in
 //!   `crate::arch`.
 //!
@@ -21,11 +22,12 @@
 mod cnode;
 mod interrupt;
 mod tcb;
+mod timer;
 mod untyped;
 
 use sap_abi::message::{MAX_EXTRA_CAPS, MESSAGE_REGISTERS, MessageInfo};
 use sap_abi::syscall::register::ipc::{CAPABILITY, FIRST_MESSAGE, INFO};
-use sap_abi::{error, message::IpcBuffer};
+use sap_abi::{error, message::IpcBuffer, rights};
 
 use crate::arch::UserContext;
 use crate::cap::Cap;
@@ -190,6 +192,16 @@ pub unsafe fn call(tcb: *mut Tcb) {
     message.answer(info);
 }
 
+/// Extra capability `i`, and its slot, if it is a notification capability that
+/// may signal: what an interrupt line or a timer is given to signal.
+fn signaller(message: &Message, i: usize) -> Result<(*mut Slot, Cap)> {
+    let (slot, cap) = message.extra_cap(i)?;
+    match cap {
+        Cap::Notification { rights, .. } if rights as usize & rights::WRITE != 0 => Ok((slot, cap)),
+        _ => Err(error::INVALID_CAPABILITY),
+    }
+}
+
 /// Hand the invocation of `cap` to the module for its object type.
 ///
 /// `cap` is a copy of the capability in `slot`, taken at lookup, for
@@ -208,6 +220,8 @@ unsafe fn invoke(slot: *mut Slot, cap: Cap, message: &mut Message) -> Result {
         // SAFETY: as above, for the interrupt control capability.
         Cap::InterruptControl => unsafe { interrupt::control(slot, message) },
         Cap::InterruptHandler { line } => interrupt::handler(line, message),
+        // SAFETY: a timer capability names a live timer.
+        Cap::Timer { ptr } => unsafe { timer::invoke(ptr as *mut _, message) },
         // SAFETY: as above, for this architecture capability.
         Cap::Arch(a) => unsafe { crate::arch::invoke(slot, a, message) },
         _ => Err(error::ILLEGAL_OPERATION),

@@ -1,13 +1,17 @@
-//! Notifications: badges, polling, waiting, suspension and deletion.
+//! Notifications: badges, polling, waiting, suspension and deletion, also when
+//! it is an interrupt line or a timer that holds one last.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use sap_rt::abi::root_task::BootInfo;
-use sap_rt::abi::{error, object, reg, rights};
-use sap_rt::{notification, println, sys, tcb};
+use sap_rt::abi::{error, object, reg, rights, root_task};
+use sap_rt::cnode::SlotRef;
+use sap_rt::{interrupt, notification, println, sys, tcb, timer};
 
+use crate::devices::CLOCK_LINE;
 use crate::support::{
-    CNODE, TCB, VSPACE, fails, make, make_many, map_data, map_tables, ok, slot, untyped_at_least,
+    CNODE, TCB, VSPACE, fails, make, make_many, map_data, map_tables, ok, slot, spawn, try_retype,
+    untyped_at_least,
 };
 
 /// Bits received by the waiting thread, how often it woke, and the error
@@ -17,6 +21,8 @@ static WAKEUPS: AtomicUsize = AtomicUsize::new(0);
 static WAIT_ERROR: AtomicUsize = AtomicUsize::new(0);
 
 const STACK_VA: usize = 0x6000_0000;
+/// Where the threads of `last_holder` have their stacks, 1 GiB each.
+const SLEEPERS_VA: usize = 0x1_4000_0000;
 
 /// Wait on the notification at `ntfn` forever, recording what arrives;
 /// when waiting fails, record the error and suspend itself (`me`).
@@ -166,4 +172,126 @@ pub fn signalling(info: &BootInfo) {
 
     ok("revoke", slot(parent).revoke());
     println!("notifications, badges, waiting, suspension and deletion behave");
+}
+
+/// How many threads learned that the notification they waited on is gone.
+static WOKEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Wait on the notification at `ntfn` until that fails, count that, and
+/// suspend itself (`me`).
+extern "C" fn sleeper(ntfn: usize, me: usize, _: usize) -> ! {
+    while notification::wait(ntfn).is_ok() {}
+    WOKEN.fetch_add(1, Ordering::Relaxed);
+    loop {
+        let _ = tcb::suspend(me);
+    }
+}
+
+/// What signals a notification without a thread's doing.
+#[derive(Clone, Copy, Debug)]
+enum Signaller {
+    InterruptLine,
+    Timer,
+}
+
+impl Signaller {
+    /// Make the capability to one in the empty slot `dest`, a timer from the
+    /// untyped memory `parent`.
+    fn make(self, parent: usize, dest: usize) {
+        match self {
+            Signaller::InterruptLine => {
+                let control = root_task::slot::INTERRUPT_CONTROL;
+                let made = interrupt::make_handler(control, CLOCK_LINE, slot(dest));
+                ok("a handler", made);
+            }
+            Signaller::Timer => make(parent, object::TIMER, dest),
+        }
+    }
+
+    /// Make the one at `signaller` signal `ntfn`.
+    fn set(self, signaller: usize, ntfn: usize) {
+        let set = match self {
+            Signaller::InterruptLine => interrupt::set_notification(signaller, ntfn),
+            Signaller::Timer => timer::set_notification(signaller, ntfn),
+        };
+        ok("set the notification", set);
+    }
+}
+
+/// A notification can outlive every capability user mode has to it, held by
+/// an interrupt line or a timer, with threads asleep on it. When that goes, by
+/// itself or with the CNode it is in, or is given another notification, the
+/// first does too, and the threads wake.
+pub fn last_holder(info: &BootInfo) {
+    /// More than one step's work, so a deletion is interrupted.
+    const SLEEPERS: usize = 9;
+    const SLEEPER_SLOTS: usize = 6;
+    const RADIX: usize = 4;
+
+    /// How the signaller lets go of the notification.
+    #[derive(Clone, Copy, Debug)]
+    enum End {
+        Deleted,
+        DeletedInCNode,
+        GivenAnother,
+    }
+
+    let parent = untyped_at_least(info, 20);
+    let base = info.empty.start + 8;
+    let own = base;
+    let signaller = base + 1;
+    let cnode = base + 2;
+    let another = base + 3;
+    let threads = base + 4;
+
+    for kind in [Signaller::InterruptLine, Signaller::Timer] {
+        for end in [End::Deleted, End::DeletedInCNode, End::GivenAnother] {
+            WOKEN.store(0, Ordering::Relaxed);
+            make(parent, object::NOTIFICATION, own);
+            kind.make(parent, signaller);
+            kind.set(signaller, own);
+            for i in 0..SLEEPERS {
+                let slots = threads + i * SLEEPER_SLOTS;
+                let stack = SLEEPERS_VA + (i << 30);
+                spawn(parent, slots, stack, sleeper, [own, slots, 0]);
+            }
+            sys::yield_now();
+
+            ok("delete the notification", slot(own).delete());
+            sys::yield_now();
+            let woken = WOKEN.load(Ordering::Relaxed);
+            assert_eq!(woken, 0, "{kind:?} keeps the notification");
+
+            match end {
+                End::Deleted => ok("delete it", slot(signaller).delete()),
+
+                End::DeletedInCNode => {
+                    let made = try_retype(parent, object::CNODE, RADIX, cnode, 1);
+                    ok("a CNode", made);
+                    let inner = SlotRef {
+                        root: cnode,
+                        index: 5,
+                        depth: RADIX,
+                    };
+                    ok("move it inside", inner.move_from(slot(signaller)));
+                    ok("delete the CNode", slot(cnode).delete());
+                }
+
+                End::GivenAnother => {
+                    make(parent, object::NOTIFICATION, another);
+                    kind.set(signaller, another);
+                    ok("delete it", slot(signaller).delete());
+                }
+            }
+            sys::yield_now();
+            let woken = WOKEN.load(Ordering::Relaxed);
+            assert_eq!(woken, SLEEPERS, "all wake: {kind:?}, {end:?}");
+
+            // Another can be made in its place: the line is free again.
+            kind.make(parent, signaller);
+            ok("delete the new one", slot(signaller).delete());
+            ok("revoke", slot(parent).revoke());
+        }
+    }
+    println!("interrupt lines and timers let go of a notification others sleep on");
 }

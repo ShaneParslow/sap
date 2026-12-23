@@ -96,3 +96,16 @@ pub const INTERRUPT_SET_NOTIFICATION: usize = 26;
 /// forgets it), so a driver looks at the device once more afterwards. Does
 /// nothing to a line without a notification.
 pub const INTERRUPT_ACKNOWLEDGE: usize = 27;
+
+// Timers.
+
+/// The notification the timer signals from now on, with its capability's
+/// badge (`args::timer_set_notification`). Disarms the timer.
+pub const TIMER_SET_NOTIFICATION: usize = 28;
+/// Signal once, at a deadline (`args::timer_arm`), instead of at the one the
+/// timer had if it was armed; at once if the deadline has passed. A timer
+/// without a notification, or whose notification is gone, can't be armed
+/// (INVALID_CAPABILITY).
+pub const TIMER_ARM: usize = 29;
+/// Don't signal until armed again. The timer may have signalled already.
+pub const TIMER_DISARM: usize = 30;

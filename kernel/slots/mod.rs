@@ -6,8 +6,9 @@
 //! each TCB that hold what the kernel needs to run the thread
 //! (`thread::TCB_SLOTS`). Which slots a thread can name is its capability
 //! space (`crate::cspace`); the derivation tree spans every slot in the
-//! system, whatever space it is in. The kernel has one of its own per interrupt
-//! line, for the notification it signals (`crate::interrupt`).
+//! system, whatever space it is in. The kernel has slots of its own too, the
+//! *signal slots*: one in each interrupt line (`crate::interrupt`) and each
+//! timer (`crate::timer`), for the notification it signals.
 //!
 //! **Derivation tree** (`derivation`). Every slot is on one doubly linked
 //! list (seL4's "mapping database"), ordered so that a capability's
@@ -29,8 +30,9 @@
 //! The functions here work on raw slot pointers. The `// SAFETY:` comments
 //! cite these facts by name:
 //!
-//! - **Live slot**: a slot in a CNode's table or among a thread's own slots
-//!   whose memory hasn't been reused, or an interrupt line's. Callers pass live slots.
+//! - **Live slot**: a slot in a CNode's table, among a thread's own slots or
+//!   in a timer, whose memory hasn't been reused, or an interrupt line's.
+//!   Callers pass live slots.
 //! - **Linked slots are live**: a full slot's neighbours on the derivation
 //!   list, and the slots a zombie's circle links, are live slots. The list
 //!   and the circles are kept exact by every function here (the audit
@@ -56,7 +58,7 @@ mod zombie;
 #[cfg(feature = "audit")]
 pub(crate) mod audit;
 
-pub use delete::{delete, empty_line, revoke};
+pub use delete::{delete, empty_signal_slot, revoke};
 pub use derivation::{derive, has_children, insert_derived, insert_original, is_final, move_cap};
 
 use core::ptr;

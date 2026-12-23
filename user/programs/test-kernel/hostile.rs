@@ -9,8 +9,8 @@
 //! Each case works on scratch objects, remade before it from one untyped
 //! region: a CNode for the CNode invocations (so an extreme slot index only
 //! reaches scratch slots), a thread, a frame, two page tables, an address
-//! space with tables, an endpoint, a notification and a reply object; besides
-//! them, the handler of an interrupt line nothing raises.
+//! space with tables, an endpoint, a notification, a reply object and a timer;
+//! besides them, the handler of an interrupt line nothing raises.
 //! Revoking the region removes whatever a case made. A case varies one
 //! argument and keeps the rest naming scratch objects; varied capability
 //! addresses may name this program's own capabilities, but only as
@@ -23,7 +23,7 @@ use sap_rt::abi::message::MessageInfo;
 use sap_rt::abi::root_task::BootInfo;
 use sap_rt::abi::{label, object, reg, rights, root_task, syscall};
 use sap_rt::cnode::SlotRef;
-use sap_rt::{interrupt, println, sys, vspace};
+use sap_rt::{interrupt, println, sys, timer, vspace};
 
 use crate::support::{fails, make, make_many, ok, slot, try_retype, untyped_at_least};
 
@@ -135,6 +135,7 @@ struct Scratch {
     endpoint: usize,
     notification: usize,
     reply: usize,
+    timer: usize,
     frame: usize,
     table: usize,
     spare_table: usize,
@@ -163,6 +164,7 @@ impl Scratch {
             space: base + 9,
             space_tables: base + 10,
             handler: base + 12,
+            timer: base + 13,
             cases: 0,
             refused: 0,
         };
@@ -173,7 +175,7 @@ impl Scratch {
     }
 
     /// Every scratch object, as capability arguments of the wrong kind.
-    fn objects(&self) -> [usize; 12] {
+    fn objects(&self) -> [usize; 13] {
         [
             self.region,
             self.cnode,
@@ -187,6 +189,7 @@ impl Scratch {
             self.space,
             self.space_tables,
             self.handler,
+            self.timer,
         ]
     }
 
@@ -210,6 +213,9 @@ impl Scratch {
         make(self.region, object::ENDPOINT, self.endpoint);
         make(self.region, object::NOTIFICATION, self.notification);
         make(self.region, object::REPLY, self.reply);
+        make(self.region, object::TIMER, self.timer);
+        let set = timer::set_notification(self.timer, self.notification);
+        ok("scratch timer", set);
         make(self.region, object::FRAME_4K, self.frame);
         make(self.region, object::PAGE_TABLE, self.table);
         make(self.region, object::PAGE_TABLE, self.spare_table);
@@ -350,7 +356,7 @@ fn sweep(scratch: &mut Scratch, invocation: Invocation) {
 }
 
 /// Every invocation, with arguments naming scratch objects.
-fn invocations(s: &Scratch) -> [Invocation; 28] {
+fn invocations(s: &Scratch) -> [Invocation; 31] {
     let all = rights::ALL;
     let depth = RADIX;
     let registers = [0; reg::COUNT];
@@ -447,6 +453,15 @@ fn invocations(s: &Scratch) -> [Invocation; 28] {
             &[s.notification],
         ),
         Invocation::new(s.handler, label::INTERRUPT_ACKNOWLEDGE, &[], &[]),
+        // Timers: `reset` gave this one a notification, so it can be armed.
+        Invocation::new(
+            s.timer,
+            label::TIMER_SET_NOTIFICATION,
+            &[],
+            &[s.notification],
+        ),
+        Invocation::new(s.timer, label::TIMER_ARM, &[1], &[]),
+        Invocation::new(s.timer, label::TIMER_DISARM, &[], &[]),
         // A label no object knows.
         Invocation::new(s.thread, 999, &[], &[]),
     ]
@@ -463,8 +478,8 @@ fn system_calls(s: &mut Scratch) {
         syscall::REPLY,
     ];
     let info = MessageInfo::new(1, 0, 0).0;
-    let cptrs: [usize; 25] = {
-        let mut all = [0; 25];
+    let cptrs: [usize; 26] = {
+        let mut all = [0; 26];
         all[..13].copy_from_slice(&CPTRS);
         all[13..].copy_from_slice(&s.objects());
         all

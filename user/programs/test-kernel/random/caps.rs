@@ -14,12 +14,14 @@ use crate::support::{RW, slot, try_retype};
 
 /// What retyping makes: object types, with size bits. Types listed twice
 /// are made twice as often.
-const KINDS: [(usize, usize); 13] = [
+const KINDS: [(usize, usize); 15] = [
     (object::ENDPOINT, 0),
     (object::ENDPOINT, 0),
     (object::NOTIFICATION, 0),
     (object::REPLY, 0),
     (object::REPLY, 0),
+    (object::TIMER, 0),
+    (object::TIMER, 0),
     (object::TCB, 0),
     (object::FRAME_4K, 0),
     (object::PAGE_TABLE, 0),

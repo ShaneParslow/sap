@@ -12,6 +12,8 @@ pub const REPLY: usize = 9;
 /// of one line: never made by retype, only reported by `CNODE_IDENTIFY`.
 pub const INTERRUPT_CONTROL: usize = 11;
 pub const INTERRUPT_HANDLER: usize = 12;
+/// Signals a notification at a set time.
+pub const TIMER: usize = 13;
 
 // RISC-V.
 pub const PAGE_TABLE: usize = 5;

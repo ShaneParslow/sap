@@ -10,7 +10,7 @@ use super::{SLOT_BITS, Slot};
 use crate::cap::Cap;
 use crate::cspace::slot_at;
 use crate::preempt::{self, Preempted};
-use crate::{endpoint, interrupt, notification};
+use crate::{endpoint, interrupt, notification, timer};
 
 /// Delete the capability in `slot`. If it was the last capability to its
 /// object, the object is finalised: a thread stops, the threads waiting on
@@ -71,27 +71,38 @@ pub unsafe fn delete(slot: *mut Slot) -> Result<(), Preempted> {
         // notification.
         _ if can_wait_on(cap) => unsafe { close(slot) },
 
-        Cap::InterruptHandler { line } => {
-            empty_line(line)?;
-            // SAFETY: `slot` is live and holds `cap`, which emptying the
-            // line's own slot leaves alone.
-            unsafe { remove(slot, cap, true) };
-            Ok(())
-        }
-
         _ => {
-            // SAFETY: `slot` is live and holds `cap`.
+            if let Some(signals) = signal_slot(cap) {
+                // SAFETY: the signal slot of a live object is live.
+                unsafe { empty_signal_slot(signals) }?;
+            }
+            // SAFETY: `slot` is live and holds `cap`, which emptying the
+            // object's own slot leaves alone.
             unsafe { remove(slot, cap, true) };
             Ok(())
         }
     }
 }
 
-/// Empty the slot in which interrupt line `line` holds its notification
-/// (`crate::interrupt`), a step at a time (`line_step`), with a preemption
-/// point after each.
-pub fn empty_line(line: usize) -> Result<(), Preempted> {
-    while !line_step(line) {
+/// The slot in which the object `cap` names holds the notification it signals,
+/// if it is an interrupt line or a timer. It is live as long as the object.
+fn signal_slot(cap: Cap) -> Option<*mut Slot> {
+    match cap {
+        Cap::InterruptHandler { line } => Some(interrupt::notification_slot(line)),
+        // SAFETY: a timer capability names a live timer.
+        Cap::Timer { ptr } => Some(unsafe { timer::notification_slot(ptr as *mut _) }),
+        _ => None,
+    }
+}
+
+/// Empty `slot`, the signal slot of an interrupt line or a timer, a step at a
+/// time (`signal_slot_step`), with a preemption point after each.
+///
+/// # Safety
+/// `slot` must be a live signal slot.
+pub unsafe fn empty_signal_slot(slot: *mut Slot) -> Result<(), Preempted> {
+    // SAFETY: per the caller's guarantee.
+    while !unsafe { signal_slot_step(slot) } {
         if preempt::wanted() {
             return Err(Preempted);
         }
@@ -99,12 +110,14 @@ pub fn empty_line(line: usize) -> Result<(), Preempted> {
     Ok(())
 }
 
-/// One step of emptying interrupt line `line`'s slot: its capability goes,
-/// unless it is the notification's last, which wakes one waiter per step.
-/// Returns whether the slot is empty.
-fn line_step(line: usize) -> bool {
-    let slot = interrupt::notification_slot(line);
-    // SAFETY: a line's slot is live for good.
+/// One step of emptying `slot`, a signal slot: its capability goes, unless it
+/// is the notification's last, which wakes one waiter per step. Returns
+/// whether the slot is empty.
+///
+/// # Safety
+/// `slot` must be a live signal slot.
+unsafe fn signal_slot_step(slot: *mut Slot) -> bool {
+    // SAFETY: `slot` is live (caller's guarantee).
     let cap = unsafe { (*slot).cap };
     // SAFETY: as above.
     let last = || unsafe { is_final(slot) };
@@ -368,8 +381,9 @@ unsafe fn step(z: *mut Slot, h: *mut Slot, may_absorb: bool) -> Step {
                 return Step::Head(h);
             }
             if last
-                && let Cap::InterruptHandler { line } = cap
-                && !line_step(line)
+                && let Some(signals) = signal_slot(cap)
+                // SAFETY: the signal slot of a live object is live.
+                && !unsafe { signal_slot_step(signals) }
             {
                 return Step::Head(h);
             }
@@ -569,9 +583,10 @@ impl Container {
     }
 }
 
-/// Finalise an object that holds no slots, if `last` was its last
+/// Finalise an object that holds no capabilities, if `last` was its last
 /// capability. Nothing waits on an endpoint or notification by now
-/// (`close`); an endpoint needs nothing more.
+/// (`close`), and the signal slot of an interrupt line or a timer is empty;
+/// an endpoint needs nothing more.
 ///
 /// # Safety
 /// `cap` must name a live object.
@@ -585,6 +600,11 @@ unsafe fn finalise(cap: Cap, last: bool) {
         Cap::Reply { ptr } if last => {
             // SAFETY: a live reply object (caller's guarantee).
             unsafe { endpoint::reply::finalise(ptr as *mut _) };
+        }
+
+        Cap::Timer { ptr } if last => {
+            // SAFETY: a live timer (caller's guarantee).
+            unsafe { timer::disarm(ptr as *mut _) };
         }
 
         Cap::InterruptHandler { line } if last => interrupt::release(line),

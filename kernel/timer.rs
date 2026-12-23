@@ -1,0 +1,397 @@
+//! Timers: kernel objects that signal a notification at a set time. They are
+//! how a program waits for a time, by itself or, on one notification,
+//! together with whatever else it waits for.
+//!
+//! A timer is made from untyped memory like any object, and needs no
+//! authority beyond that: any program can read the time. Its holder gives it
+//! the notification to signal, then arms it with a deadline
+//! (`crate::invocation::timer`). When the deadline passes, the timer signals
+//! the notification once, with the badge of the capability it was given, and
+//! is no longer armed.
+//!
+//! Like an interrupt line (`crate::interrupt`), a timer holds the
+//! notification's capability in a slot of its own, on the derivation tree
+//! like any other: revoking it, or the memory the notification is in, empties
+//! the slot, and the timer then signals nobody.
+//!
+//! **The armed timers** form a tree, linked through the timers themselves, so
+//! arming takes no memory. It is a *radix priority search tree*: ordered as a
+//! heap, so the timer due first is at the root, and branching on the bits of
+//! the timers' keys, so its depth is bounded. A key is a deadline and, to tell
+//! equal ones apart, the timer's address: `KEY_BITS` bits. A timer at depth
+//! `d` shares its first `d` bits with everything below it, which is on its
+//! side 0 or 1 by the bit after those, and none of which is due before it.
+//! So arming and disarming take at most `KEY_BITS` steps, however many timers
+//! other programs have armed.
+//!
+//! `crate::arch::timer` has the machine's one hardware timer, which it shares
+//! between the scheduler's ticks and these: it is told of deadlines earlier
+//! than what it is set to (`expect`), and calls `fire_due` when one may have
+//! passed.
+
+use core::ptr;
+
+use sap_abi::{error, rights};
+
+use crate::arch::timer as clock;
+use crate::cap::Cap;
+use crate::global::Global;
+use crate::notification;
+use crate::slots::{self, Slot};
+
+/// log2 of a timer's size in memory.
+pub const TIMER_BITS: usize = 7;
+
+/// The bits of a key.
+const KEY_BITS: usize = u128::BITS as usize;
+
+/// The most timers fired at one interrupt, which bounds how long it takes.
+const FIRED_AT_ONCE: usize = 8;
+
+/// A timer. All zero, as retyped, it isn't armed and has no notification.
+#[repr(C)]
+pub struct Timer {
+    /// The capability to the notification it signals, or empty.
+    notification: Slot,
+    /// When it is due, in units of the machine's time, while it is armed.
+    deadline: u64,
+    armed: bool,
+    /// Its place in the tree while it is armed; null otherwise.
+    parent: *mut Timer,
+    children: [*mut Timer; 2],
+}
+
+const _: () = assert!(size_of::<Timer>() <= 1 << TIMER_BITS);
+
+/// The root of the tree of armed timers: the one due first, or null.
+static FIRST: Global<*mut Timer> = Global::new(ptr::null_mut());
+
+/// The armed timer due first, or null.
+fn first() -> *mut Timer {
+    // SAFETY: one pointer read; the reference ends here.
+    unsafe { *FIRST.get() }
+}
+
+/// The kernel's slot for the notification `timer` signals.
+///
+/// # Safety
+/// `timer` must be a live timer.
+pub unsafe fn notification_slot(timer: *mut Timer) -> *mut Slot {
+    // SAFETY: `timer` is live (caller's guarantee); this only takes a field's
+    // address.
+    unsafe { &raw mut (*timer).notification }
+}
+
+/// Make `timer` signal the notification whose capability, `cap`, is in
+/// `source`, from now on; its slot must have been emptied
+/// (`slots::empty_signal_slot`).
+///
+/// # Safety
+/// `timer` must be a live timer, and `source` a live slot holding `cap`, a
+/// notification capability that may signal.
+pub unsafe fn set_notification(timer: *mut Timer, source: *mut Slot, cap: Cap) {
+    // SAFETY: `timer` is live, so its slot is, and it is empty; `source` is a
+    // live slot holding `cap` (caller's guarantee).
+    unsafe { slots::insert_derived(cap.masked(rights::WRITE), source, notification_slot(timer)) };
+}
+
+/// Arm `timer` with `deadline`, instead of the one it had if it was armed. If
+/// that has passed, it signals at once. Fails, with an error code, if it has
+/// no notification to signal.
+///
+/// # Safety
+/// `timer` must be a live timer.
+pub unsafe fn arm(timer: *mut Timer, deadline: u64) -> Result<(), usize> {
+    // SAFETY: `timer` is live (caller's guarantee); one field, read by value.
+    let cap = unsafe { (*timer).notification.cap };
+    if !matches!(cap, Cap::Notification { .. }) {
+        return Err(error::INVALID_CAPABILITY);
+    }
+
+    // SAFETY: `timer` is live.
+    unsafe { disarm(timer) };
+    if deadline <= clock::now() {
+        // SAFETY: as above.
+        unsafe { signal(timer) };
+        return Ok(());
+    }
+
+    // SAFETY: as above, and no longer armed.
+    unsafe {
+        (*timer).deadline = deadline;
+        insert(timer);
+    }
+    clock::expect(deadline);
+    Ok(())
+}
+
+/// Disarm `timer`, if it is armed: it won't signal until it is armed again.
+///
+/// # Safety
+/// `timer` must be a live timer.
+pub unsafe fn disarm(timer: *mut Timer) {
+    // SAFETY: `timer` is live (caller's guarantee); one field.
+    if unsafe { (*timer).armed } {
+        // SAFETY: as above, and it is armed.
+        unsafe { remove(timer) };
+    }
+}
+
+/// Fire the timers whose deadline has passed by `now`, at most
+/// `FIRED_AT_ONCE` of them, the earliest first. Returns the deadline of the
+/// first one still armed, which has passed if there were more.
+pub fn fire_due(now: u64) -> Option<u64> {
+    for _ in 0..FIRED_AT_ONCE {
+        let timer = first();
+        // SAFETY: an armed timer is live: deleting it disarms it.
+        if timer.is_null() || unsafe { (*timer).deadline } > now {
+            break;
+        }
+        // SAFETY: as above.
+        unsafe {
+            remove(timer);
+            signal(timer);
+        }
+    }
+
+    let next = first();
+    // SAFETY: as above; one field.
+    (!next.is_null()).then(|| unsafe { (*next).deadline })
+}
+
+/// Signal the notification of `timer`, if it still has one.
+///
+/// # Safety
+/// `timer` must be a live timer.
+unsafe fn signal(timer: *mut Timer) {
+    // SAFETY: `timer` is live (caller's guarantee); its slot's capability,
+    // copied out.
+    let cap = unsafe { (*timer).notification.cap };
+    if let Cap::Notification { ptr, badge, .. } = cap {
+        // SAFETY: a notification capability names a live notification.
+        unsafe { notification::signal(ptr as *mut _, badge) };
+    }
+}
+
+/// What the tree is ordered by: the deadline, then the address, which no two
+/// timers share.
+///
+/// # Safety
+/// `timer` must be a live timer.
+unsafe fn key(timer: *mut Timer) -> u128 {
+    // SAFETY: `timer` is live (caller's guarantee); one field.
+    let deadline = unsafe { (*timer).deadline };
+    (deadline as u128) << 64 | timer.addr() as u128
+}
+
+/// On which side of a timer at `depth` one with `key` belongs.
+fn side(key: u128, depth: usize) -> usize {
+    (key >> (KEY_BITS - 1 - depth)) as usize & 1
+}
+
+/// Put `timer`, or none if it is null, in the tree below `parent` on side
+/// `side`; at the root if `parent` is null.
+///
+/// # Safety
+/// Both must be null or live timers.
+unsafe fn put(parent: *mut Timer, side: usize, timer: *mut Timer) {
+    if parent.is_null() {
+        // SAFETY: one pointer written; the reference ends here.
+        unsafe { *FIRST.get() = timer };
+    } else {
+        // SAFETY: `parent` is live (caller's guarantee); one field.
+        unsafe { (*parent).children[side] = timer };
+    }
+    if !timer.is_null() {
+        // SAFETY: `timer` is live (caller's guarantee); one field.
+        unsafe { (*timer).parent = parent };
+    }
+}
+
+/// Add `timer`, with its deadline set, to the tree: going down from the root,
+/// it takes the place of the first timer due after it, and that one goes on
+/// down instead, until there is an empty place.
+///
+/// # Safety
+/// `timer` must be a live timer that isn't armed.
+unsafe fn insert(timer: *mut Timer) {
+    // SAFETY: `timer` is live (caller's guarantee); one field.
+    unsafe { (*timer).armed = true };
+
+    let mut going_down = timer;
+    let mut parent = ptr::null_mut();
+    let mut at = first();
+    let mut from_side = 0;
+    let mut depth = 0;
+    while !at.is_null() {
+        // SAFETY: `at` is in the tree, and armed timers are live; so is
+        // `going_down`, which is `timer` or was in the tree.
+        if unsafe { key(going_down) < key(at) } {
+            // SAFETY: as above: `going_down`, on no place, takes `at`'s, with
+            // its children, each live or null.
+            unsafe {
+                let children = (*at).children;
+                put(parent, from_side, going_down);
+                put(going_down, 0, children[0]);
+                put(going_down, 1, children[1]);
+                (*at).children = [ptr::null_mut(); 2];
+            }
+            core::mem::swap(&mut going_down, &mut at);
+        }
+
+        // SAFETY: as above.
+        from_side = side(unsafe { key(going_down) }, depth);
+        parent = at;
+        // SAFETY: as above; one field.
+        at = unsafe { (*parent).children[from_side] };
+        depth += 1;
+    }
+    // SAFETY: an empty place; `parent` is null or in the tree, `going_down`
+    // is live.
+    unsafe { put(parent, from_side, going_down) };
+}
+
+/// Take `timer` out of the tree: the earlier of its children takes its place,
+/// the earlier of that one's children takes that one's, and so on down. An
+/// only child does too, by itself: were it to bring those below it, they would
+/// all be a step higher than the bits they are placed by.
+///
+/// # Safety
+/// `timer` must be a live timer that is armed.
+unsafe fn remove(timer: *mut Timer) {
+    // SAFETY: `timer` is live (caller's guarantee); its links.
+    let mut parent = unsafe { (*timer).parent };
+    // SAFETY: as above.
+    let mut orphans = unsafe { (*timer).children };
+    // SAFETY: an armed timer's parent is null or armed, and so live.
+    let is_second = !parent.is_null() && unsafe { (*parent).children[1] } == timer;
+    let mut from_side = is_second as usize;
+
+    loop {
+        let [a, b] = orphans;
+        // SAFETY: those that aren't null are armed, and so live.
+        let is_b = !b.is_null() && (a.is_null() || unsafe { key(b) < key(a) });
+        let earlier_side = is_b as usize;
+        let earlier = orphans[earlier_side];
+        let other = orphans[1 - earlier_side];
+        if earlier.is_null() {
+            // SAFETY: `parent` is null or armed, and so live.
+            unsafe { put(parent, from_side, ptr::null_mut()) };
+            break;
+        }
+
+        // SAFETY: as above; `other` may be null. The earlier one keeps its
+        // side for its own children, which are left to place.
+        unsafe {
+            orphans = (*earlier).children;
+            put(parent, from_side, earlier);
+            put(earlier, 1 - earlier_side, other);
+        }
+        parent = earlier;
+        from_side = earlier_side;
+    }
+
+    // SAFETY: `timer` is live; nothing in the tree points at it any more.
+    unsafe {
+        (*timer).armed = false;
+        (*timer).parent = ptr::null_mut();
+        (*timer).children = [ptr::null_mut(); 2];
+    }
+}
+
+#[cfg(feature = "audit")]
+pub mod audit {
+    //! The audit's checks of timers (`crate::audit`).
+
+    use core::mem::offset_of;
+
+    use sap_abi::object;
+
+    use super::{KEY_BITS, Timer, first, key, side};
+    use crate::audit::ledger::{Identity, Ledger};
+
+    /// Where a timer's slot is in it.
+    pub const SLOT_OFFSET: usize = offset_of!(Timer, notification);
+
+    /// Whether `timer` is a live one that is armed.
+    fn is_armed(timer: *mut Timer, ledger: &Ledger) -> bool {
+        let identity = Identity::at(timer.addr(), object::TIMER);
+        // SAFETY: a live timer, once the ledger says so; one field.
+        ledger.live(identity).is_some() && unsafe { (*timer).armed }
+    }
+
+    /// Check that the root of the tree is an armed timer, or none.
+    pub fn root(ledger: &Ledger) {
+        let root = first();
+        assert!(
+            root.is_null() || is_armed(root, ledger),
+            "audit: the first timer, {root:p}, isn't live and armed"
+        );
+    }
+
+    /// Check `timer`'s place: none if it isn't armed; otherwise on a path to
+    /// the root where every timer links both ways, is due no later than the
+    /// one below it, and has it on the side its key says.
+    ///
+    /// # Safety
+    /// `timer` must be a live timer.
+    pub unsafe fn timer(timer: *mut Timer, ledger: &Ledger) {
+        // SAFETY: a live timer (caller's guarantee); its fields, by value.
+        let (armed, parent, children) =
+            unsafe { ((*timer).armed, (*timer).parent, (*timer).children) };
+        if !armed {
+            let linked = !parent.is_null() || children.iter().any(|child| !child.is_null());
+            assert!(!linked, "audit: {timer:p} isn't armed but has links");
+            assert!(
+                first() != timer,
+                "audit: {timer:p} isn't armed but is the first"
+            );
+            return;
+        }
+
+        for child in children.into_iter().filter(|child| !child.is_null()) {
+            // SAFETY: live, once `is_armed` says so; one field.
+            let linked = is_armed(child, ledger) && unsafe { (*child).parent } == timer;
+            assert!(linked, "audit: {timer:p}'s child {child:p} isn't its own");
+        }
+
+        // The timers above it, nearest first, then what each says of it.
+        let mut depth = 0;
+        let mut at = timer;
+        // SAFETY: `at` is live throughout: checked before going on to it.
+        while !unsafe { (*at).parent }.is_null() {
+            // SAFETY: as above.
+            at = unsafe { (*at).parent };
+            assert!(
+                is_armed(at, ledger),
+                "audit: {at:p}, above {timer:p}, isn't live and armed"
+            );
+            depth += 1;
+            assert!(depth <= KEY_BITS, "audit: {timer:p} is too deep");
+        }
+        assert!(
+            at == first(),
+            "audit: {timer:p} isn't below the first timer"
+        );
+
+        let mut below = timer;
+        // SAFETY: live, and so is everything above it (checked above).
+        let own = unsafe { key(timer) };
+        while depth > 0 {
+            depth -= 1;
+            // SAFETY: as above.
+            let above = unsafe { (*below).parent };
+            // SAFETY: as above.
+            let (above_key, child) = unsafe { (key(above), (*above).children[side(own, depth)]) };
+            assert!(
+                child == below,
+                "audit: {timer:p} is on the wrong side of {above:p}"
+            );
+            assert!(
+                above_key < own,
+                "audit: {timer:p} is due before {above:p}, above it"
+            );
+            below = above;
+        }
+    }
+}

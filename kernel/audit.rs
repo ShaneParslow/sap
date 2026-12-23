@@ -11,8 +11,8 @@
 //! ledger before following it. Each module checks its own structures, in
 //! an `audit` submodule beside them: slots and derivation lists (`cspace`),
 //! the ready queues (`sched`), threads (`thread`), endpoint queues and reply
-//! objects (`endpoint`), notifications (`notification`), and address spaces
-//! (`arch`). This module runs them and checks what they counted:
+//! objects (`endpoint`), notifications (`notification`), timers (`timer`), and
+//! address spaces (`arch`). This module runs them and checks what they counted:
 //! - every live object is named by at least one capability, and its
 //!   capabilities are adjacent on their derivation list;
 //! - every capability names a live object;
@@ -112,7 +112,7 @@ pub fn register_root_task(cnode: Cap, tcb: *mut Tcb) {
     }
 }
 
-/// Check every slot of every CNode and thread, and count what the
+/// Check every slot of every CNode, thread and timer, and count what the
 /// capabilities in them name.
 fn slots(ledger: &mut Ledger) {
     for i in 0..ledger.entries().len() {
@@ -138,6 +138,11 @@ fn slots(ledger: &mut Ledger) {
                 }
             }
 
+            object::TIMER => {
+                let slot = (address + crate::timer::audit::SLOT_OFFSET) as *mut Slot;
+                check_contained(ledger, slot, container);
+            }
+
             _ => {}
         }
     }
@@ -149,8 +154,8 @@ fn slots(ledger: &mut Ledger) {
 
 /// Check one slot of `container`, which must be empty if it is finalised.
 fn check_contained(ledger: &mut Ledger, slot: *mut Slot, container: Entry) {
-    // SAFETY: the slot is inside a CNode or thread the ledger holds, so in
-    // memory not reused since; this copies its capability out.
+    // SAFETY: the slot is inside an object the ledger holds, so in memory not
+    // reused since; this copies its capability out.
     let is_empty = unsafe { (*slot).cap.is_null() };
     let holder = container.identity;
     assert!(
@@ -160,8 +165,7 @@ fn check_contained(ledger: &mut Ledger, slot: *mut Slot, container: Entry) {
     check_slot(ledger, slot);
 }
 
-/// Check one slot, of a CNode or thread the ledger holds or of an interrupt
-/// line, and count what its capability names.
+/// Check one slot, of an object the ledger holds or of an interrupt line, and count what its capability names.
 fn check_slot(ledger: &mut Ledger, slot: *mut Slot) {
     // SAFETY: in memory not reused since (above); the audit only reads it.
     let cap = unsafe { crate::slots::audit::slot(slot, ledger) };
@@ -200,8 +204,9 @@ fn check_slot(ledger: &mut Ledger, slot: *mut Slot) {
     entry.present += present as u32;
 }
 
-/// Check every live endpoint, notification and reply object.
+/// Check every live endpoint, notification, reply object and timer.
 fn waiting(ledger: &mut Ledger) {
+    crate::timer::audit::root(ledger);
     for i in 0..ledger.entries().len() {
         let entry = ledger.entries()[i];
         if !entry.live {
@@ -218,6 +223,7 @@ fn waiting(ledger: &mut Ledger) {
                 object::NOTIFICATION => {
                     crate::notification::audit::notification(address as *mut _, ledger);
                 }
+                object::TIMER => crate::timer::audit::timer(address as *mut _, ledger),
                 _ => {}
             }
         }

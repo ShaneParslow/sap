@@ -5,7 +5,7 @@
 //! This thread retypes, copies, mints, moves, deletes and revokes
 //! capabilities, also inside CNodes the pool holds (`caps`; a CNode may hold
 //! its own capability); maps frames and page tables; signals, and sends and
-//! receives without blocking; and configures, resumes and suspends threads
+//! receives without blocking; arms timers (`timers`); and configures, resumes and suspends threads
 //! (`threads`). Workers, threads at priorities above this one's, do the IPC
 //! that blocks (`workers`).
 //!
@@ -53,6 +53,7 @@ mod caps;
 mod pool;
 mod rng;
 mod threads;
+mod timers;
 mod workers;
 
 use pool::{Kinds, Pool};
@@ -135,7 +136,7 @@ fn step(rng: &mut Rng, pool: &Pool) {
     // Copies, moves and retypes need an empty slot to put their result in.
     let empty = kinds.empty(rng);
 
-    match rng.below(21) {
+    match rng.below(23) {
         0 | 1 => caps::retype(rng, pool, any, empty),
         2 | 3 => caps::copy(rng, any, empty),
         4 => caps::mint(rng, any, empty),
@@ -165,6 +166,8 @@ fn step(rng: &mut Rng, pool: &Pool) {
                 threads::launch(rng, pool, &kinds);
             }
         }
+
+        20 | 21 => timers::change(rng, &kinds),
 
         _ => {
             if rng.chance(40) {

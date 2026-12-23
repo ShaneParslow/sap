@@ -19,6 +19,7 @@ pub mod interrupt;
 pub mod notification;
 pub mod sys;
 pub mod tcb;
+pub mod timer;
 pub mod untyped;
 pub mod vspace;
 
