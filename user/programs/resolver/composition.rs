@@ -48,7 +48,7 @@ pub fn add(
 ) -> Result<(), Refused> {
     let name = &planned[index].name;
 
-    let mut scratch = vec![0u8; MAX_MESSAGE_LENGTH * 8];
+    let mut scratch = vec![0u8; most_words(&planned[index], bootstrap) * 8];
     let mut allocator = SingleSegmentAllocator::new(&mut scratch);
     let mut message = Builder::new(&mut allocator);
     let component = message.init_root::<add_params::Builder>().init_component();
@@ -73,6 +73,22 @@ pub fn add(
         return Err(refused(Status::Refused, why));
     }
     Ok(())
+}
+
+/// More words than the message that adds `planned` with `bootstrap` can take, though
+/// it may be too long for a call.
+fn most_words(planned: &Planned, bootstrap: &[u8]) -> usize {
+    /// What there is one of, and for each export and route, its struct and those it
+    /// points to.
+    const FIXED: usize = 64;
+    const EACH: usize = 8;
+    /// A name, with the byte that ends it.
+    const NAME: usize = parent::MAX_NAME / 8 + 1;
+
+    let exports = manifest_of(planned.program).get_exports();
+    let exports = exports.map_or(0, |exports| exports.len() as usize);
+    let entries = exports + planned.routes.len();
+    FIXED + bootstrap.len().div_ceil(8) + NAME + entries * (EACH + 2 * NAME)
 }
 
 /// Fill in `component` for `planned[index]`: its limits and exports are what

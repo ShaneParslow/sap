@@ -39,6 +39,27 @@ pub fn resolve_nothing(info: &Env, compositions: usize) -> usize {
     .label()
 }
 
+/// `Resolver.resolve` of a request for `counter` as a component with `name`, into the
+/// composition `compositions`: the reply's label.
+fn resolve_named(info: &Env, compositions: usize, name: &str) -> usize {
+    let mut scratch = [0u64; MAX_MESSAGE_LENGTH];
+    let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
+    let mut message = Builder::new(&mut allocator);
+    let request = message
+        .init_root::<resolve_params::Builder>()
+        .init_request();
+    let mut counter = request.init_components(1).get(0);
+    counter.set_name(name);
+    counter.set_program("counter");
+
+    let mut out = [0usize; MAX_MESSAGE_LENGTH];
+    let length = words::pack(&message, &mut out).expect("resolve: the request fits a message");
+    let give = [endpoint::Give::copy(compositions)];
+    let resolve = resolver::RESOLVE;
+    let reply = endpoint::call(info.resolver, resolve, &out[..length], &give, &mut []);
+    reply.expect("resolve: call").info.label()
+}
+
 /// What a request gives as `probe`'s argument, the service it calls.
 #[derive(Clone, Copy)]
 enum Service<'a> {
@@ -146,6 +167,16 @@ pub fn check_arguments(info: &Env) {
         stop(handle);
         assert_eq!(wait(handle), Ok(Ended::Stopped));
     }
+
+    // One with a name as long as a request may be: with what else describes the
+    // component, that wouldn't fit a call on the composition.
+    let (compositions, handle) = compose(info, &[]).expect("compose");
+    let long = [b'a'; 800];
+    let long = core::str::from_utf8(&long).expect("ASCII");
+    let status = resolve_named(info, compositions, long);
+    assert_eq!(status, Status::BadRequest as usize, "too long a name");
+    stop(handle);
+    assert_eq!(wait(handle), Ok(Ended::Stopped));
     assert_eq!(used(), before, "refused requests cost nothing");
 
     println!("a program gets the arguments its request gives, and never one the resolver chose");

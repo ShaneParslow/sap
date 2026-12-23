@@ -19,6 +19,7 @@ use alloc::vec::Vec;
 use sap_interfaces::component_capnp::import;
 use sap_interfaces::resolver_capnp::{binding, catalog_entry, wanted};
 use sap_interfaces::supervisor_capnp::OnEnd;
+use sap_process::parent;
 
 use crate::catalog::{self, exports_serving, manifest_of, name_of};
 use crate::{Refused, Status, refused, text};
@@ -54,11 +55,7 @@ enum Target {
 impl Binding {
     /// The binding `binding` describes.
     fn from_request(binding: binding::Reader) -> Result<Self, Refused> {
-        let read = |field| {
-            text(field)
-                .map(String::from)
-                .ok_or_else(|| malformed("a route"))
-        };
+        let read = |field| name(field, "a route").map(String::from);
 
         let target = match binding.which().map_err(|_| malformed("a route"))? {
             binding::Export(export) => Target::Export {
@@ -106,6 +103,16 @@ fn malformed(what: &str) -> Refused {
     refused(Status::BadRequest, format!("malformed: {what}"))
 }
 
+/// The name in a request's `field`, which is of `what`. Not longer than a server
+/// would hear of it (`parent::MAX_NAME`): what is made of a request repeats its names.
+fn name<'a>(field: capnp::Result<capnp::text::Reader<'a>>, what: &str) -> Result<&'a str, Refused> {
+    let name = text(field).ok_or_else(|| malformed(what))?;
+    if name.len() > parent::MAX_NAME {
+        return Err(refused(Status::BadRequest, format!("too long: {what}")));
+    }
+    Ok(name)
+}
+
 /// Plan the components of `wanted` and everything they need, which comes
 /// after them.
 pub fn plan<'a>(
@@ -137,7 +144,7 @@ impl<'a> Planned<'a> {
             bindings.push(Binding::from_request(binding)?);
         }
 
-        let name = text(wanted.get_name()).ok_or_else(|| malformed("a name"))?;
+        let name = name(wanted.get_name(), "a name")?;
         let program = text(wanted.get_program()).ok_or_else(|| malformed("a program"))?;
         Ok(Planned {
             name: name.into(),
