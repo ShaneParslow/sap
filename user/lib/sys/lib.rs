@@ -15,6 +15,7 @@ pub mod address;
 mod arch;
 pub mod cnode;
 pub mod endpoint;
+pub mod interrupt;
 pub mod notification;
 pub mod sys;
 pub mod tcb;

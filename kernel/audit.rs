@@ -124,7 +124,7 @@ fn slots(ledger: &mut Ledger) {
                 let count = 1usize << (container.identity.bits as usize - SLOT_BITS);
                 for index in 0..count {
                     let slot = (address + (index << SLOT_BITS)) as *mut Slot;
-                    check_slot(ledger, slot, container);
+                    check_contained(ledger, slot, container);
                 }
             }
 
@@ -134,29 +134,47 @@ fn slots(ledger: &mut Ledger) {
                     // SAFETY: the ledger holds the thread, so its memory hasn't
                     // been reused; this only takes a slot's address.
                     let slot = unsafe { &raw mut (*tcb).slots[index] };
-                    check_slot(ledger, slot, container);
+                    check_contained(ledger, slot, container);
                 }
             }
 
             _ => {}
         }
     }
+
+    for line in 1..crate::interrupt::audit::count() {
+        check_slot(ledger, crate::interrupt::audit::checked_slot(line));
+    }
 }
 
-/// Check one slot of `container`, and count what its capability names.
-fn check_slot(ledger: &mut Ledger, slot: *mut Slot, container: Entry) {
+/// Check one slot of `container`, which must be empty if it is finalised.
+fn check_contained(ledger: &mut Ledger, slot: *mut Slot, container: Entry) {
     // SAFETY: the slot is inside a CNode or thread the ledger holds, so in
-    // memory not reused since; the audit only reads it.
+    // memory not reused since; this copies its capability out.
+    let is_empty = unsafe { (*slot).cap.is_null() };
+    let holder = container.identity;
+    assert!(
+        container.live || is_empty,
+        "audit: {slot:p} holds a capability inside finalised {holder:?}"
+    );
+    check_slot(ledger, slot);
+}
+
+/// Check one slot, of a CNode or thread the ledger holds or of an interrupt
+/// line, and count what its capability names.
+fn check_slot(ledger: &mut Ledger, slot: *mut Slot) {
+    // SAFETY: in memory not reused since (above); the audit only reads it.
     let cap = unsafe { crate::slots::audit::slot(slot, ledger) };
     if cap.is_null() {
         return;
     }
-
-    let holder = container.identity;
-    assert!(
-        container.live,
-        "audit: {slot:p} holds a capability inside finalised {holder:?}"
-    );
+    if let Cap::InterruptHandler { line } = cap {
+        let known = crate::interrupt::audit::has_handler(line);
+        assert!(
+            known,
+            "audit: {slot:p} names line {line}, which has no handler"
+        );
+    }
 
     if matches!(cap, Cap::Untyped { .. }) {
         // SAFETY: as above; `slot` checked its list's slots are live.

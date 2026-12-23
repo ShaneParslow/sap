@@ -79,3 +79,20 @@ pub const TCB_UNBIND_NOTIFICATION: usize = 21;
 /// Set the endpoint the thread's faults are delivered to (`crate::fault`),
 /// or clear it (`args::tcb_set_fault_handler`).
 pub const TCB_SET_FAULT_HANDLER: usize = 22;
+
+// Interrupts from devices.
+
+/// On the interrupt control capability: put the handler capability for an
+/// interrupt line in an empty slot (`args::interrupt_make_handler`). A line
+/// has at most one handler, besides copies of it (REVOKE_FIRST).
+pub const INTERRUPT_MAKE_HANDLER: usize = 25;
+/// On a handler: the notification the line's interrupts signal from now on,
+/// with its capability's badge (`args::interrupt_set_notification`).
+pub const INTERRUPT_SET_NOTIFICATION: usize = 26;
+/// On a handler: ready for the line's next interrupt. The first
+/// acknowledgement turns the line on; after an interrupt, the line raises no
+/// other until this is called, once the device has been dealt with. What the
+/// device does between the two may not interrupt again (QEMU's controller
+/// forgets it), so a driver looks at the device once more afterwards. Does
+/// nothing to a line without a notification.
+pub const INTERRUPT_ACKNOWLEDGE: usize = 27;

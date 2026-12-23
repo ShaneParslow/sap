@@ -47,6 +47,8 @@ fn sap_main(boot_info: usize, _: usize, _: usize) -> ! {
     memory::mapping(info);
     memory::reuse(info);
     devices::registers(info);
+    devices::interrupts(info);
+    devices::last_holder(info);
     threads::scheduling(info);
     notifications::signalling(info);
     endpoints::calls(info);

@@ -12,12 +12,14 @@
 //! - `cnode`: copy, move, delete, revoke and identify capabilities.
 //! - `untyped`: make new kernel objects out of untyped memory.
 //! - `tcb`: configure and control threads.
+//! - `interrupt`: receive interrupts from devices.
 //! - Architecture objects (page tables, frames, ASID pools) are in
 //!   `crate::arch`.
 //!
 //! Operations follow seL4's invocations of the same name.
 
 mod cnode;
+mod interrupt;
 mod tcb;
 mod untyped;
 
@@ -203,6 +205,9 @@ unsafe fn invoke(slot: *mut Slot, cap: Cap, message: &mut Message) -> Result {
         // SAFETY: `slot` holds this untyped capability (the contract).
         Cap::Untyped { .. } => unsafe { untyped::invoke(slot, message) },
         Cap::Thread { ptr } => tcb::invoke(ptr as *mut Tcb, message),
+        // SAFETY: as above, for the interrupt control capability.
+        Cap::InterruptControl => unsafe { interrupt::control(slot, message) },
+        Cap::InterruptHandler { line } => interrupt::handler(line, message),
         // SAFETY: as above, for this architecture capability.
         Cap::Arch(a) => unsafe { crate::arch::invoke(slot, a, message) },
         _ => Err(error::ILLEGAL_OPERATION),

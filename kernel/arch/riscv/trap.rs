@@ -497,6 +497,7 @@ extern "C" fn user_trap(context: *mut UserContext) -> ! {
     let cause = scause::read().cause();
     match cause.try_into::<Interrupt, Exception>() {
         Ok(Trap::Interrupt(Interrupt::SupervisorTimer)) => timer::on_interrupt(),
+        Ok(Trap::Interrupt(Interrupt::SupervisorExternal)) => crate::interrupt::on_interrupt(),
 
         Ok(Trap::Exception(Exception::UserEnvCall)) => {
             // Return past the ecall, which is always 4 bytes.
@@ -559,6 +560,7 @@ extern "C" fn kernel_trap(frame: &mut UserContext) {
     let cause = scause::read().cause();
     match cause.try_into::<Interrupt, Exception>() {
         Ok(Trap::Interrupt(Interrupt::SupervisorTimer)) => timer::on_interrupt(),
+        Ok(Trap::Interrupt(Interrupt::SupervisorExternal)) => crate::interrupt::on_interrupt(),
 
         Ok(Trap::Exception(Exception::Breakpoint)) => {
             crate::debug!("breakpoint at {:#x}", frame.sepc.value);

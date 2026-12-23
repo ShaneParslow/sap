@@ -10,7 +10,7 @@ use super::{SLOT_BITS, Slot};
 use crate::cap::Cap;
 use crate::cspace::slot_at;
 use crate::preempt::{self, Preempted};
-use crate::{endpoint, notification};
+use crate::{endpoint, interrupt, notification};
 
 /// Delete the capability in `slot`. If it was the last capability to its
 /// object, the object is finalised: a thread stops, the threads waiting on
@@ -71,10 +71,56 @@ pub unsafe fn delete(slot: *mut Slot) -> Result<(), Preempted> {
         // notification.
         _ if can_wait_on(cap) => unsafe { close(slot) },
 
+        Cap::InterruptHandler { line } => {
+            empty_line(line)?;
+            // SAFETY: `slot` is live and holds `cap`, which emptying the
+            // line's own slot leaves alone.
+            unsafe { remove(slot, cap, true) };
+            Ok(())
+        }
+
         _ => {
             // SAFETY: `slot` is live and holds `cap`.
             unsafe { remove(slot, cap, true) };
             Ok(())
+        }
+    }
+}
+
+/// Empty the slot in which interrupt line `line` holds its notification
+/// (`crate::interrupt`), a step at a time (`line_step`), with a preemption
+/// point after each.
+pub fn empty_line(line: usize) -> Result<(), Preempted> {
+    while !line_step(line) {
+        if preempt::wanted() {
+            return Err(Preempted);
+        }
+    }
+    Ok(())
+}
+
+/// One step of emptying interrupt line `line`'s slot: its capability goes,
+/// unless it is the notification's last, which wakes one waiter per step.
+/// Returns whether the slot is empty.
+fn line_step(line: usize) -> bool {
+    let slot = interrupt::notification_slot(line);
+    // SAFETY: a line's slot is live for good.
+    let cap = unsafe { (*slot).cap };
+    // SAFETY: as above.
+    let last = || unsafe { is_final(slot) };
+    match cap {
+        Cap::Null => true,
+
+        _ if cap.is_finalising() || last() => {
+            // SAFETY: the slot holds the last capability to a notification,
+            // or a closing one.
+            unsafe { close_step(slot) }
+        }
+
+        _ => {
+            // SAFETY: the slot is live and holds `cap`.
+            unsafe { remove(slot, cap, false) };
+            true
         }
     }
 }
@@ -321,6 +367,12 @@ unsafe fn step(z: *mut Slot, h: *mut Slot, may_absorb: bool) -> Step {
                 unsafe { close_step(current) };
                 return Step::Head(h);
             }
+            if last
+                && let Cap::InterruptHandler { line } = cap
+                && !line_step(line)
+            {
+                return Step::Head(h);
+            }
             let Some(inner) = Container::of(cap).filter(|_| last) else {
                 // SAFETY: `current` is live and holds `cap`.
                 unsafe { remove(current, cap, last) };
@@ -535,6 +587,7 @@ unsafe fn finalise(cap: Cap, last: bool) {
             unsafe { endpoint::reply::finalise(ptr as *mut _) };
         }
 
+        Cap::InterruptHandler { line } if last => interrupt::release(line),
         Cap::Arch(a) => crate::arch::finalise_cap(a, last),
         _ => {}
     }

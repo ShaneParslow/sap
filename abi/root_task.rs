@@ -22,8 +22,11 @@ pub mod slot {
     pub const ASID_POOL: usize = 5;
     /// The frame of its IPC buffer.
     pub const IPC_BUFFER: usize = 6;
+    /// The interrupt control capability: makes the handlers of the machine's
+    /// interrupt lines.
+    pub const INTERRUPT_CONTROL: usize = 7;
     /// The first slot of the ranges listed in `BootInfo`.
-    pub const FIRST_FREE: usize = 7;
+    pub const FIRST_FREE: usize = 8;
 }
 
 /// One untyped memory region the root task receives, in `BootInfo`.

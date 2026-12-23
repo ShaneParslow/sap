@@ -9,8 +9,8 @@
 //! capabilities in a CNode it builds here: its own thread, CNode and address
 //! space, the frames and page tables of its image, the firmware's
 //! description of the machine, every byte of free memory as untyped memory,
-//! and the devices' registers as untyped device memory. Its boot-info page
-//! says where each is.
+//! the devices' registers as untyped device memory, and control of their
+//! interrupts. Its boot-info page says where each is.
 
 use elf::ElfBytes;
 use elf::abi::{EM_RISCV, ET_DYN, PF_R, PF_W, PF_X, PT_LOAD, R_RISCV_RELATIVE};
@@ -296,7 +296,8 @@ fn frame_cap(pa: usize, rights: u8, va: usize) -> Cap {
 }
 
 /// The capabilities in the root CNode's fixed slots (`sap_abi::root_task::slot`): its
-/// thread, CNode, address space, IPC buffer, boot-info page and ASID pool.
+/// thread, CNode, address space, IPC buffer, boot-info page, ASID pool and
+/// interrupt control.
 fn fixed_caps(caps: &mut RootCaps, tcb: *mut Tcb, space: &RootSpace) {
     let ipc_buffer = frame_cap(space.ipc_buffer, FRAME_RIGHTS_ALL, IPC_BUFFER_VA);
     let boot_info = frame_cap(space.boot_info, READ_ONLY, BOOT_INFO_VA);
@@ -307,6 +308,7 @@ fn fixed_caps(caps: &mut RootCaps, tcb: *mut Tcb, space: &RootSpace) {
     caps.put(slot::IPC_BUFFER, ipc_buffer);
     caps.put(slot::BOOT_INFO, boot_info);
     caps.put(slot::ASID_POOL, Cap::Arch(ArchCap::AsidPool));
+    caps.put(slot::INTERRUPT_CONTROL, Cap::InterruptControl);
 }
 
 /// Capabilities to every other frame mapped in the address space rooted at

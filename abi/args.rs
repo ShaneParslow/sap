@@ -163,3 +163,21 @@ pub mod tcb_set_fault_handler {
     /// An endpoint capability with the write right; absent to clear.
     pub const ENDPOINT_CAP: usize = 0;
 }
+
+/// INTERRUPT_MAKE_HANDLER: put the handler for `LINE` in the slot named by
+/// `DEST_INDEX` and `DEST_DEPTH` in the space of `ROOT_CAP`.
+pub mod interrupt_make_handler {
+    /// The line's number, as the machine's interrupt controller counts.
+    pub const LINE: usize = 0;
+    pub const DEST_INDEX: usize = 1;
+    pub const DEST_DEPTH: usize = 2;
+    pub const LENGTH: usize = 3;
+
+    pub const ROOT_CAP: usize = 0;
+}
+
+/// INTERRUPT_SET_NOTIFICATION.
+pub mod interrupt_set_notification {
+    /// The notification, with the WRITE right.
+    pub const NOTIFICATION_CAP: usize = 0;
+}

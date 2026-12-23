@@ -77,6 +77,16 @@ pub enum Cap {
         ptr: usize,
     },
 
+    /// The right to make the handler capabilities of the machine's interrupt
+    /// lines (`crate::interrupt`).
+    InterruptControl,
+
+    /// The use of interrupt line `line`: choosing the notification its
+    /// interrupts signal, and acknowledging them.
+    InterruptHandler {
+        line: usize,
+    },
+
     Arch(ArchCap),
 
     /// What the last capability to a container (a CNode, or a thread's own
@@ -178,7 +188,7 @@ impl Cap {
             } => return Some((base, size_bits)),
             Cap::Arch(a) => return a.extent(),
             Cap::Zombie { .. } | Cap::Closing { .. } => return self.named().extent(),
-            Cap::Null => return None,
+            Cap::Null | Cap::InterruptControl | Cap::InterruptHandler { .. } => return None,
 
             Cap::CNode { ptr, radix, .. } => (ptr, radix as usize + SLOT_BITS),
             Cap::Thread { ptr } => (ptr, TCB_BITS),
@@ -190,7 +200,8 @@ impl Cap {
     }
 
     /// Whether `b` names the same object as `self` or, for untyped memory,
-    /// an object inside it. Decides parenthood in the derivation tree.
+    /// an object inside it, or for interrupt control, a line's handler.
+    /// Decides parenthood in the derivation tree.
     pub fn same_region_as(&self, b: &Cap) -> bool {
         if matches!(self, Cap::Untyped { .. }) {
             let (Some((base, bits)), Some((b_base, b_bits))) = (self.extent(), b.extent()) else {
@@ -209,6 +220,8 @@ impl Cap {
             (Cap::Notification { ptr, .. }, Cap::Notification { ptr: p, .. }) => ptr == p,
             (Cap::Endpoint { ptr, .. }, Cap::Endpoint { ptr: p, .. }) => ptr == p,
             (Cap::Reply { ptr }, Cap::Reply { ptr: p }) => ptr == p,
+            (Cap::InterruptControl, Cap::InterruptControl | Cap::InterruptHandler { .. }) => true,
+            (Cap::InterruptHandler { line }, Cap::InterruptHandler { line: l }) => line == l,
             (Cap::Arch(a), Cap::Arch(b)) => a.same_region_as(&b),
             _ => false,
         }
@@ -219,18 +232,20 @@ impl Cap {
     pub fn same_object_as(&self, b: &Cap) -> bool {
         match (*self, *b) {
             (Cap::Untyped { .. }, _) => false,
+            (Cap::InterruptControl, _) => matches!(b, Cap::InterruptControl),
             (Cap::Arch(a), Cap::Arch(b)) => a.same_object_as(&b),
             _ => self.same_region_as(b),
         }
     }
 
     /// Whether a copy derived from `src` becomes a parent of later copies
-    /// (seL4's `isCapRevocable`): copies of untyped memory do, so revoking
-    /// one copy deletes what was retyped through it; so does a copy given a
-    /// new badge, so revoking it cuts off exactly the holders of that badge.
+    /// (seL4's `isCapRevocable`): copies of untyped memory and of interrupt
+    /// control do, so revoking one copy deletes what was made through it; so
+    /// does a copy given a new badge, so revoking it cuts off exactly the
+    /// holders of that badge.
     pub fn is_revocable_copy(&self, src: &Cap) -> bool {
         match self {
-            Cap::Untyped { .. } => true,
+            Cap::Untyped { .. } | Cap::InterruptControl => true,
             _ => self.badge().is_some() && self.badge() != src.badge(),
         }
     }
@@ -255,6 +270,8 @@ impl Cap {
             Cap::Notification { .. } => object::NOTIFICATION,
             Cap::Endpoint { .. } => object::ENDPOINT,
             Cap::Reply { .. } => object::REPLY,
+            Cap::InterruptControl => object::INTERRUPT_CONTROL,
+            Cap::InterruptHandler { .. } => object::INTERRUPT_HANDLER,
             Cap::Arch(a) => a.object_type(),
         })
     }

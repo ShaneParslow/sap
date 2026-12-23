@@ -98,8 +98,9 @@ pub fn find_device(dtb: usize, compatible: &[&str]) -> Option<usize> {
         .map(|r| r.starting_address as usize)
 }
 
-/// The blob at physical address `dtb`, read through the direct map.
-fn open(dtb: usize) -> Fdt<'static> {
+/// The blob at physical address `dtb`, read through the direct map. For
+/// architecture code that reads more than `find_device` does.
+pub fn open(dtb: usize) -> Fdt<'static> {
     let at = crate::arch::phys_to_virt(dtb) as *const u8;
     // SAFETY: firmware passes a valid blob address; the blob stays reserved
     // (never untyped memory) for the kernel's lifetime, so nothing writes

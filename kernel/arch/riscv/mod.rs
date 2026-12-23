@@ -2,6 +2,7 @@
 
 mod caps;
 mod entry;
+pub mod interrupts;
 mod paging;
 mod sbi;
 mod test_device;
@@ -31,7 +32,8 @@ use crate::mm::{self, BootAllocator, PAGE_SIZE};
 /// Called by the entry code, running at the kernel's linked address on the
 /// boot page table, with OpenSBI's arguments and the image's physical
 /// address. Turns them into the architecture-neutral `BootInfo`, sets up
-/// traps, paging and the timer, and enters the generic kernel.
+/// traps, paging, the interrupt controller and the timer, and enters the
+/// generic kernel.
 #[unsafe(no_mangle)]
 extern "C" fn riscv_start(hart_id: usize, dtb: usize, image_pa: usize) -> ! {
     paging::set_kernel_pbase(image_pa);
@@ -52,9 +54,14 @@ extern "C" fn riscv_start(hart_id: usize, dtb: usize, image_pa: usize) -> ! {
         let kept = boot.kernel_devices.push(Region { start, size });
         assert!(kept, "boot: no room for the test device");
     }
+    if let Some(registers) = interrupts::find(&devicetree::open(dtb), hart_id) {
+        let kept = boot.kernel_devices.push(registers);
+        assert!(kept, "boot: no room for the interrupt controller");
+    }
 
     let mut alloc = BootAllocator::new(mm::free_regions(&boot.memory, &boot.reserved));
     paging::init(&boot, &mut alloc);
+    interrupts::init();
     #[cfg(feature = "cheri")]
     trap::enable_cheri();
 

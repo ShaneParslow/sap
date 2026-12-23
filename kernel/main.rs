@@ -12,6 +12,7 @@ mod devicetree;
 mod endpoint;
 mod fault;
 mod global;
+mod interrupt;
 mod invocation;
 mod log;
 mod mm;
@@ -32,7 +33,7 @@ use mm::BootAllocator;
 /// The architecture-neutral kernel, entered by the architecture code once
 /// traps, paging and the timer are set up. `alloc` holds the memory not
 /// used by the kernel itself.
-pub fn kmain(boot: BootInfo, alloc: BootAllocator) -> ! {
+pub fn kmain(boot: BootInfo, mut alloc: BootAllocator) -> ! {
     info!("sap: sapabilities online");
     boot.log();
     mm::log_free(alloc.free());
@@ -40,12 +41,9 @@ pub fn kmain(boot: BootInfo, alloc: BootAllocator) -> ! {
     boot_checks();
     info!("boot checks passed");
 
+    interrupt::init(&mut alloc);
     #[cfg(feature = "audit")]
-    let alloc = {
-        let mut alloc = alloc;
-        audit::ledger::init(&mut alloc);
-        alloc
-    };
+    audit::ledger::init(&mut alloc);
 
     root_task::start(&boot, alloc);
     sched::run()

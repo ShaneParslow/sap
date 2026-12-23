@@ -8,6 +8,10 @@ pub const ENDPOINT: usize = 2;
 pub const NOTIFICATION: usize = 3;
 pub const CNODE: usize = 4;
 pub const REPLY: usize = 9;
+/// The right to make handlers for the machine's interrupt lines, and the use
+/// of one line: never made by retype, only reported by `CNODE_IDENTIFY`.
+pub const INTERRUPT_CONTROL: usize = 11;
+pub const INTERRUPT_HANDLER: usize = 12;
 
 // RISC-V.
 pub const PAGE_TABLE: usize = 5;

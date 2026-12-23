@@ -9,7 +9,8 @@
 //! Each case works on scratch objects, remade before it from one untyped
 //! region: a CNode for the CNode invocations (so an extreme slot index only
 //! reaches scratch slots), a thread, a frame, two page tables, an address
-//! space with tables, an endpoint, a notification and a reply object.
+//! space with tables, an endpoint, a notification and a reply object; besides
+//! them, the handler of an interrupt line nothing raises.
 //! Revoking the region removes whatever a case made. A case varies one
 //! argument and keeps the rest naming scratch objects; varied capability
 //! addresses may name this program's own capabilities, but only as
@@ -22,7 +23,7 @@ use sap_rt::abi::message::MessageInfo;
 use sap_rt::abi::root_task::BootInfo;
 use sap_rt::abi::{label, object, reg, rights, root_task, syscall};
 use sap_rt::cnode::SlotRef;
-use sap_rt::{println, sys, vspace};
+use sap_rt::{interrupt, println, sys, vspace};
 
 use crate::support::{fails, make, make_many, ok, slot, try_retype, untyped_at_least};
 
@@ -64,7 +65,7 @@ const EXTREMES: [usize; 29] = [
 /// Capability addresses every capability argument takes in turn, besides
 /// each scratch object: this program's fixed slots, an empty slot, and
 /// addresses past the end of its CNode.
-const CPTRS: [usize; 12] = [
+const CPTRS: [usize; 13] = [
     0,
     root_task::slot::TCB,
     root_task::slot::CNODE,
@@ -72,6 +73,7 @@ const CPTRS: [usize; 12] = [
     root_task::slot::IPC_BUFFER,
     root_task::slot::BOOT_INFO,
     root_task::slot::ASID_POOL,
+    root_task::slot::INTERRUPT_CONTROL,
     4095,
     4096,
     1 << 20,
@@ -82,6 +84,10 @@ const CPTRS: [usize; 12] = [
 /// Where the scratch address space has page tables, and the scratch frame
 /// is mapped. Nothing of this program's is mapped in the same 1 GiB.
 const VA: usize = 0x7_0000_0000;
+
+/// The interrupt line whose handler is tried: a virtio device's that isn't
+/// there, on QEMU's `virt` machine.
+const LINE: usize = 2;
 
 /// The scratch CNode's slots take this many bits.
 const RADIX: usize = 4;
@@ -134,6 +140,7 @@ struct Scratch {
     spare_table: usize,
     space: usize,
     space_tables: usize,
+    handler: usize,
     /// How many cases ran, and how many of them the kernel refused.
     cases: usize,
     refused: usize,
@@ -155,6 +162,7 @@ impl Scratch {
             spare_table: base + 8,
             space: base + 9,
             space_tables: base + 10,
+            handler: base + 12,
             cases: 0,
             refused: 0,
         };
@@ -165,7 +173,7 @@ impl Scratch {
     }
 
     /// Every scratch object, as capability arguments of the wrong kind.
-    fn objects(&self) -> [usize; 11] {
+    fn objects(&self) -> [usize; 12] {
         [
             self.region,
             self.cnode,
@@ -178,6 +186,7 @@ impl Scratch {
             self.spare_table,
             self.space,
             self.space_tables,
+            self.handler,
         ]
     }
 
@@ -206,6 +215,12 @@ impl Scratch {
         make(self.region, object::PAGE_TABLE, self.spare_table);
         make(self.region, object::PAGE_TABLE, self.space);
         make_many(self.region, object::PAGE_TABLE, self.space_tables, 2);
+        // The line's handler isn't made from the region: an earlier case may
+        // have left it, or deleted it.
+        let _ = slot(self.handler).delete();
+        let control = root_task::slot::INTERRUPT_CONTROL;
+        let handler = interrupt::make_handler(control, LINE, slot(self.handler));
+        ok("scratch handler", handler);
 
         // An address space with tables at VA, for mapping into.
         ok(
@@ -335,7 +350,7 @@ fn sweep(scratch: &mut Scratch, invocation: Invocation) {
 }
 
 /// Every invocation, with arguments naming scratch objects.
-fn invocations(s: &Scratch) -> [Invocation; 25] {
+fn invocations(s: &Scratch) -> [Invocation; 28] {
     let all = rights::ALL;
     let depth = RADIX;
     let registers = [0; reg::COUNT];
@@ -418,6 +433,20 @@ fn invocations(s: &Scratch) -> [Invocation; 25] {
             &[],
             &[s.spare_table],
         ),
+        // Interrupts: a handler into slot 2 of the scratch CNode.
+        Invocation::new(
+            root_task::slot::INTERRUPT_CONTROL,
+            label::INTERRUPT_MAKE_HANDLER,
+            &[1, 2, depth],
+            &[s.cnode],
+        ),
+        Invocation::new(
+            s.handler,
+            label::INTERRUPT_SET_NOTIFICATION,
+            &[],
+            &[s.notification],
+        ),
+        Invocation::new(s.handler, label::INTERRUPT_ACKNOWLEDGE, &[], &[]),
         // A label no object knows.
         Invocation::new(s.thread, 999, &[], &[]),
     ]
@@ -434,10 +463,10 @@ fn system_calls(s: &mut Scratch) {
         syscall::REPLY,
     ];
     let info = MessageInfo::new(1, 0, 0).0;
-    let cptrs: [usize; 23] = {
-        let mut all = [0; 23];
-        all[..12].copy_from_slice(&CPTRS);
-        all[12..].copy_from_slice(&s.objects());
+    let cptrs: [usize; 25] = {
+        let mut all = [0; 25];
+        all[..13].copy_from_slice(&CPTRS);
+        all[13..].copy_from_slice(&s.objects());
         all
     };
 
@@ -478,6 +507,7 @@ pub fn arguments(info: &BootInfo) {
     );
     ok("revoke the scratch region", slot(scratch.region).revoke());
     ok("revoke the carve", slot(scratch.parent).revoke());
+    ok("delete the handler", slot(scratch.handler).delete());
 
     let (cases, refused) = (scratch.cases, scratch.refused);
     println!("hostile arguments: {cases} cases answered, {refused} of them refused");

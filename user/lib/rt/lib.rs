@@ -31,7 +31,9 @@ pub mod slots;
 pub mod startup;
 pub mod sync;
 
-pub use sap_sys::{abi, address, cnode, endpoint, notification, sys, tcb, untyped, vspace};
+pub use sap_sys::{
+    abi, address, cnode, endpoint, interrupt, notification, sys, tcb, untyped, vspace,
+};
 pub use startup::exit;
 
 use core::panic::PanicInfo;

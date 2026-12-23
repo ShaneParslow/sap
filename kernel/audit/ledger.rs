@@ -41,8 +41,8 @@ pub struct Identity {
 
 impl Identity {
     /// The object `cap` names, if the ledger records objects of its type:
-    /// every type but untyped memory (a region, not an object) and the ASID
-    /// pool (not in memory).
+    /// every type but untyped memory (a region, not an object) and those not
+    /// in memory: the ASID pool and interrupts.
     pub fn of(cap: &Cap) -> Option<Identity> {
         // A zombie still names the container it stands for.
         let cap = &cap.named();
@@ -210,8 +210,12 @@ impl Ledger {
         self.find(identity).filter(|&i| self.sorted()[i].live)
     }
 
-    /// Whether `slot` is a slot of a live CNode or thread.
+    /// Whether `slot` is a slot of a live CNode or thread, or of an interrupt
+    /// line.
     pub fn is_slot(&self, slot: *const Slot) -> bool {
+        if crate::interrupt::audit::is_slot(slot) {
+            return true;
+        }
         let pa = crate::arch::kernel_to_phys(slot as usize);
         let after = self.first_from(pa + 1);
         let Some(entry) = after.checked_sub(1).map(|i| self.sorted()[i]) else {
