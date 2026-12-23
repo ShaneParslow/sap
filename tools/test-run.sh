@@ -159,7 +159,9 @@ main() {
   status=0
   wait "$pid" || status=$?
   if [ -z "$verdict" ]; then
-    if [ "$status" = 0 ]; then
+    # QEMU's status isn't enough: now and then it is 0 when the kernel halted
+    # with a failure.
+    if [ "$status" = 0 ] && grep -aq "halted by user (success)" "$run/log"; then
       verdict=PASS
     else
       verdict=FAIL
