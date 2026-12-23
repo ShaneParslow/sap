@@ -60,7 +60,8 @@ const CLIENT_HANG_UP: usize = NOTIFICATION + 3;
 const SERVER_HANG_UP: usize = NOTIFICATION + 4;
 const SLOTS: usize = NOTIFICATION + 5;
 
-/// The rights to a page of a ring that an end only reads, and that it writes.
+/// The rights to a page of a ring that an end only reads, and to what it writes or
+/// signals too.
 const READ_ONLY: usize = rights::READ;
 const READ_WRITE: usize = rights::READ | rights::WRITE;
 
@@ -151,7 +152,8 @@ impl Channel {
             Side::Client => (clients, self.notification, TO_CLIENT, TO_SERVER),
             Side::Server => (self.notification, clients, TO_SERVER, TO_CLIENT),
         };
-        slot(first + channel::NOTIFICATION).copy_from(slot(own), rights::READ)?;
+        // An end may signal itself, for example by a timer.
+        slot(first + channel::NOTIFICATION).copy_from(slot(own), READ_WRITE)?;
         slot(first + channel::DOORBELL).mint_from(slot(other), rights::WRITE, signal::DOORBELL)?;
         slot(first + channel::TAKE_FROM).copy_from(slot(self.slots + take_from), rights::ALL)?;
         slot(first + channel::PUT_INTO).copy_from(slot(self.slots + put_into), rights::WRITE)
@@ -261,11 +263,12 @@ impl Supervisor {
         let server = self.exports[export].component.clone();
         let notification = self.exports[export].notification;
 
-        // Of the server's channels, those it may still hear about.
+        // Of the server's channels, those it may still hear about; and what else
+        // signals mean.
         let used = self
             .channels
             .iter()
-            .fold(signal::DOORBELL, |used, channel| {
+            .fold(signal::DOORBELL | signal::TIMER, |used, channel| {
                 let is_its = channel.server == server && channel.server_open;
                 used | if is_its { channel.hang_up } else { 0 }
             });

@@ -121,7 +121,8 @@ pub mod channel {
     /// The first page of the ring this end reads, and of the one it writes.
     pub const INBOUND: usize = 0;
     pub const OUTBOUND: usize = RING_PAGES;
-    /// This end's notification, to wait on, and the signal to the other's.
+    /// This end's notification, to wait on and signal, and the signal to the
+    /// other's.
     pub const NOTIFICATION: usize = 2 * RING_PAGES;
     pub const DOORBELL: usize = NOTIFICATION + 1;
     /// The CNode that capabilities to this end travel through, and the one it

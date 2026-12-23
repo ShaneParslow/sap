@@ -5,7 +5,9 @@
 use sap_rpc::Exception;
 use sap_rt::abi::rights;
 use sap_rt::address::mapped;
-use sap_rt::{account, interrupt, mapping, notification, vspace};
+use sap_rt::timer::Alarm;
+use sap_rt::timers::{self, Timer};
+use sap_rt::{account, interrupt, mapping, notification, sys, vspace};
 use sap_virtio::{Buffer, Error, Queue, Registers, device};
 
 /// The unit in which the device counts.
@@ -52,6 +54,14 @@ struct Header {
     first: u64,
 }
 
+/// How long the device may take for one request, in seconds. A flush of a real
+/// disk can take several.
+const LONGEST: u64 = 30;
+
+/// What the timer signals the notification with. An interrupt has no bit: the
+/// driver looks at the device whenever it wakes.
+const TIMER: usize = 1;
+
 /// What the device may leave in the status byte, and what is there before.
 const DONE: u8 = 0;
 const UNSUPPORTED: u8 = 2;
@@ -66,8 +76,10 @@ pub struct Parts {
     /// status; and for blocks.
     pub queue: usize,
     pub buffer: usize,
-    /// A notification for its interrupts alone.
+    /// A notification for its interrupts, and the timer that limits requests.
     pub notification: usize,
+    /// Units of time in a second.
+    pub timer_hz: u64,
 }
 
 /// Why a disk can't be started.
@@ -78,6 +90,7 @@ pub enum StartError {
     NotADisk,
     Device(Error),
     Account(account::Error),
+    Timer(timers::Error),
     Kernel(sap_rt::sys::Error),
 }
 
@@ -105,6 +118,10 @@ pub struct Disk {
     queue: Queue,
     interrupt: usize,
     notification: usize,
+    /// How long a request may take, and what ends the wait for it.
+    longest: u64,
+    alarm: Alarm,
+    _timer: Timer,
     /// The physical addresses of the two pages of RAM.
     queue_address: u64,
     buffer_address: u64,
@@ -137,6 +154,8 @@ impl Disk {
         let queue = unsafe { Queue::new(QUEUE, queue_address) };
         registers.start_queue(0, &queue)?;
 
+        let timer = Timer::new(parts.notification, TIMER).map_err(StartError::Timer)?;
+
         // From here on its interrupts arrive.
         interrupt::set_notification(parts.interrupt, parts.notification)?;
         interrupt::acknowledge(parts.interrupt)?;
@@ -148,6 +167,9 @@ impl Disk {
             queue,
             interrupt: parts.interrupt,
             notification: parts.notification,
+            longest: LONGEST * parts.timer_hz,
+            alarm: Alarm::new(timer.number()),
+            _timer: timer,
             queue_address: queue_address as u64,
             buffer_address: vspace::frame_address(parts.buffer)? as u64,
             count: high << 32 | low,
@@ -244,13 +266,17 @@ impl Disk {
         }
     }
 
-    /// Sleep until the device is done with its request. A device that breaks
-    /// takes the driver with it, to be started again.
-    ///
-    /// TODO: give up on a device that never answers, once a program can wait
-    /// with a time limit.
-    fn wait(&self) {
+    /// Sleep until the device is done with its request. A device that breaks, or
+    /// takes longer than `LONGEST`, takes the driver with it, to be started again:
+    /// it may still write to the request's memory until it is reset.
+    fn wait(&mut self) {
+        let deadline = sys::time() + self.longest;
         while !self.queue.is_done() {
+            let is_late = sys::time() >= deadline;
+            assert!(!is_late, "virtio-block: the device doesn't answer");
+            let timed = self.alarm.signal_by(deadline);
+            timed.expect("virtio-block: its timer");
+
             let waited = notification::wait(self.notification);
             waited.expect("virtio-block: wait for an interrupt");
             self.registers.take_interrupt();

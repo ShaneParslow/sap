@@ -2,7 +2,8 @@
 //! log, or the kernel's debug console), the panic handler, a slot
 //! allocator, locks, and (with the `heap` feature, on by default) a heap
 //! for `alloc`; calls on memory accounts (`account`); mapping frames
-//! (`mapping`); channels to servers and clients (`channels`). A program
+//! (`mapping`); channels to servers and clients (`channels`); timers
+//! (`timers`). A program
 //! provides `sap_main`, and starts the runtime with `runtime::start` before it uses
 //! slots, locks or the heap.
 //!
@@ -31,6 +32,7 @@ pub mod runtime;
 pub mod slots;
 pub mod startup;
 pub mod sync;
+pub mod timers;
 
 pub use sap_sys::{
     abi, address, cnode, endpoint, interrupt, notification, sys, tcb, timer, untyped, vspace,

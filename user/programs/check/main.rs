@@ -30,6 +30,7 @@ mod resolver;
 mod rt;
 mod slots;
 mod store;
+mod timers;
 
 /// Generated from the component schemas of `check` and programs it starts
 /// (`user/programs/<name>/<name>.capnp`).
@@ -85,6 +86,7 @@ use sap_rt::sys::Error;
 use sap_rt::{account, println, startup};
 use slots::check_slots;
 use store::{check_saved, check_store};
+use timers::check_timers;
 
 /// What the checks work with: the startup record, the bootstrap message,
 /// and chunks of untyped memory from the account, laid out the way the
@@ -238,6 +240,7 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     // Before anything else allocates: it checks that the heap starts empty.
     check_heap(info);
     check_slots(info);
+    check_timers(info);
     check_process(info);
     check_word_echo(info);
     check_echo_service(info);

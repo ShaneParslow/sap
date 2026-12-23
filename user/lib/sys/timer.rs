@@ -6,7 +6,7 @@
 use sap_abi::args::{timer_arm, timer_set_notification};
 use sap_abi::label;
 
-use crate::sys::{Error, invoke};
+use crate::sys::{Error, invoke, time};
 
 /// Make `timer` signal `notification`, a capability that may signal, with its
 /// badge, from now on. The timer is disarmed.
@@ -29,4 +29,35 @@ pub fn arm(timer: usize, deadline: u64) -> Result<(), Error> {
 /// already.
 pub fn disarm(timer: usize) -> Result<(), Error> {
     invoke(timer, label::TIMER_DISARM, &[], &[]).map(drop)
+}
+
+/// A timer for a program that waits again and again, each time with a deadline
+/// that seldom comes. If the timer is still armed with an earlier one, it stays
+/// so: most waits then arm nothing, and now and then one wakes early. So
+/// whoever waits looks at the time when it wakes.
+#[derive(Debug)]
+pub struct Alarm {
+    timer: usize,
+    /// The deadline it is armed with, unless that has passed.
+    armed: Option<u64>,
+}
+
+impl Alarm {
+    /// With the timer at `timer`, which has its notification, isn't armed, and
+    /// is used by nothing else.
+    pub const fn new(timer: usize) -> Self {
+        Alarm { timer, armed: None }
+    }
+
+    /// Have the timer signal at `deadline` at the latest. Fails as `arm` does.
+    pub fn signal_by(&mut self, deadline: u64) -> Result<(), Error> {
+        let now = time();
+        let is_early = |armed| now < armed && armed <= deadline;
+        if self.armed.is_some_and(is_early) {
+            return Ok(());
+        }
+        arm(self.timer, deadline)?;
+        self.armed = Some(deadline);
+        Ok(())
+    }
 }

@@ -8,6 +8,9 @@
 //! long for the REPLY to a short call is in the ring too. The server
 //! takes what is in the ring before a call that came in a CALL, so calls are
 //! served in the order they were made, whichever way each went.
+//!
+//! Nothing ends a kernel's CALL before the server replies. So with a deadline
+//! (`Connection::set_deadline`) calls go through the ring alone.
 
 use core::marker::PhantomData;
 
@@ -112,6 +115,21 @@ impl<'b> Connection<'b> {
         }
     }
 
+    /// Give up on the server once the time is `deadline`, with
+    /// `Error::TimedOut`, in all calls until another is set; wait for it as long
+    /// as it takes if there is none. The channel needs a timer
+    /// (`Channel::timed`).
+    ///
+    /// The server may do what it was asked all the same, or later. An answer that
+    /// comes too late is dropped, and the connection goes on, unless the call was
+    /// sent only in part: then every later one says `Error::Closed`.
+    ///
+    /// TODO: with `Finish`, give back the objects in an answer that is dropped:
+    /// the server has a place for each until the connection ends.
+    pub fn set_deadline(&mut self, deadline: Option<u64>) {
+        self.channel.set_deadline(deadline);
+    }
+
     /// The object that `capability` is to, a capability to this connection's
     /// server, to call and pass on it. `words` is the memory for the messages.
     pub fn adopt(&mut self, capability: Give, words: &mut [u64]) -> Result<Import, Error> {
@@ -211,12 +229,18 @@ impl<'b> Connection<'b> {
             if let Some(kept) = self.take_kept(question, words) {
                 break kept?;
             }
-            let message = self.channel.receive()?;
-            if message.id == u64::from(question) {
-                // Closed, if it was one started before.
+            let received = self.channel.receive();
+            let is_it = |message: &Message| message.id == u64::from(question);
+            if received.as_ref().map_or(true, is_it) {
+                // Closed, if it was one started before: nobody waits for it again,
+                // whether this is its answer or there is none in time.
                 for open in &mut self.open {
                     open.take_if(|open| open.question == question);
                 }
+            }
+
+            let message = received?;
+            if is_it(&message) {
                 let len = copy(&message, words)?;
                 break (
                     len,
@@ -299,7 +323,7 @@ impl Connection<'_> {
         let mut gives = Gives::new();
         let len = message::write_call::<P>(words, &mut gives, question, target, method, build);
         let gives = gives.as_slice();
-        if self.server.capability == 0 {
+        if self.server.capability == 0 || self.channel.deadline().is_some() {
             self.send(question, &words[..len], gives)?;
             return self.answer(question, words);
         }

@@ -1,6 +1,7 @@
 //! Channels the supervisor makes between components (`sap_rt::channels`):
 //! check, as a client, opens them to a `peer` the supervisor runs, and to the
-//! log; and what happens to them when either end's process is gone.
+//! log; what happens to them when either end's process is gone; and calls on them
+//! with a deadline.
 
 use alloc::vec;
 
@@ -11,8 +12,8 @@ use sap_interfaces::words;
 use sap_process::process_slot;
 use sap_ring::as_bytes_mut;
 use sap_rpc::{
-    Caller, Connection, Error, Give, Import, MAX_CAPABILITIES, Object, OnConnection, Sent, Stash,
-    Window, label,
+    Caller, Connection, Error, Give, Import, MAX_CAPABILITIES, OPEN_CALLS, Object, OnConnection,
+    Sent, Stash, Window, label,
 };
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::{fault, rights};
@@ -64,12 +65,13 @@ pub fn check_opened(info: &Env) {
     slots::free_range(first, count);
 
     check_limit(info);
+    check_deadlines(info);
     check_kept_channel(info);
     check_orphaned_channel(info);
     println!(
         "the supervisor makes channels between clients and servers, one for each client; each end \
-         hears when the other is gone, a restarted server takes new ones, and nothing is left of \
-         them"
+         hears when the other is gone, a restarted server takes new ones, a client gives up on one \
+         that doesn't answer, and nothing is left of them"
     );
 }
 
@@ -133,6 +135,151 @@ fn check_limit(info: &Env) {
         stop(handle);
         assert_eq!(wait(handle), Ok(Ended::Stopped));
         slots::free_range(handle, 2);
+    }
+}
+
+/// Calls with a deadline: to a server that answers, and to one that accepted the
+/// channel and does nothing.
+fn check_deadlines(info: &Env) {
+    let used = || account::usage(info.account).expect("check's account").used;
+    let before = used();
+    let modes = [
+        ("answers", Mode::ServeOpened),
+        ("silent", Mode::KeepChannels),
+        ("full", Mode::KeepChannels),
+    ];
+    let servers = modes.map(|(name, mode)| {
+        let (bootstrap, len) = peer_bootstrap(mode, 0);
+        let serves = Component {
+            routes: &[To::Serve("calls")],
+            exports: &["calls"],
+            takes_channels: true,
+            stack_pages: 8,
+            reservation: 0,
+            ..Component::new(name, &info.peer_hash, &bootstrap[..len])
+        };
+        start(info, &serves, &[]).expect("start")
+    });
+    let [(_, answers), (_, silent), (_, full)] = servers;
+
+    let count = Room::slots(modes.len()) + MAX_CAPABILITIES;
+    let first = slots::alloc_range(count).expect("slots");
+    let window = Window {
+        space: process_slot::CNODE,
+        first: first + Room::slots(modes.len()),
+        count: MAX_CAPABILITIES,
+    };
+    let room = Room::new(first, ROOM, modes.len()).expect("room for channels");
+    let mut buffers = [[0; WORDS]; 3];
+    let [one, other, last] = &mut buffers;
+    with_deadlines(info, &room, answers, one, window);
+    without_answers(info, &room, silent, other);
+    without_room(info, &room, full, last);
+
+    drop(room);
+    slots::free_range(first, count);
+    for (handle, _) in servers {
+        stop(handle);
+        assert_eq!(wait(handle), Ok(Ended::Stopped));
+        slots::free_range(handle, 2);
+    }
+    // The timers went with the channels.
+    wait_until_used(info, before);
+}
+
+/// All kinds of calls to a server that answers, before the deadline; and one
+/// whose answer comes too late, which the next call doesn't take for its own.
+fn with_deadlines(info: &Env, room: &Room, server: usize, buffer: &mut [u64], window: Window) {
+    let opened = room.open(0, server, buffer).expect("a channel");
+    let mut connection = opened.connect(window, Stash::none());
+    connection.set_deadline(Some(u64::MAX));
+    let mut memory = [0; WORDS];
+    let adopted = connection.adopt(Give::copy(server), &mut memory);
+    assert_eq!(adopted, Err(Error::NoTimer), "it can't wait until then");
+    drop(connection);
+
+    let opened = loop {
+        // Until the server has let go of the first one.
+        match room.open(0, server, buffer) {
+            Ok(opened) => break opened,
+            Err(_) => yield_now(),
+        }
+    };
+    let opened = opened.timed().expect("a timer");
+    let mut connection = opened.connect(window, Stash::none());
+    connection.set_deadline(Some(sys::time() + 60 * info.timer_hz));
+    let object = connection.adopt(Give::copy(server), &mut memory);
+    let object = object.expect("adopt");
+    check_calls_on(&mut connection, &object);
+
+    connection.set_deadline(Some(0));
+    let mut client = calls::Client(connection.object(&object));
+    let late = client.add(&mut memory, |mut params, _| params.set_a(1000));
+    assert_eq!(late.map(drop), Err(Error::TimedOut), "an answer too late");
+
+    // Nor does a call that was started and given up stay open.
+    for _ in 0..2 * OPEN_CALLS {
+        let mut client = calls::Client(connection.object(&object));
+        let started = client.start_add(&mut memory, |mut params, _| params.set_a(1000));
+        let late = connection.wait(started.expect("start"), &mut memory);
+        assert_eq!(late.map(drop), Err(Error::TimedOut), "an answer too late");
+    }
+    connection.set_deadline(None);
+    check_calls_on(&mut connection, &object);
+}
+
+/// Calls to a server that never answers.
+fn without_answers(info: &Env, room: &Room, server: usize, buffer: &mut [u64]) {
+    let opened = room.open(1, server, buffer).expect("a channel");
+    let opened = opened.timed().expect("a timer");
+    let mut connection = opened.connect(Window::NONE, Stash::none());
+    let mut memory = [0; WORDS];
+
+    // Each waits as long as it says, whatever the ones before it said: a timer
+    // set to an earlier deadline doesn't end a later one.
+    let millisecond = info.timer_hz / 1000;
+    for wait in [20, 60, 5, 0] {
+        let start = sys::time();
+        connection.set_deadline(Some(start + wait * millisecond));
+        let result = log::Client(&mut connection).write(&mut memory, |_, _| ());
+        assert_eq!(result.map(drop), Err(Error::TimedOut), "no answer");
+        let took = (sys::time() - start) / millisecond;
+        assert!((wait..wait + 1000).contains(&took), "{took} ms, not {wait}");
+    }
+
+    // One that doesn't fit the ring goes in part, and no other can follow it.
+    const LONGER: usize = 40_000;
+    let text = vec![b'.'; LONGER];
+    let text = core::str::from_utf8(&text).unwrap();
+    let mut memory = vec![0; LONGER / 8 + WORDS];
+    connection.set_deadline(Some(sys::time() + 20 * millisecond));
+    for error in [Error::TimedOut, Error::Closed] {
+        let written = log::Client(&mut connection).write(&mut memory, |params, _| {
+            params.init_text(LONGER as u32).push_str(text);
+        });
+        assert_eq!(written.map(drop), Err(error), "a call that was cut short");
+    }
+}
+
+/// More calls than the ring has room for, to a server that takes none: those that
+/// weren't sent at all don't break the channel.
+fn without_room(info: &Env, room: &Room, server: usize, buffer: &mut [u64]) {
+    /// Together longer than the ring.
+    const CALLS: usize = 20;
+    let opened = room.open(2, server, buffer).expect("a channel");
+    let opened = opened.timed().expect("a timer");
+    let mut connection = opened.connect(Window::NONE, Stash::none());
+    connection.set_deadline(Some(sys::time() + info.timer_hz / 50));
+
+    let text = [b'.'; LONG];
+    let text = core::str::from_utf8(&text).unwrap();
+    let mut memory = [0; WORDS];
+    for number in 0..CALLS {
+        let written = log::Client(&mut connection).write(&mut memory, |params, _| {
+            params.init_text(LONG as u32).push_str(text);
+        });
+        let late = Err(Error::TimedOut);
+        assert_eq!(written.map(drop), late, "call {number}");
     }
 }
 

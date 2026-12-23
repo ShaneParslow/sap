@@ -20,8 +20,8 @@
 //!   is missing at the other end, and the message arrives all the same.
 //!
 //! What it doesn't promise: that a message sent was received (only an answer
-//! says that), or that the other side is quick, or answers at all.
-//! TODO: give up at a deadline, once the kernel has timeouts.
+//! says that), or that the other side is quick, or answers at all. An end that
+//! won't wait forever sets a deadline (`Channel::set_deadline`).
 //!
 //! **Setting one up** is the work of whoever starts the two processes, and
 //! is described by `End`. It also reports a death: a notification can't tell
@@ -44,7 +44,8 @@ mod capabilities;
 mod inbox;
 
 use sap_ring::{Consumer, Layout, Producer, Space};
-use sap_sys::notification;
+use sap_sys::timer::Alarm;
+use sap_sys::{notification, sys};
 
 pub use capabilities::{Capabilities, MAX_CAPABILITIES, Received, SLOT_BITS};
 pub use sap_sys::endpoint::Give;
@@ -58,6 +59,8 @@ pub mod signal {
     pub const DOORBELL: usize = 1 << 0;
     /// Whoever set the channel up, that the other end's process is gone.
     pub const HANG_UP: usize = 1 << 1;
+    /// A timer of this end's own process, that a deadline has passed.
+    pub const TIMER: usize = 1 << 2;
 }
 
 /// The bit of a record's kind that says that more of the message follows.
@@ -129,7 +132,8 @@ pub struct Message<'a> {
     pub capabilities: Received,
 }
 
-/// Why a channel no longer works. It never does again.
+/// Why a channel didn't do what it was asked. Unless a deadline is the reason, it
+/// never does again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     /// The other end's process is gone.
@@ -137,6 +141,12 @@ pub enum Error {
     /// The other end broke the rules: it published something that isn't a
     /// record, or pieces that don't make a message.
     Corrupt,
+    /// The deadline has passed (`Channel::set_deadline`). What was to be
+    /// received may still arrive. What was to be sent wasn't, and if a part of
+    /// it was, nothing can be sent any more: from then on the error is `Closed`.
+    TimedOut,
+    /// There is a deadline, but no timer that signals it (`Channel::timed`).
+    NoTimer,
 }
 
 /// What to do once a channel isn't used any more, for whoever mapped it: call
@@ -161,6 +171,12 @@ pub struct Channel<'b> {
     outbox: Option<Outbox>,
     /// Whether a signal said that the other end's process is gone.
     hung_up: bool,
+    /// Whether a message was sent in part and given up.
+    broken_off: bool,
+    /// Until when to wait, and what wakes this end then, with what to do once
+    /// that isn't used any more.
+    deadline: Option<u64>,
+    alarm: Option<(Alarm, Release)>,
     /// How often this end slept, waiting for a message or for room.
     pub sleeps: usize,
     /// Last, so that it is dropped last: nothing uses the rings after it.
@@ -190,6 +206,9 @@ impl<'b> Channel<'b> {
             inbox: Inbox::new(buffer, end.capabilities.as_ref().map(Landing::new)),
             outbox: end.capabilities.as_ref().map(Outbox::new),
             hung_up: false,
+            broken_off: false,
+            deadline: None,
+            alarm: None,
             sleeps: 0,
             release: None,
         }
@@ -200,6 +219,27 @@ impl<'b> Channel<'b> {
     pub fn releasing(mut self, release: Release) -> Self {
         self.release = Some(release);
         self
+    }
+
+    /// With the timer at `timer`, which signals this end's notification with
+    /// `signal::TIMER`, for deadlines. `release` runs when the channel is dropped,
+    /// for example to delete the timer.
+    pub fn timed(mut self, timer: usize, release: Release) -> Self {
+        self.alarm = Some((Alarm::new(timer), release));
+        self
+    }
+
+    /// Give up waiting, with `Error::TimedOut`, once the time (`sys::time`) is
+    /// `deadline`, in this and all later calls, until another is set; wait as
+    /// long as it takes if there is none. A call that needn't wait doesn't look
+    /// at the time.
+    pub fn set_deadline(&mut self, deadline: Option<u64>) {
+        self.deadline = deadline;
+    }
+
+    /// The deadline set.
+    pub fn deadline(&self) -> Option<u64> {
+        self.deadline
     }
 
     /// End the channel, for the buffer it received into.
@@ -250,7 +290,25 @@ impl<'b> Channel<'b> {
         id: u64,
         body: &[u8],
         gives: &[Give],
+        arrived: Option<&mut dyn FnMut(Message)>,
+    ) -> Result<(), Error> {
+        let mut has_begun = false;
+        let sent = self.send_all(kind, id, body, gives, arrived, &mut has_begun);
+        // The other end would take the next message for the rest of this one.
+        self.broken_off |= sent.is_err() && has_begun;
+        sent
+    }
+
+    /// Send a message, and say as soon as a part of it is in the ring, or with the
+    /// kernel, that it `has_begun`.
+    fn send_all(
+        &mut self,
+        kind: u32,
+        id: u64,
+        body: &[u8],
+        gives: &[Give],
         mut arrived: Option<&mut dyn FnMut(Message)>,
+        has_begun: &mut bool,
     ) -> Result<(), Error> {
         assert!(kind != 0 && kind < KINDS, "channel: a kind out of range");
         assert!(gives.len() <= MAX_CAPABILITIES, "channel: too many");
@@ -259,7 +317,7 @@ impl<'b> Channel<'b> {
             "channel: it carries no capabilities"
         );
         self.inbox.check()?;
-        if self.hung_up {
+        if self.hung_up || self.broken_off {
             return Err(Error::Closed);
         }
 
@@ -274,11 +332,13 @@ impl<'b> Channel<'b> {
             };
             if is_last {
                 self.put(gives, &mut arrived)?;
+                *has_begun |= !gives.is_empty();
             }
 
             while !self.outbound.try_send(kind | flags, id, piece) {
                 self.wait_for(Space::Record(piece.len()), &mut arrived)?;
             }
+            *has_begun = true;
 
             if is_last {
                 if let Some(outbox) = &mut self.outbox {
@@ -333,8 +393,7 @@ impl<'b> Channel<'b> {
         if self.hung_up {
             return Err(Error::Closed);
         }
-        self.sleep(Some(space), arrived.is_some());
-        Ok(())
+        self.sleep(Some(space), arrived.is_some())
     }
 
     /// Whether a message of `len` bytes, with any capabilities, can be sent
@@ -397,7 +456,7 @@ impl<'b> Channel<'b> {
                 return Err(Error::Closed);
             }
             if !self.spin() {
-                self.sleep(None, true);
+                self.sleep(None, true)?;
             }
         }
         self.inbox.deliver().ok_or(Error::Corrupt)
@@ -436,7 +495,7 @@ impl<'b> Channel<'b> {
             if next.is_some() {
                 break;
             }
-            self.sleep(None, true);
+            self.sleep(None, true)?;
         }
 
         // SAFETY: the caller's guarantee.
@@ -466,8 +525,16 @@ impl<'b> Channel<'b> {
 
     /// Sleep until a signal: for `space`, if any, and, if `receiving`, for a
     /// record. Returns at once if there is either already, and may return
-    /// without either.
-    fn sleep(&mut self, space: Option<Space>, receiving: bool) {
+    /// without either; fails if the deadline has passed.
+    fn sleep(&mut self, space: Option<Space>, receiving: bool) -> Result<(), Error> {
+        if let Some(deadline) = self.deadline {
+            if sys::time() >= deadline {
+                return Err(Error::TimedOut);
+            }
+            let (alarm, _) = self.alarm.as_mut().ok_or(Error::NoTimer)?;
+            alarm.signal_by(deadline).map_err(|_| Error::NoTimer)?;
+        }
+
         let full = space.is_none_or(|space| self.outbound.prepare_to_wait(space));
         let empty = !receiving || self.inbound.prepare_to_wait();
         if full && empty {
@@ -478,5 +545,6 @@ impl<'b> Channel<'b> {
             self.hung_up |= badges & signal::HANG_UP != 0;
         }
         self.woke();
+        Ok(())
     }
 }

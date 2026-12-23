@@ -9,7 +9,7 @@
 //! it has capabilities to (`sap_rpc::Connection::adopt`), the one it opened the
 //! channel with included.
 
-use sap_channel::{Capabilities, Channel, End, MAX_CAPABILITIES, Release};
+use sap_channel::{Capabilities, Channel, End, MAX_CAPABILITIES, Release, signal};
 use sap_process::channel::{
     CAPABILITIES, DATA_PAGES, DOORBELL, INBOUND, NOTIFICATION, OUTBOUND, PUT_INTO, RING_PAGES,
     TAKE_FROM,
@@ -21,9 +21,9 @@ use sap_sys::abi::{attr, error, object, rights};
 use sap_sys::endpoint::{self, Give};
 use sap_sys::{sys, tcb, untyped, vspace};
 
-use crate::slots::slot;
-
 use crate::account;
+use crate::slots::slot;
+use crate::timers::{self, Timer};
 
 const PAGE: usize = 4096;
 
@@ -84,9 +84,20 @@ pub struct Room {
 pub struct Opened<'r> {
     pub channel: Channel<'r>,
     pub server: usize,
+    /// The notification that the channel's end waits on.
+    notification: usize,
 }
 
 impl<'r> Opened<'r> {
+    /// With a timer, for deadlines (`Channel::set_deadline`).
+    pub fn timed(self) -> Result<Self, timers::Error> {
+        let timer = Timer::new(self.notification, signal::TIMER)?;
+        Ok(Opened {
+            channel: timer.time(self.channel),
+            ..self
+        })
+    }
+
     /// A connection over it, whose answers' capabilities arrive in `window`.
     pub fn connect(self, window: Window, stash: Stash<'r>) -> Connection<'r> {
         let server = Object {
@@ -177,6 +188,7 @@ impl Room {
             label::IN_RING => Ok(Opened {
                 channel,
                 server: on_channel,
+                notification: end.notification,
             }),
             _ => Err(Error::Refused),
         }

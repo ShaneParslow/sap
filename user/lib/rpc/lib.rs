@@ -89,6 +89,10 @@ pub enum Error {
     TooLong,
     /// The connection's server is gone.
     Closed,
+    /// The connection's deadline has passed (`Connection::set_deadline`).
+    TimedOut,
+    /// There is a deadline, but the connection's channel has no timer.
+    NoTimer,
     /// As many calls as a connection takes are open (`OPEN_CALLS`).
     TooManyOpen,
 }
@@ -145,6 +149,8 @@ impl From<sap_channel::Error> for Error {
         match error {
             sap_channel::Error::Closed => Error::Closed,
             sap_channel::Error::Corrupt => Error::Malformed,
+            sap_channel::Error::TimedOut => Error::TimedOut,
+            sap_channel::Error::NoTimer => Error::NoTimer,
         }
     }
 }

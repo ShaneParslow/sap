@@ -88,6 +88,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
         queue: import(bootstrap.get_queue()),
         buffer: import(bootstrap.get_buffer()),
         notification,
+        timer_hz: startup.timer_hz,
     });
     let disk = disk.expect("virtio-block: start the device");
     let kind = if disk.is_read_only() {
