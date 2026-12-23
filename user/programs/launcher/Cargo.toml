@@ -1,0 +1,21 @@
+[package]
+name = "launcher"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "launcher"
+path = "main.rs"
+test = false
+bench = false
+
+[dependencies]
+capnp = { version = "0.27.2", default-features = false }
+sap-interfaces = { path = "../../lib/interfaces" }
+sap-process = { path = "../../lib/process" }
+sap-ring = { path = "../../lib/ring" }
+sap-rpc = { path = "../../lib/rpc" }
+sap-rt = { path = "../../lib/rt" }
+
+[build-dependencies]
+sap-bindings = { path = "../../../tools/bindings" }

@@ -1,6 +1,6 @@
 //! Builds `user/programs/peer`, the program the checks start in processes of their
 //! own, and points `PEER_ELF` at it for `include_bytes!`; generates the
-//! component schemas of `check`, and of `peer`, `counter` and `store`, whose
+//! component schemas of `check`, and of `counter`, `launcher`, `peer` and `store`, whose
 //! bootstrap messages the checks write.
 
 use std::path::PathBuf;
@@ -11,5 +11,5 @@ fn main() {
     let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let peer = build_user_program(&dir.join("../.."), "peer");
     println!("cargo:rustc-env=PEER_ELF={}", peer.display());
-    sap_bindings::components(&["check", "counter", "peer", "store"]);
+    sap_bindings::components(&["check", "counter", "launcher", "peer", "store"]);
 }

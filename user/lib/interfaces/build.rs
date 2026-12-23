@@ -6,6 +6,7 @@
 /// them (`sap_bindings::components`).
 const SCHEMAS: &[&str] = &[
     "system/component.capnp",
+    "system/launcher.capnp",
     "system/log.capnp",
     "system/memory.capnp",
     "system/resolver.capnp",

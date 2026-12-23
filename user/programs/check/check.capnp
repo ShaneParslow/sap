@@ -34,6 +34,8 @@ struct CheckBootstrap $Component.program("check")
   store @9 :UInt32 $Component.interface("system/store.capnp:StorageAccount");
   # The hash of `store`, for a store with little memory.
   storeHash @10 :Data $Component.programHash("store");
+  # The hash of `launcher`, to start it with a state of check's.
+  launcherHash @11 :Data $Component.programHash("launcher");
 }
 
 # What the checks of the store keep in it.

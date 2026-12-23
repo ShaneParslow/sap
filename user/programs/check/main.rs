@@ -22,6 +22,7 @@ mod accounts;
 mod attacks;
 mod channels;
 mod cheri;
+mod launcher;
 mod processes;
 mod resolver;
 mod rt;
@@ -44,6 +45,10 @@ mod components {
         include!(concat!(env!("OUT_DIR"), "/counter/counter_capnp.rs"));
     }
     #[allow(clippy::all, dead_code)]
+    pub mod launcher_capnp {
+        include!(concat!(env!("OUT_DIR"), "/launcher/launcher_capnp.rs"));
+    }
+    #[allow(clippy::all, dead_code)]
     pub mod store_capnp {
         include!(concat!(env!("OUT_DIR"), "/store/store_capnp.rs"));
     }
@@ -60,6 +65,7 @@ use channels::{
 };
 use cheri::check_cheri;
 use components::check_capnp::check_bootstrap;
+use launcher::check_launcher;
 use processes::{check_compose, check_instances, check_log, check_process, check_restart};
 use resolver::check_arguments;
 use rt::check_heap;
@@ -89,6 +95,7 @@ struct Env {
     peer_hash: [u8; 32],
     counter_hash: [u8; 32],
     store_hash: [u8; 32],
+    launcher_hash: [u8; 32],
     resolver: usize,
     /// Whether user mode may use CHERI capabilities.
     cheri: bool,
@@ -162,6 +169,10 @@ fn env(startup: &'static Startup) -> Result<Env, capnp::Error> {
             .get_store_hash()?
             .try_into()
             .expect("check: the store's hash is 32 bytes"),
+        launcher_hash: imports
+            .get_launcher_hash()?
+            .try_into()
+            .expect("check: the launcher's hash is 32 bytes"),
         resolver: import(imports.get_resolver()),
         cheri: startup.flags & startup_flags::CHERI != 0,
         log: import(imports.get_log()),
@@ -225,6 +236,7 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     check_restart(info);
     check_arguments(info);
     check_store(info);
+    check_launcher(info);
     check_accounts(info);
     check_attacks(info);
     check_cheri(info);

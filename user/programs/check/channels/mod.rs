@@ -20,7 +20,7 @@ pub use capabilities::check_capabilities;
 pub use capnp::check_capnp;
 pub use echo::{check_echo_service, check_word_echo};
 pub use hostile::{Random, check_hostile};
-pub use measure::{measure_calls, measure_transfer};
+pub use measure::{measure_calls, measure_transfer, microseconds, time};
 pub use messages::check_messages;
 pub use opened::check_opened;
 

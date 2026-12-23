@@ -1,0 +1,44 @@
+@0x99a050fe3c4c6227;
+# The launcher as a component (`interfaces/system/component.capnp`): it serves
+# `Launcher` (`interfaces/system/launcher.capnp`).
+#
+# What it starts, it pays for: its reservation covers one program and what the
+# supervisor needs for it.
+#
+# A program it can run takes a storage account as its argument `state`, and
+# writes to a log it imports as `log`.
+# TODO: other arguments and routes, kept in the entry.
+
+using Component = import "/system/component.capnp";
+using Store = import "/system/store.capnp";
+
+# Its bootstrap message. A capability is the index of one of its imports.
+struct LauncherBootstrap $Component.program("launcher")
+    $Component.exports([(name = "launcher", interface = "system/launcher.capnp:Launcher")])
+    $Component.defaultLimits((memory = (reservation = 6291456, limit = 6291456, processBits = 20),
+                              priority = 255, maxPriority = 255, cnodeBits = 8, stackPages = 16)) {
+  # The receive side of its export.
+  endpoint @0 :UInt32 $Component.serves("launcher");
+  # What it starts programs with.
+  supervisor @1 :UInt32 $Component.held("supervisor");
+  resolver @2 :UInt32 $Component.interface("system/resolver.capnp:Resolver");
+  # Where it keeps its entries, and what its programs store.
+  state @3 :UInt32 $Component.argument("system/store.capnp:StorageAccount");
+  # Its programs' log.
+  log @4 :UInt32 $Component.interface("system/log.capnp:Log");
+}
+
+# What the root of its storage account has: the entries, each in a ref of its
+# own that has the one before it.
+struct LauncherState {
+  last @0 :Store.Ref;
+}
+
+struct Entry {
+  name @0 :Text;
+  # A crate name, as the resolver knows programs.
+  program @1 :Text;
+  # The program's state, a child of the launcher's own account.
+  account @2 :Store.StorageAccount;
+  before @3 :Store.Ref;
+}

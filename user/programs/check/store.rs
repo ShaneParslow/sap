@@ -19,7 +19,7 @@ use sap_rt::slots::{self, OwnedSlot, slot};
 use sap_rt::{endpoint, println};
 
 use crate::Env;
-use crate::channels::Random;
+use crate::channels::{Random, microseconds, time};
 use crate::components::check_capnp::sample;
 use crate::components::store_capnp::store_bootstrap;
 use crate::processes::{Component, Ended, To, start, stop, wait};
@@ -69,12 +69,22 @@ impl Found {
 }
 
 /// Calls the store.
-struct Client {
+pub struct Client {
     /// Where the capabilities in its answers arrive.
     window: Window,
 }
 
 impl Client {
+    pub fn new() -> Self {
+        Client {
+            window: Window {
+                space: process_slot::CNODE,
+                first: slots::alloc_range(MAX_CAPABILITIES).expect("slots"),
+                count: MAX_CAPABILITIES,
+            },
+        }
+    }
+
     fn object(&self, capability: usize) -> Object {
         Object {
             capability,
@@ -83,7 +93,7 @@ impl Client {
     }
 
     /// A new account and its control.
-    fn child(
+    pub fn child(
         &self,
         account: impl Into<usize>,
         limit: u64,
@@ -103,14 +113,14 @@ impl Client {
         Ok(keep(reply.get()?.ref_slot(&reply.capabilities())))
     }
 
-    fn create(&self, account: impl Into<usize>) -> Result<OwnedSlot, Error> {
+    pub fn create(&self, account: impl Into<usize>) -> Result<OwnedSlot, Error> {
         let mut words = words();
         let mut account = storage_account::Client(self.object(account.into()));
         let reply = account.create(&mut words, |_, _| ())?;
         Ok(keep(reply.get()?.ref_slot(&reply.capabilities())))
     }
 
-    fn used(&self, account: impl Into<usize>) -> Result<u64, Error> {
+    pub fn used(&self, account: impl Into<usize>) -> Result<u64, Error> {
         let mut words = words();
         let mut account = storage_account::Client(self.object(account.into()));
         let reply = account.usage(&mut words, |_, _| ())?;
@@ -124,7 +134,7 @@ impl Client {
         account.collect(&mut words(), |_, _| ()).map(drop)
     }
 
-    fn end(&self, control: impl Into<usize>) -> Result<(), Error> {
+    pub fn end(&self, control: impl Into<usize>) -> Result<(), Error> {
         let mut control = storage_control::Client(self.object(control.into()));
         control.end(&mut words(), |_, _| ()).map(drop)
     }
@@ -220,6 +230,12 @@ impl Client {
     }
 }
 
+impl Drop for Client {
+    fn drop(&mut self) {
+        slots::free_range(self.window.first, self.window.count);
+    }
+}
+
 fn fill(
     params: write_params::Builder,
     gives: &mut sap_rpc::Gives,
@@ -242,18 +258,12 @@ fn fill(
 }
 
 /// Whether the store itself refused a call, as `kind`.
-fn is_refused<T>(result: Result<T, Error>, kind: Kind) -> bool {
+pub fn is_refused<T>(result: Result<T, Error>, kind: Kind) -> bool {
     matches!(result, Err(Error::Exception(exception)) if exception.kind == kind)
 }
 
 pub fn check_store(info: &Env) {
-    let client = Client {
-        window: Window {
-            space: process_slot::CNODE,
-            first: slots::alloc_range(MAX_CAPABILITIES).expect("slots"),
-            count: MAX_CAPABILITIES,
-        },
-    };
+    let client = Client::new();
     let top = info.store;
     let before = client.used(top).expect("usage");
     let slots_before = slots::in_use();
@@ -263,6 +273,7 @@ pub fn check_store(info: &Env) {
     check_collect(&client, top);
     check_limits(&client, top);
     let refused = check_damaged_writes(info, &client, top);
+    measure(info, &client, top);
     let filled = fill_store(&client, top);
     check_small_store(info, &client);
 
@@ -270,11 +281,37 @@ pub fn check_store(info: &Env) {
     assert!(is_refused(ended, Kind::Unimplemented), "the top account");
     assert_eq!(client.used(top), Ok(before), "all of it is given back");
     assert_eq!(slots::in_use(), slots_before, "and every slot");
-    slots::free_range(client.window.first, MAX_CAPABILITIES);
+    drop(client);
     println!(
         "the store gives back what was written, with its capabilities, and frees what no root \
          reaches; it refuses other programs' capabilities, stale writes, {refused} of 3000 \
          damaged ones, and more than its limit ({filled} refs)"
+    );
+}
+
+/// How long reading and writing a small value takes, with a capability in it and
+/// without.
+fn measure(info: &Env, client: &Client, top: usize) {
+    let (account, control) = client.child(top, LIMIT).expect("an account");
+    let root = client.root(&account).expect("its root");
+
+    let times = [&[][..], &[root.number()]].map(|links| {
+        let mut last = client.read(&root).expect("read").hash;
+        let write = time(info, |number| {
+            let written = client.write(&root, &last, number, "", links);
+            last = written.expect("write").1;
+        });
+        let read = time(info, |_| {
+            client.read(&root).expect("read");
+        });
+        (microseconds(read), microseconds(write))
+    });
+    client.end(control.number()).expect("end");
+
+    let [plain, linked] = times;
+    println!(
+        "store calls: read {}, write {}; with a capability in the value {} and {}",
+        plain.0, plain.1, linked.0, linked.1
     );
 }
 
@@ -693,6 +730,7 @@ fn check_small_store(info: &Env, client: &Client) {
     let component = Component {
         routes: &[To::Serve("store")],
         exports: &["store"],
+        stack_pages: 16,
         ..Component::new("small-store", &info.store_hash, segments[0])
     };
     let (handle, store) = start(info, &component, &[]).expect("start a store");
