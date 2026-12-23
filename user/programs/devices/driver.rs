@@ -78,6 +78,7 @@ pub fn start_disk(
     component.set_name(format!("disk{number}"));
     component.set_program(drivers.virtio_block);
     component.set_on_end(OnEnd::Restart);
+    component.set_takes_channels(true);
     set_limits(component.reborrow().init_limits());
 
     component.set_bootstrap(&bootstrap_message());
@@ -85,10 +86,9 @@ pub fn start_disk(
     let mut export = component.reborrow().init_exports(1).get(0);
     export.set_name("device");
     export.set_interface(block_capnp::block_device::TYPE_ID);
-    export.set_takes_channels(true);
 
     let mut imports = component.init_imports(passed.len() as u32 + 2);
-    imports.reborrow().get(0).set_serve("device");
+    imports.reborrow().get(0).set_serve(());
     for i in 0..passed.len() as u32 {
         imports.reborrow().get(1 + i).set_passed(i);
     }

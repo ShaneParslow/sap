@@ -12,7 +12,7 @@ use sap_loader::{self as loader, Give, Launch, Parent, Slots};
 use sap_rt::abi::{error, rights};
 use sap_rt::{println, slots, tcb};
 
-use crate::exports::Client;
+use crate::exports::{Client, ExportId};
 use crate::instance::Instance;
 use crate::message::text;
 use crate::objects::{drop_slot, slot};
@@ -25,8 +25,8 @@ enum Source {
     Move(usize),
     /// One the supervisor has, copied with all its rights.
     Copy(usize),
-    /// A capability to call this export (by index), made for the instance.
-    Client(usize),
+    /// A capability to call this export, made for the instance.
+    Client(ExportId),
 }
 
 /// The capabilities a process is given.
@@ -160,11 +160,9 @@ impl Supervisor {
             route::Held(held) => self.find_held(held?),
             route::Client(export) => self.find_export(export?, instance),
 
-            route::Serve(export) => {
-                let export = self
-                    .export(&instance.name, text(export)?)
-                    .ok_or(StartError::BadComponent)?;
-                Ok(Source::Copy(self.exports[export].endpoint))
+            route::Serve(()) => {
+                let own = self.server(&instance.name);
+                Ok(Source::Copy(own.ok_or(StartError::BadComponent)?.endpoint))
             }
 
             route::Passed(index) => {
@@ -213,7 +211,7 @@ impl Supervisor {
 
         // 0 on either side is unchecked.
         let expected = wanted.get_interface();
-        let served = self.exports[export].interface;
+        let served = self.interface_of(export);
         if expected != 0 && served != 0 && expected != served {
             return Err(StartError::BadComponent);
         }

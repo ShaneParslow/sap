@@ -7,7 +7,7 @@
 //! It pays for:
 //!
 //! - the CNode with the capabilities to the objects of the component's process,
-//! - the endpoints of its exports and the notification its clients signal,
+//! - the endpoint of its exports and the notification its clients signal,
 //! - the channels it opens, as a client (`crate::channels`).
 //!
 //! It is there from when the component is added until it is gone for good, and
@@ -48,7 +48,7 @@ fn object_bits(process_bits: u8) -> usize {
 }
 
 /// log2 of the memory for what every component costs: the CNode of
-/// 2^`object_bits` slots takes half, and its endpoints and notification fit the
+/// 2^`object_bits` slots takes half, and its endpoint and notification fit the
 /// rest.
 fn fixed_bits(object_bits: usize) -> u8 {
     /// log2 of the bytes a slot takes.
@@ -77,8 +77,8 @@ pub struct Overhead {
     /// log2 of its slots.
     process_objects: usize,
     object_bits: usize,
-    /// The endpoints of its exports, and its notification.
-    endpoints: Vec<usize>,
+    /// The endpoint of its exports, and its notification.
+    served_with: Vec<usize>,
 }
 
 impl Overhead {
@@ -113,7 +113,7 @@ impl Overhead {
             fixed: None,
             process_objects: 0,
             object_bits,
-            endpoints: Vec::new(),
+            served_with: Vec::new(),
         };
         if let Err(error) = overhead.make_fixed() {
             overhead.end();
@@ -141,7 +141,7 @@ impl Overhead {
     pub fn make(&mut self, object_type: usize) -> Result<usize, StartError> {
         let (_, memory) = self.fixed.ok_or(StartError::OverLimit)?;
         let made = new_object(memory, object_type, 0)?;
-        self.endpoints.push(made);
+        self.served_with.push(made);
         Ok(made)
     }
 
@@ -166,8 +166,8 @@ impl Overhead {
             let _ = account::release(self.account, id);
             drop_slot(memory);
         }
-        for endpoint in self.endpoints.drain(..) {
-            drop_slot(endpoint);
+        for object in self.served_with.drain(..) {
+            drop_slot(object);
         }
         if self.process_objects != 0 {
             drop_slot(self.process_objects);

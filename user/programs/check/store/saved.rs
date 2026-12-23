@@ -61,7 +61,7 @@ impl Store {
         let bootstrap = message.get_segments_for_output()[0].to_vec();
 
         let component = Component {
-            routes: &[To::Serve("store"), To::Client("log", "log"), To::Passed(0)],
+            routes: &[To::Serve, To::Client("log", "log"), To::Passed(0)],
             exports: &["store"],
             takes_channels: true,
             reservation: memory,

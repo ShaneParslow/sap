@@ -17,8 +17,8 @@ struct LauncherBootstrap $Component.program("launcher")
     $Component.exports([(name = "launcher", interface = "system/launcher.capnp:Launcher")])
     $Component.defaultLimits((memory = (reservation = 6291456, limit = 6291456, processBits = 20),
                               priority = 255, maxPriority = 255, cnodeBits = 8, stackPages = 16)) {
-  # The receive side of its export.
-  endpoint @0 :UInt32 $Component.serves("launcher");
+  # Where the calls on its export arrive.
+  endpoint @0 :UInt32 $Component.serves;
   # What it starts programs with.
   supervisor @1 :UInt32 $Component.held("supervisor");
   resolver @2 :UInt32 $Component.interface("system/resolver.capnp:Resolver");

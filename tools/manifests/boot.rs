@@ -95,13 +95,14 @@ fn fill_resolver(mut out: component::Builder, resolver: &Program, bootstrap: &[u
         let manifest = manifest.get_root::<manifest::Reader>().unwrap();
         out.set_limits(manifest.get_limits().unwrap()).unwrap();
         out.set_exports(manifest.get_exports().unwrap()).unwrap();
+        out.set_takes_channels(manifest.get_takes_channels());
     });
 
     // In the order `resolver_bootstrap` numbers them.
     let mut imports = out.init_imports(2);
     let mut compositions = imports.reborrow().get(0).init_held();
     compositions.set_name("compositions");
-    imports.get(1).set_serve(RESOLVER);
+    imports.get(1).set_serve(());
 }
 
 /// The resolver's bootstrap message: the manifests of `programs`, and what

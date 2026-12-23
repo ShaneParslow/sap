@@ -37,7 +37,7 @@ use components::peer_capnp::peer_bootstrap::mode::{self, Which as Mode};
 use sap_interfaces::methods::{instance, restartable, supervisor};
 use sap_interfaces::restartable_capnp::restartable::count_results;
 use sap_interfaces::words;
-use sap_process::{Startup, process_slot};
+use sap_process::{Startup, parent, process_slot};
 use sap_ring::as_bytes_mut;
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::object;
@@ -112,6 +112,7 @@ fn read<'a>(
         | Mode::ServeOpened(())
         | Mode::OpenAndCrash(())
         | Mode::KeepChannels(())
+        | Mode::TellExports(())
         | Mode::OpenAndExit(())
         | Mode::StartAndExit(_) => Peer {
             endpoint: import(bootstrap.get_endpoint())?,
@@ -174,6 +175,7 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
         Mode::Exit(code) => sap_rt::exit(code as usize),
         Mode::Crash(()) => crash(),
         Mode::Restartable(()) => restartable(peer),
+        Mode::TellExports(()) => tell_exports(peer),
     }
     loop {
         let _ = tcb::suspend(process_slot::TCB);
@@ -236,6 +238,18 @@ fn restartable(peer: Peer) {
                 let _ = endpoint::reply(answer, 1, &[], &[]);
             }
         }
+    }
+}
+
+/// Answer each call on `peer.endpoint` with the number of the export it is for, as
+/// the label.
+fn tell_exports(peer: Peer) {
+    let answer = reply_object(peer.free);
+    loop {
+        let message = endpoint::recv(peer.endpoint, answer, &mut []).expect("peer: receive");
+        let export = parent::export_called(message.badge);
+        let export = export.expect("peer: a call from a client");
+        let _ = endpoint::reply(answer, export, &[], &[]);
     }
 }
 

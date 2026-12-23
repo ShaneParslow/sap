@@ -17,6 +17,6 @@ struct ResolverBootstrap $Component.program("resolver")
   request @1 :Resolver.Request;
   # Its capability to add components to its supervisor's own composition.
   compositions @2 :UInt32 $Component.held("compositions");
-  # The receive side of its export.
-  endpoint @3 :UInt32 $Component.serves("resolver");
+  # Where the calls on its export arrive.
+  endpoint @3 :UInt32 $Component.serves;
 }

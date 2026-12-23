@@ -12,7 +12,7 @@
 //!
 //! A channel gives its client no more than it had. The new capability is to
 //! nothing but the connection (`parent::CONNECTION_BADGES`), only servers that
-//! say they know this get to see such a badge (`Export.takesChannels`), and a
+//! say they know this get to see such a badge (`Component.takesChannels`), and a
 //! client whose own capability can't pass others gets no channel, which could.
 //!
 //! The client pays for a channel, from its overhead (`crate::overhead`), but
@@ -38,6 +38,7 @@ use sap_rt::cnode::SlotRef;
 use sap_rt::endpoint::Give;
 use sap_rt::{account, notification, slots, untyped};
 
+use crate::exports::Server;
 use crate::objects::{drop_slot, new_badged, slot};
 use crate::supervisor::{Answer, CLIENT_RIGHTS, Supervisor};
 
@@ -76,8 +77,6 @@ enum Side {
 pub struct Channel {
     /// Its number, by which both ends name it, never used again.
     id: usize,
-    /// The export it is to, by its index in `Supervisor::exports`.
-    export: usize,
     /// The names of the two components, and whether each may still use its
     /// end. The server's counts from the start: it is yet to accept it.
     client: String,
@@ -207,23 +206,25 @@ impl Supervisor {
         if caps != 1 || self.channels.len() == MAX_CHANNELS {
             return refused();
         }
-        let Some(export) = self.export_called(slot(self.window)) else {
+        let Some(server) = self.server_called(slot(self.window)) else {
             return refused();
         };
         let mut channels = self.channels.iter();
         let has_one = channels.any(|channel| {
-            channel.client_open && channel.client == asker && channel.export == export
+            channel.client_open && channel.client == asker && channel.server == server.component
         });
-        if self.exports[export].component == asker || has_one {
+        if server.component == asker || has_one {
             return refused();
         }
 
-        let Some(channel) = self.new_channel(asker, export) else {
+        let endpoint = server.endpoint;
+        let (name, notification) = (server.component.clone(), server.notification);
+        let Some(channel) = self.new_channel(asker, name, notification) else {
             return refused();
         };
         let (id, badge) = (channel.id, channel.badge());
         self.channels.push(channel);
-        match new_badged(self.exports[export].endpoint, CLIENT_RIGHTS, badge) {
+        match new_badged(endpoint, CLIENT_RIGHTS, badge) {
             Ok(server) => Answer::Reply(0, vec![id], vec![Give::moved(server)]),
             Err(_) => {
                 self.close_channel(index, id);
@@ -232,12 +233,13 @@ impl Supervisor {
         }
     }
 
-    /// The export whose server the capability in `asked` calls, by its index, if
-    /// it takes channels and the capability may do all that one allows.
-    fn export_called(&self, asked: SlotRef) -> Option<usize> {
-        self.exports.iter().position(|export| {
-            let is_asked = export.endpoint != 0 && export.takes_channels;
-            let sender = is_asked.then(|| asked.sender_on(export.endpoint));
+    /// The server that the capability in `asked` calls, if it takes channels and
+    /// the capability may do all that one allows.
+    fn server_called(&self, asked: SlotRef) -> Option<&Server> {
+        self.servers.iter().flatten().find(|server| {
+            let sender = server
+                .takes_channels
+                .then(|| asked.sender_on(server.endpoint));
             let sender = sender.and_then(Result::ok).flatten();
             sender.is_some_and(|sender| sender.rights & CLIENT_RIGHTS == CLIENT_RIGHTS)
         })
@@ -257,12 +259,15 @@ impl Supervisor {
         }
     }
 
-    /// A channel from component `client` to the server of `export` (by index);
-    /// none if the client has as many as it may, or memory or slots are missing.
-    fn new_channel(&mut self, client: String, export: usize) -> Option<Channel> {
-        let server = self.exports[export].component.clone();
-        let notification = self.exports[export].notification;
-
+    /// A channel from component `client` to `server`, which waits on
+    /// `notification`; none if the client has as many as it may, or memory or slots
+    /// are missing.
+    fn new_channel(
+        &mut self,
+        client: String,
+        server: String,
+        notification: usize,
+    ) -> Option<Channel> {
         // Of the server's channels, those it may still hear about; and what else
         // signals mean.
         let used = self
@@ -291,7 +296,6 @@ impl Supervisor {
 
         let channel = Channel {
             id: self.next_channel,
-            export,
             client,
             client_open: true,
             server,

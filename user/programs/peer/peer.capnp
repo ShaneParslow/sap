@@ -8,14 +8,14 @@ using Component = import "/system/component.capnp";
 
 # Its bootstrap message. A capability is the index of one of its imports.
 struct PeerBootstrap $Component.program("peer")
-    $Component.exports([(name = "service", interface = "test/restartable.capnp:Restartable",
-                          takesChannels = true)])
+    $Component.exports([(name = "service", interface = "test/restartable.capnp:Restartable")])
+    $Component.takesChannels
     $Component.defaultLimits((memory = (reservation = 2097152, limit = 2097152, processBits = 20),
                               priority = 255, cnodeBits = 6, stackPages = 4)) {
   # For `call`, the endpoint to call its parent on; for the channel modes,
   # the endpoint page transfers arrive on; for `restartable`, the endpoint
   # it serves.
-  endpoint @0 :UInt32 $Component.serves("service");
+  endpoint @0 :UInt32 $Component.serves;
 
   # What it does; by default, as a component, it serves `Restartable`.
   mode :union {
@@ -62,6 +62,9 @@ struct PeerBootstrap $Component.program("peer")
     # this describes, the words of a call to `Supervisor.start`, wait for it to
     # end, and exit.
     startAndExit @24 :Data;
+    # As a component: answer each call with the number of the export it is for, as
+    # the label.
+    tellExports @25 :Void;
   }
 
   # For the channel modes: two rings of `dataPages` data pages each, this

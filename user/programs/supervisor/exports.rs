@@ -1,11 +1,12 @@
-//! Exports, the endpoints components serve, and their clients.
+//! Exports, what components serve, and their clients.
 //!
-//! The supervisor owns the exports: it makes each one's endpoint, from the
+//! The supervisor makes one endpoint for all exports of a component, from the
 //! component's overhead (`crate::overhead`), before the component starts, so
 //! clients can be given capabilities to it at once, and it outlives the
-//! component's instances. The server gets the receive side. Each client gets a
-//! capability with a badge of its own, and the server asks which component a
-//! badge stands for (`parent::CLIENT`).
+//! component's instances. One, since a thread can receive on only one. The
+//! server gets the receive side. Each client gets a capability with a badge of
+//! its own, which also says which export it is to (`parent::export_called`), and
+//! the server asks which component a badge stands for (`parent::CLIENT`).
 
 use alloc::string::String;
 use alloc::vec;
@@ -21,28 +22,41 @@ use crate::message::text;
 use crate::objects::{new_badged, slot};
 use crate::supervisor::{Answer, CLIENT_RIGHTS, StartError, Supervisor};
 
-/// An endpoint a component serves.
-pub struct Export {
+/// What the supervisor keeps for a component that has exports. Capabilities are
+/// named by their slots.
+pub struct Server {
+    /// The component's full name.
     pub component: String,
-    pub name: String,
-    /// The endpoint's slot; 0 once it is gone.
     pub endpoint: usize,
-    /// The slot of its component's notification, which the channels of its
-    /// clients signal (`crate::channels`). It outlives the component's
-    /// instances, as the endpoint does; one for all the component's exports,
-    /// since a thread that waits for calls can wait for only one.
+    /// The notification that the channels of its clients signal
+    /// (`crate::channels`). It outlives the component's instances, as the endpoint
+    /// does.
     pub notification: usize,
-    /// The interface's type id; 0 for unchecked.
-    pub interface: u64,
-    /// Whether its server takes channels (`crate::channels`).
+    /// Whether clients may open channels to it.
     pub takes_channels: bool,
+    exports: Vec<Export>,
+}
+
+/// One of a component's exports.
+struct Export {
+    name: String,
+    /// The interface's type id; 0 for unchecked.
+    interface: u64,
+}
+
+/// Which export: of the server at place `server` of `Supervisor::servers`, the one
+/// with this number among those it declares.
+#[derive(Clone, Copy)]
+pub struct ExportId {
+    server: usize,
+    number: usize,
 }
 
 /// A capability made for a client of an export.
 pub struct Client {
     pub badge: usize,
-    /// Its index in `Supervisor::exports`.
-    pub export: usize,
+    /// The place of the export's server in `Supervisor::servers`.
+    server: usize,
     /// The component it was made for.
     pub component: String,
 }
@@ -50,115 +64,118 @@ pub struct Client {
 /// The exports a component's description declares.
 type Declared<'a> = capnp::struct_list::Reader<'a, export::Owned>;
 
-/// Check that no two of `exports` have the same name.
-fn check_names_differ(exports: Declared) -> Result<(), StartError> {
-    for (index, export) in exports.iter().enumerate() {
-        let name = text(export.get_name())?;
-        for earlier in exports.iter().take(index) {
-            if text(earlier.get_name())? == name {
-                return Err(StartError::BadComponent);
-            }
-        }
+/// What to keep of the exports `declared`: no two may have the same name.
+fn exports_of(declared: Declared) -> Result<Vec<Export>, StartError> {
+    if declared.len() as usize > parent::MAX_EXPORTS {
+        return Err(StartError::BadComponent);
     }
-    Ok(())
+    let mut exports: Vec<Export> = Vec::new();
+    for export in declared {
+        let name = text(export.get_name())?;
+        if exports.iter().any(|earlier| earlier.name == name) {
+            return Err(StartError::BadComponent);
+        }
+        exports.push(Export {
+            name: name.into(),
+            interface: export.get_interface(),
+        });
+    }
+    Ok(exports)
 }
 
 impl Supervisor {
-    /// The index of export `name` of `component`, if it has a live one.
-    pub fn export(&self, component: &str, name: &str) -> Option<usize> {
-        self.exports
-            .iter()
-            .position(|e| e.endpoint != 0 && e.component == component && e.name == name)
+    /// What it keeps for `component`'s exports, if it has any.
+    pub fn server(&self, component: &str) -> Option<&Server> {
+        let mut servers = self.servers.iter().flatten();
+        servers.find(|server| server.component == component)
     }
 
-    /// Whether `component` has any export left.
-    pub fn has_exports(&self, component: &str) -> bool {
-        let mut exports = self.exports.iter();
-        exports.any(|export| export.endpoint != 0 && export.component == component)
+    /// Export `name` of `component`, if it has one.
+    pub fn export(&self, component: &str, name: &str) -> Option<ExportId> {
+        self.servers.iter().enumerate().find_map(|(place, server)| {
+            let server = server.as_ref()?;
+            let mut exports = server.exports.iter();
+            let number = exports.position(|export| export.name == name)?;
+            let export = ExportId {
+                server: place,
+                number,
+            };
+            (server.component == component).then_some(export)
+        })
     }
 
-    /// Record that `endpoint` is `component`'s export described by `export`,
-    /// and `notification` what its clients' channels signal, in the place of
-    /// one that is gone if there is any.
-    fn add_export(
-        &mut self,
-        component: &str,
-        export: export::Reader,
-        endpoint: usize,
-        notification: usize,
-    ) -> Result<(), StartError> {
-        let export = Export {
-            component: component.into(),
-            name: text(export.get_name())?.into(),
-            endpoint,
-            notification,
-            interface: export.get_interface(),
-            takes_channels: export.get_takes_channels(),
-        };
-        match self.exports.iter_mut().find(|e| e.endpoint == 0) {
-            Some(gone) => *gone = export,
-            None => self.exports.push(export),
-        }
-        Ok(())
+    /// The server of an export that was just found.
+    fn server_of(&self, export: ExportId) -> &Server {
+        let server = self.servers[export.server].as_ref();
+        server.expect("supervisor: an export's server")
     }
 
-    /// Make the endpoints of the exports of `component`, named `name` in full,
-    /// from the memory of its overhead.
+    /// The type id of the interface that `export` serves; 0 for unchecked.
+    pub fn interface_of(&self, export: ExportId) -> u64 {
+        self.server_of(export).exports[export.number].interface
+    }
+
+    /// Make the endpoint for the exports of `component`, named `name` in full, if
+    /// it has any, from the memory of its overhead.
     pub fn make_exports(
         &mut self,
         name: &str,
         component: component::Reader,
     ) -> Result<(), StartError> {
-        let exports = component.get_exports()?;
-        check_names_differ(exports)?;
+        let exports = exports_of(component.get_exports()?)?;
         if exports.is_empty() {
             return Ok(());
         }
 
-        let notification = self.overhead(name)?.make(object::NOTIFICATION)?;
-        for export in exports {
-            let endpoint = self.overhead(name)?.make(object::ENDPOINT)?;
-            self.add_export(name, export, endpoint, notification)?;
+        let overhead = self.overhead(name)?;
+        let server = Server {
+            component: name.into(),
+            endpoint: overhead.make(object::ENDPOINT)?,
+            notification: overhead.make(object::NOTIFICATION)?,
+            takes_channels: component.get_takes_channels(),
+            exports,
+        };
+        match self.servers.iter_mut().find(|place| place.is_none()) {
+            Some(place) => *place = Some(server),
+            None => self.servers.push(Some(server)),
         }
         Ok(())
     }
 
-    /// A capability to call export `export` (by index) with a badge of its
-    /// own, made for `component`, in a new slot. The caller adds the client
-    /// to `Supervisor::clients` once the capability is given.
+    /// A capability to call `export` with a badge of its own, made for
+    /// `component`, in a new slot. The caller adds the client to
+    /// `Supervisor::clients` once the capability is given.
     pub fn client_cap(
         &mut self,
-        export: usize,
+        export: ExportId,
         component: &str,
     ) -> Result<(usize, Client), StartError> {
-        let badge = self.next_badge;
-        self.next_badge += 1;
+        let badge = parent::ROUTE_BADGES | export.number << parent::EXPORT_SHIFT | self.next_client;
+        self.next_client += 1;
 
-        let cap = new_badged(self.exports[export].endpoint, CLIENT_RIGHTS, badge)?;
+        let cap = new_badged(self.server_of(export).endpoint, CLIENT_RIGHTS, badge)?;
         let client = Client {
             badge,
-            export,
+            server: export.server,
             component: component.into(),
         };
         Ok((cap, client))
     }
 
-    /// `components` are gone for good: forget their exports, delete the
-    /// endpoints, and with them every capability to them. The others keep their
-    /// places in the table, since clients name exports by index; the places
-    /// of those gone, which have no clients left, are used again.
+    /// `components` are gone for good: forget their exports and delete their
+    /// endpoints, and with them every capability to them. The other servers keep
+    /// their places in the table, which clients name them by; the places of those
+    /// gone, which have no clients left, are used again.
     pub fn forget_exports(&mut self, components: &[String]) {
         for component in components {
             self.close_channels_of(component, false);
         }
-        for export in &mut self.exports {
-            if components.contains(&export.component) {
-                export.endpoint = 0;
-            }
+        for place in &mut self.servers {
+            place.take_if(|server| components.contains(&server.component));
         }
-        let exports = &self.exports;
+        let servers = &self.servers;
         self.clients
-            .retain(|client| exports[client.export].endpoint != 0);
+            .retain(|client| servers[client.server].is_some());
         for component in components {
             self.end_overhead(component);
         }
@@ -169,10 +186,12 @@ impl Supervisor {
     /// of the instance's exports.
     pub fn name_client(&self, index: usize, badge: usize) -> Answer {
         let asker = &self.instance(index).name;
-        let client = self
-            .clients
-            .iter()
-            .find(|c| c.badge == badge && self.exports[c.export].component == *asker);
+        let is_askers = |client: &Client| {
+            let server = self.servers[client.server].as_ref();
+            server.is_some_and(|server| server.component == *asker)
+        };
+        let mut clients = self.clients.iter();
+        let client = clients.find(|client| client.badge == badge && is_askers(client));
         let Some(client) = client else {
             return Answer::Reply(parent::NO_SUCH_CLIENT, Vec::new(), Vec::new());
         };
@@ -191,10 +210,7 @@ impl Supervisor {
     /// channels signal, if it has any exports.
     pub fn give_notification(&mut self, index: usize) -> Answer {
         let refused = Answer::Reply(parent::NO_NOTIFICATION, Vec::new(), Vec::new());
-        let asker = &self.instance(index).name;
-        let mut exports = self.exports.iter();
-        let own = exports.find(|export| export.endpoint != 0 && export.component == *asker);
-        let Some(own) = own else {
+        let Some(own) = self.server(&self.instance(index).name) else {
             return refused;
         };
 

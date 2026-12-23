@@ -97,7 +97,7 @@ fn check_limit(info: &Env) {
     let names = ["server0", "server1", "server2", "server3", "server4"];
     let servers = names.map(|name| {
         let serves = Component {
-            routes: &[To::Serve("calls")],
+            routes: &[To::Serve],
             exports: &["calls"],
             takes_channels: true,
             stack_pages: 8,
@@ -151,7 +151,7 @@ fn check_deadlines(info: &Env) {
     let servers = modes.map(|(name, mode)| {
         let (bootstrap, len) = peer_bootstrap(mode, 0);
         let serves = Component {
-            routes: &[To::Serve("calls")],
+            routes: &[To::Serve],
             exports: &["calls"],
             takes_channels: true,
             stack_pages: 8,
@@ -345,7 +345,7 @@ fn check_kept_channel(info: &Env) {
     let (keeps, keeps_len) = peer_bootstrap(Mode::KeepChannels, 0);
     let (leaves, leaves_len) = peer_bootstrap(Mode::OpenAndExit, 0);
     let server = Component {
-        routes: &[To::Serve("calls")],
+        routes: &[To::Serve],
         exports: &["calls"],
         takes_channels: true,
         stack_pages: 8,
@@ -413,7 +413,7 @@ fn check_log_channel(info: &Env, room: &Room) {
 fn check_undeclared(info: &Env, room: &Room) {
     let (bootstrap, len) = peer_bootstrap(Mode::ServeOpened, 0);
     let serves = Component {
-        routes: &[To::Serve("calls")],
+        routes: &[To::Serve],
         exports: &["calls"],
         stack_pages: 8,
         ..Component::new("undeclared", &info.peer_hash, &bootstrap[..len])
@@ -432,7 +432,7 @@ fn check_undeclared(info: &Env, room: &Room) {
 fn check_server(info: &Env, room: &Room, window: Window) {
     let (bootstrap, len) = peer_bootstrap(Mode::ServeOpened, 0);
     let serves = Component {
-        routes: &[To::Serve("calls")],
+        routes: &[To::Serve],
         exports: &["calls"],
         takes_channels: true,
         stack_pages: 8,

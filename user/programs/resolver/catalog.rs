@@ -33,9 +33,15 @@ pub fn find<'a>(
         .ok_or_else(|| refused(Status::NoSuchProgram, alloc::format!("no program {name}")))
 }
 
-/// The name of the export of `program` that serves `interface`, if one does.
-pub fn export_serving(program: catalog_entry::Reader<'_>, interface: u64) -> Option<&str> {
-    let exports = manifest_of(program).get_exports().ok()?;
-    let export = exports.iter().find(|e| e.get_interface() == interface)?;
-    text(export.get_name())
+/// The names of the exports of `program` that serve `interface`.
+pub fn exports_serving(
+    program: catalog_entry::Reader<'_>,
+    interface: u64,
+) -> impl Iterator<Item = &str> {
+    let exports = manifest_of(program).get_exports();
+    let exports = exports.expect("resolver: a manifest without exports");
+    exports
+        .iter()
+        .filter(move |export| export.get_interface() == interface)
+        .filter_map(|export| text(export.get_name()))
 }

@@ -10,12 +10,12 @@ using Component = import "/system/component.capnp";
 
 # Its bootstrap message. A capability is the index of one of its imports.
 struct VirtioBlockBootstrap $Component.program("virtio-block")
-    $Component.exports([(name = "device", interface = "system/block.capnp:BlockDevice",
-                          takesChannels = true)])
+    $Component.exports([(name = "device", interface = "system/block.capnp:BlockDevice")])
+    $Component.takesChannels
     $Component.defaultLimits((memory = (reservation = 2097152, limit = 2097152, processBits = 20),
                               priority = 255, cnodeBits = 8, stackPages = 16)) {
-  # The receive side of its export.
-  endpoint @0 :UInt32 $Component.serves("device");
+  # Where the calls on its export arrive.
+  endpoint @0 :UInt32 $Component.serves;
   # The page with the device's registers.
   registers @1 :UInt32 $Component.argument("");
   # The handler of its interrupt line.

@@ -20,7 +20,7 @@ use sap_rt::timer::Alarm;
 use crate::channels::Channel;
 use crate::compose::Scope;
 use crate::composed::Composed;
-use crate::exports::{Client, Export};
+use crate::exports::{Client, Server};
 use crate::instance::Instance;
 use crate::message::{Kept, text};
 use crate::objects::{new_object, slot};
@@ -122,11 +122,11 @@ pub struct Supervisor {
     /// `Compositions` may have: (component, held name).
     pub grants: Vec<(String, String)>,
 
-    pub exports: Vec<Export>,
+    /// The components with exports, and none in the places of those gone.
+    pub servers: Vec<Option<Server>>,
     pub clients: Vec<Client>,
-    /// The badge the next client gets: from `ROUTE_BADGES` up, so neither
-    /// unbadged calls nor capabilities a server mints are anybody's route.
-    pub next_badge: usize,
+    /// The number that the next client's badge has: no two have the same.
+    pub next_client: usize,
     /// The overhead accounts of the components added, and of those gone that
     /// left a channel; and the next one's number.
     pub overheads: Vec<Overhead>,
@@ -169,9 +169,9 @@ impl Supervisor {
             programs,
             held: Vec::new(),
             grants: Vec::new(),
-            exports: Vec::new(),
+            servers: Vec::new(),
             clients: Vec::new(),
-            next_badge: parent::ROUTE_BADGES,
+            next_client: 0,
             overheads: Vec::new(),
             next_overhead: 1,
             channels: Vec::new(),
@@ -205,8 +205,8 @@ impl Supervisor {
         self.grants.push((component.into(), held.into()));
     }
 
-    /// Run `composition` as the supervisor's own: make the endpoints of all
-    /// its exports, so components can be clients of ones started later, then
+    /// Run `composition` as the supervisor's own: make the endpoints for
+    /// all its exports, so components can be clients of ones started later, then
     /// start its components, in order.
     pub fn enact(&mut self, composition: composition::Reader) -> Result<(), StartError> {
         let components = composition.get_components()?;

@@ -54,7 +54,7 @@ impl Manager {
         let bootstrap = message.get_segments_for_output()[0].to_vec();
         let component = Component {
             routes: &[
-                To::Serve("devices"),
+                To::Serve,
                 To::Passed(0),
                 To::Supervisor,
                 To::Client("log", "log"),

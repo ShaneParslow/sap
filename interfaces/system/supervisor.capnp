@@ -10,10 +10,10 @@
 # supervisor keeps a table of named capabilities ("asidPool") and routes
 # from it, or by the export of a component it runs.
 #
-# Exports belong to the supervisor: it makes each export's endpoint when it
-# enacts the composition, before anything starts, gives the serving
-# component the receive side and each client a capability badged for that
-# client. The endpoint outlives the server's instance.
+# Exports belong to the supervisor: it makes one endpoint for all exports of a
+# component when it enacts the composition, before anything starts, gives the
+# component the receive side and each client a capability badged for that client
+# and the export. The endpoint outlives the server's instance.
 #
 # Components also start at runtime, through the Supervisor interface, for
 # a caller that pays for them: one (`Supervisor.start`) or a whole
@@ -41,8 +41,11 @@ struct Component {
   limits @4 :Limits;
   # What the supervisor does when the instance ends.
   onEnd @5 :OnEnd;
-  # The endpoints the component serves, for routes to name.
+  # What the component serves, for routes to name: at most
+  # `sap_process::parent::MAX_EXPORTS`.
   exports @6 :List(Export);
+  # Whether its clients may open channels to it (`component.capnp`).
+  takesChannels @7 :Bool;
 }
 
 # Where one import comes from.
@@ -54,10 +57,10 @@ struct Route {
     # component: the server can ask the supervisor which component a
     # badge is (`sap_process::parent::CLIENT`).
     client @1 :ExportRef;
-    # One of this component's own exports, by name: a capability with all
+    # The endpoint this component serves its exports on: a capability with all
     # rights, to receive on and to mint capabilities to it from, with
     # badges below `sap_process::parent::ROUTE_BADGES`.
-    serve @2 :Text;
+    serve @2 :Void;
     # For a component started through `Supervisor.start`: the capability
     # passed in that call with this index.
     passed @3 :UInt32;
@@ -107,7 +110,7 @@ interface Supervisor {
   # it runs), its memory a child of its caller's account (the caller pays,
   # for its exports' endpoints too), ended when its caller ends. Its
   # routes may be `passed` capabilities, exports the caller imports itself
-  # (re-badged for it), its own exports, and `supervisor`; never what the
+  # (re-badged for it), its own endpoint, and `supervisor`; never what the
   # supervisor holds. Its end is `forget` or `restart`.
   # Capabilities in: the passed capabilities, in order.
   # Out on `ok`: `instance`, then a capability to call each of its exports,

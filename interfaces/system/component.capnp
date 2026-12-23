@@ -16,16 +16,21 @@
 # This struct is the bootstrap message of the program built from the
 # crate with this name.
 annotation program(struct) :Text;
-# The exports the program serves.
+# The exports the program serves, all on one endpoint: `parent::export_called` in
+# `sap_process` tells which one a call is for, by its place in this list.
 annotation exports(struct) :List(DeclaredExport);
+# The program's clients may open channels to it. It then gets calls with the
+# badges of connections (`parent::CONNECTION_BADGES` in `sap_process`), which must
+# give access to nothing by themselves: `sap_rpc::Listener` sees to that.
+annotation takesChannels(struct) :Void;
 # The limits it runs with unless the request says otherwise.
 annotation defaultLimits(struct) :Limits;
 
 # On a `UInt32` field, an import: a capability to the export of another
 # component with this interface ("system/log.capnp:Log");
 annotation interface(field) :Text;
-# the program's own export with this name, to serve;
-annotation serves(field) :Text;
+# the program's own endpoint, to receive the calls on its exports;
+annotation serves(field) :Void;
 # something its supervisor holds, by name, or "supervisor" for the
 # Supervisor interface; given only if the request grants it.
 annotation held(field) :Text;
@@ -42,18 +47,13 @@ const noImport :UInt32 = 0xffffffff;
 # which the resolver fills in from the programs it knows.
 annotation programHash(field) :Text;
 
-# An endpoint a component serves.
+# Something a component serves.
 struct Export {
   # Unique within the component.
   name @0 :Text;
   # The interface it serves, by type id (the stand-in for its hash); 0
   # for unchecked.
   interface @1 :UInt64;
-  # Whether clients may open channels to it. Its server then gets calls with
-  # the badges of connections (`parent::CONNECTION_BADGES` in `sap_process`),
-  # which must give access to nothing by themselves: `sap_rpc::Listener` sees
-  # to that.
-  takesChannels @2 :Bool;
 }
 
 # The limits a component's instances run with, which its supervisor
@@ -88,8 +88,6 @@ struct AccountTerms {
 struct DeclaredExport {
   name @0 :Text;
   interface @1 :Text;
-  # As in `Export`.
-  takesChannels @2 :Bool;
 }
 
 # What the build makes of a program's declarations.
@@ -106,6 +104,8 @@ struct Manifest {
   limits @5 :Limits;
   # `Data` fields to fill with a program's hash.
   programHashes @6 :List(HashField);
+  # Whether its clients may open channels to it.
+  takesChannels @7 :Bool;
 }
 
 struct HashField {
@@ -122,7 +122,7 @@ struct Import {
   union {
     # An interface, by type id (the stand-in for its hash).
     interface @2 :UInt64;
-    serves @3 :Text;
+    serves @3 :Void;
     held @4 :Text;
     # An argument, by its interface's type id; 0 for unchecked.
     argument @5 :UInt64;

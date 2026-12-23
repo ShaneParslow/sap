@@ -49,7 +49,7 @@ impl Launcher {
 
         let component = Component {
             routes: &[
-                To::Serve("launcher"),
+                To::Serve,
                 To::Supervisor,
                 To::Client("resolver", "resolver"),
                 To::Passed(0),

@@ -346,7 +346,7 @@ impl Supervisor {
 
         // A member stays one, with its exports, until its composition ends.
         let Some(c) = composed else {
-            if !self.has_exports(&name) {
+            if self.server(&name).is_none() {
                 self.end_overhead(&name);
             }
             return;

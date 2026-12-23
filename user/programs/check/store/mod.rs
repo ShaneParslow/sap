@@ -750,7 +750,7 @@ fn check_small_store(info: &Env, client: &Client) {
     bootstrap.set_log(1);
     let segments = message.get_segments_for_output();
     let component = Component {
-        routes: &[To::Serve("store"), To::Client("log", "log")],
+        routes: &[To::Serve, To::Client("log", "log")],
         exports: &["store"],
         stack_pages: 16,
         ..Component::new("small-store", &info.store_hash, segments[0])

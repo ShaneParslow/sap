@@ -92,6 +92,7 @@ fn describe(
     component.set_bootstrap(bootstrap);
     component.set_on_end(this.on_end);
     component.set_limits(manifest.get_limits()?)?;
+    component.set_takes_channels(manifest.get_takes_channels());
 
     let declared = manifest.get_exports()?;
     let mut exports = component.reborrow().init_exports(declared.len());
@@ -99,7 +100,6 @@ fn describe(
         let mut entry = exports.reborrow().get(i as u32);
         entry.set_name(export.get_name()?);
         entry.set_interface(export.get_interface());
-        entry.set_takes_channels(export.get_takes_channels());
     }
 
     let routes = this.routes.iter();
@@ -135,7 +135,7 @@ fn describe_route(mut entry: route::Builder, route: &Route, planned: &[Planned])
             interface,
         } => set_client(component, name, *interface),
 
-        Route::Serve(name) => entry.set_serve(name.as_str()),
+        Route::Serve => entry.set_serve(()),
         Route::Passed(index) => entry.set_passed(*index),
         Route::Held(name) => entry.init_held().set_name(name.as_str()),
         Route::Supervisor => entry.set_supervisor(()),

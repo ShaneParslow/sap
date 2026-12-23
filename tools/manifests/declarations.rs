@@ -11,18 +11,8 @@ use capnp::schema_capnp::{code_generator_request, field, node, type_, value};
 use crate::component_capnp::{declared_export, limits, manifest};
 use crate::flat;
 
-/// The annotations of `component.capnp`, by name.
-const ANNOTATIONS: [&str; 9] = [
-    "program",
-    "exports",
-    "defaultLimits",
-    "interface",
-    "serves",
-    "held",
-    "argument",
-    "optional",
-    "programHash",
-];
+/// What the display name of each annotation of `component.capnp` starts with.
+const ANNOTATIONS: &str = "system/component.capnp:";
 
 /// What the schema compiler knows: every declaration of the schemas it was
 /// given.
@@ -31,8 +21,8 @@ struct Schemas<'a> {
     /// Each declaration's id, by its display name
     /// ("system/log.capnp:Log").
     ids: HashMap<&'a str, u64>,
-    /// The names of `ANNOTATIONS`, by id.
-    annotations: HashMap<u64, &'static str>,
+    /// The names of the annotations of `component.capnp`, by id.
+    annotations: HashMap<u64, &'a str>,
 }
 
 impl<'a> Schemas<'a> {
@@ -42,9 +32,13 @@ impl<'a> Schemas<'a> {
             .iter()
             .map(|node| (display_name(node), node.get_id()))
             .collect();
-        let annotations = ANNOTATIONS
+        let annotations = nodes
             .iter()
-            .map(|&name| (ids[format!("system/component.capnp:{name}").as_str()], name))
+            .filter(|node| matches!(node.which(), Ok(node::Annotation(_))))
+            .filter_map(|node| {
+                let name = display_name(node).strip_prefix(ANNOTATIONS)?;
+                Some((node.get_id(), name))
+            })
             .collect();
         Schemas {
             nodes,
@@ -70,7 +64,7 @@ impl<'a> Schemas<'a> {
     fn declarations(
         &self,
         list: capnp::struct_list::Reader<'a, capnp::schema_capnp::annotation::Owned>,
-    ) -> Vec<(&'static str, value::Reader<'a>)> {
+    ) -> Vec<(&'a str, value::Reader<'a>)> {
         list.iter()
             .filter_map(|annotation| {
                 let name = self.annotations.get(&annotation.get_id())?;
@@ -145,7 +139,9 @@ fn manifest(
                 manifest.set_limits(limits).unwrap();
             }
             "exports" => write_exports(schemas, display, *value, manifest.reborrow()),
-            _ => {}
+            "takesChannels" => manifest.set_takes_channels(true),
+            "program" => {}
+            _ => panic!("{display}: ${name} isn't for a program"),
         }
     }
     write_fields(schemas, display, structure, manifest);
@@ -173,7 +169,6 @@ fn write_exports(
         let mut out = list.reborrow().get(i as u32);
         out.set_name(export.get_name().unwrap());
         out.set_interface(schemas.interface(interface));
-        out.set_takes_channels(export.get_takes_channels());
     }
 }
 
@@ -209,13 +204,11 @@ fn write_fields(
             } else {
                 let is_index = matches!(kind, type_::Uint32(()));
                 assert!(is_index, "{display}.{name}: an import is a UInt32");
-                imports.push((
-                    name,
-                    slot.get_offset(),
-                    annotation,
-                    text(value),
-                    is_optional,
-                ));
+                let value = match annotation {
+                    "serves" => String::new(),
+                    _ => text(value),
+                };
+                imports.push((name, slot.get_offset(), annotation, value, is_optional));
             }
         }
     }
@@ -232,7 +225,7 @@ fn write_fields(
         out.set_is_optional(*is_optional);
         match *annotation {
             "interface" => out.set_interface(schemas.interface(value)),
-            "serves" => out.set_serves(value.as_str()),
+            "serves" => out.set_serves(()),
             "held" => out.set_held(value.as_str()),
             "argument" if value.is_empty() => out.set_argument(0),
             "argument" => out.set_argument(schemas.interface(value)),

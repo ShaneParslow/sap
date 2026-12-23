@@ -48,6 +48,7 @@ pub enum Mode {
     OpenAndCrash,
     KeepChannels,
     OpenAndExit,
+    TellExports,
 }
 
 /// A peer's bootstrap message and its length, built in a buffer of its
@@ -78,6 +79,7 @@ pub fn peer_bootstrap(mode: Mode, data_pages: usize) -> ([u8; 256], usize) {
         Mode::OpenAndCrash => m.set_open_and_crash(()),
         Mode::KeepChannels => m.set_keep_channels(()),
         Mode::OpenAndExit => m.set_open_and_exit(()),
+        Mode::TellExports => m.set_tell_exports(()),
     }
     let mut channel = bootstrap.init_channel();
     channel.set_data_pages(data_pages as u32);
@@ -320,7 +322,7 @@ pub fn check_process(info: &Env) {
 pub enum To<'a> {
     Passed(u32),
     Client(&'a str, &'a str),
-    Serve(&'a str),
+    Serve,
     Held(&'a str),
     Supervisor,
 }
@@ -333,7 +335,7 @@ pub struct Component<'a> {
     pub bootstrap: &'a [u8],
     pub routes: &'a [To<'a>],
     pub exports: &'a [&'a str],
-    /// Whether all of its exports do.
+    /// Whether its clients may open channels to it.
     pub takes_channels: bool,
     pub on_end: OnEnd,
     pub reservation: u64,
@@ -363,11 +365,10 @@ pub fn fill(mut c: component::Builder, component: &Component) {
     c.set_program(component.program);
     c.set_bootstrap(component.bootstrap);
     c.set_on_end(component.on_end);
+    c.set_takes_channels(component.takes_channels);
     let mut exports = c.reborrow().init_exports(component.exports.len() as u32);
     for (i, name) in component.exports.iter().enumerate() {
-        let mut export = exports.reborrow().get(i as u32);
-        export.set_name(name);
-        export.set_takes_channels(component.takes_channels);
+        exports.reborrow().get(i as u32).set_name(name);
     }
     let mut limits = c.reborrow().init_limits();
     let mut terms = limits.reborrow().init_memory();
@@ -387,7 +388,7 @@ pub fn fill(mut c: component::Builder, component: &Component) {
                 client.set_component(c);
                 client.set_name(n);
             }
-            To::Serve(n) => route.set_serve(n),
+            To::Serve => route.set_serve(()),
             To::Held(n) => route.init_held().set_name(n),
             To::Supervisor => route.set_supervisor(()),
         }
@@ -559,7 +560,7 @@ pub fn check_compose(info: &Env) {
     let (cap, handle) = compose(info, &[]).expect("compose");
     let (server_bootstrap, server_len) = peer_bootstrap(Mode::Restartable, 0);
     let server = Component {
-        routes: &[To::Serve("service")],
+        routes: &[To::Serve],
         exports: &["service"],
         on_end: OnEnd::Restart,
         ..Component::new("server", &info.peer_hash, &server_bootstrap[..server_len])
@@ -734,7 +735,7 @@ pub fn check_instances(info: &Env) {
 
     // An export of its own, restarted behind it.
     let restarts = Component {
-        routes: &[To::Serve("service")],
+        routes: &[To::Serve],
         exports: &["service"],
         on_end: OnEnd::Restart,
         ..Component::new("restarts", &peer, &bootstrap[..len])
@@ -754,6 +755,8 @@ pub fn check_instances(info: &Env) {
         "a stopped instance's exports go"
     );
     assert_eq!(used(), before, "its exports' memory comes back");
+
+    check_two_exports(info);
 
     // Exports the caller imports itself, re-badged; the Supervisor interface.
     let (bootstrap, len) = peer_bootstrap(Mode::Exit(0), 0);
@@ -839,13 +842,13 @@ pub fn check_instances(info: &Env) {
     assert_eq!(
         refused(
             &Component {
-                routes: &[To::Serve("nothing")],
+                routes: &[To::Serve],
                 ..base
             },
             &[]
         ),
         bad,
-        "an export it doesn't declare"
+        "its endpoint, without an export"
     );
     assert_eq!(
         refused(
@@ -924,6 +927,31 @@ pub fn check_log(info: &Env) {
         "the log refuses unknown methods and what isn't text; the supervisor names a client only \
          to its server"
     );
+}
+
+/// A component with several exports can tell which one each call is for.
+fn check_two_exports(info: &Env) {
+    let (bootstrap, len) = peer_bootstrap(Mode::TellExports, 0);
+    let two = Component {
+        routes: &[To::Serve],
+        exports: &["first", "second"],
+        ..Component::new("two", &info.peer_hash, &bootstrap[..len])
+    };
+    let twice = Component {
+        exports: &["first", "first"],
+        ..two
+    };
+    let refused = start(info, &twice, &[]).err();
+    let bad = Some(Status::BadRequest as usize);
+    assert_eq!(refused, bad, "two exports with one name");
+
+    let (handle, first) = start(info, &two, &[]).expect("start with two exports");
+    for (export, number) in [(first, 0), (first + 1, 1), (first, 0)] {
+        let reply = endpoint::call(export, 0, &[], &[], &mut []).expect("call an export");
+        assert_eq!(reply.info.label(), number, "which export a call is for");
+    }
+    stop(handle);
+    assert_eq!(wait(handle), Ok(Ended::Stopped));
 }
 
 /// One that always fails is started again later each time, then not any more; one

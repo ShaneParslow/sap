@@ -13,7 +13,7 @@
 //!   *instance* is one running (`instance`: starting, restarting, ending),
 //!   its process built by `launch` from its `memory`. What the supervisor
 //!   itself needs to run it is its `overhead`, on an account of its own.
-//! - A component's *exports* are the endpoints it serves, which the
+//! - A component's *exports* are what it serves, on one endpoint that the
 //!   supervisor owns, and their *clients* the components given capabilities
 //!   to them (`exports`). A client may ask for a *channel* to its server
 //!   (`channels`).

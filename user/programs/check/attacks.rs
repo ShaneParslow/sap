@@ -78,7 +78,7 @@ fn pass_own_endpoint(info: &Env) {
 fn take_back_endpoints(info: &Env) {
     let (bootstrap, length) = peer_bootstrap(Mode::Restartable, 0);
     let server = Component {
-        routes: &[To::Serve("service")],
+        routes: &[To::Serve],
         exports: &["service"],
         ..Component::new("server", &info.peer_hash, &bootstrap[..length])
     };
@@ -114,7 +114,7 @@ fn start_many(info: &Env) {
     let refused = (0..MANY).find_map(|index| {
         let name = format!("many{index}");
         let component = Component {
-            routes: &[To::Serve("service")],
+            routes: &[To::Serve],
             exports: &["service"],
             on_end: OnEnd::Restart,
             reservation: 0,

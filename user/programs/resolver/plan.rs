@@ -20,7 +20,7 @@ use sap_interfaces::component_capnp::import;
 use sap_interfaces::resolver_capnp::{binding, catalog_entry, wanted};
 use sap_interfaces::supervisor_capnp::OnEnd;
 
-use crate::catalog::{self, export_serving, manifest_of, name_of};
+use crate::catalog::{self, exports_serving, manifest_of, name_of};
 use crate::{Refused, Status, refused, text};
 
 /// A component the resolver will add to the composition.
@@ -89,8 +89,8 @@ pub enum Route {
         name: String,
         interface: u64,
     },
-    /// The component's own export with this name, to serve.
-    Serve(String),
+    /// The component's own endpoint, for its exports.
+    Serve,
     /// A capability the composition's caller passed, by index.
     Passed(u32),
     /// What the supervisor holds under this name.
@@ -216,10 +216,7 @@ fn bind_imports<'a>(
                 }
             },
 
-            import::Serves(export) => {
-                let export = text(export).ok_or_else(|| malformed("an export"))?;
-                Route::Serve(export.into())
-            }
+            import::Serves(()) => Route::Serve,
 
             import::Held(held) => match text(held).ok_or_else(|| malformed("a held name"))? {
                 "supervisor" => Route::Supervisor,
@@ -298,8 +295,8 @@ enum Provider<'a> {
     Program(catalog_entry::Reader<'a>, &'a str),
 }
 
-/// Find the one planned component that exports `interface`, other than the
-/// `asker` (by index), or if there is none, the one program that does.
+/// Find the one export of a planned component that serves `interface`, other than
+/// the `asker`'s (by index), or if there is none, the one of any program.
 fn find_provider<'a>(
     planned: &[Planned<'a>],
     programs: &[catalog_entry::Reader<'a>],
@@ -310,24 +307,24 @@ fn find_provider<'a>(
         .iter()
         .enumerate()
         .filter(|&(index, _)| index != asker)
-        .filter_map(|(index, p)| {
-            let export = export_serving(p.program, interface)?;
-            Some(Provider::Planned(index, export))
+        .flat_map(|(index, p)| {
+            let exports = exports_serving(p.program, interface);
+            exports.map(move |export| Provider::Planned(index, export))
         });
     if let Some(instance) = instances.next() {
         return match instances.next() {
             None => Ok(instance),
-            Some(_) => Err("several instances serve it"),
+            Some(_) => Err("several exports of the composition serve it"),
         };
     }
 
-    let mut candidates = programs.iter().filter_map(|&program| {
-        let export = export_serving(program, interface)?;
-        Some(Provider::Program(program, export))
+    let mut candidates = programs.iter().flat_map(|&program| {
+        let exports = exports_serving(program, interface);
+        exports.map(move |export| Provider::Program(program, export))
     });
     match (candidates.next(), candidates.next()) {
         (Some(program), None) => Ok(program),
         (None, _) => Err("nothing serves it"),
-        (Some(_), Some(_)) => Err("several programs serve it"),
+        (Some(_), Some(_)) => Err("several exports of programs serve it"),
     }
 }

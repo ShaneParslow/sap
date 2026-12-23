@@ -18,6 +18,7 @@ use sap_interfaces::{methods, words};
 use sap_rt::abi::message::{MAX_EXTRA_CAPS, MAX_MESSAGE_LENGTH};
 use sap_rt::abi::rights;
 
+use crate::exports::ExportId;
 use crate::memory::Memory;
 use crate::message::{Kept, text};
 use crate::objects::new_badged;
@@ -198,14 +199,8 @@ impl Supervisor {
             // (`clients_resolve`).
             (_, route::Client(_)) => true,
 
-            // Its own export: in the supervisor's own composition, checked
-            // when it starts.
-            (Scope::Root, route::Serve(_)) => true,
-            (Scope::Composed(_), route::Serve(export)) => {
-                let export = text(export)?;
-                let mut exports = component.get_exports()?.iter();
-                exports.any(|declared| text(declared.get_name()) == Ok(export))
-            }
+            // Its own endpoint, which it has if it has exports.
+            (_, route::Serve(())) => !component.get_exports()?.is_empty(),
 
             // What the caller passed.
             (Scope::Root, route::Passed(_)) => false,
@@ -277,8 +272,8 @@ impl Supervisor {
         Ok(true)
     }
 
-    /// The index of export `name` of member `component` of composition `c`.
-    pub fn member_export(&self, c: usize, component: &str, name: &str) -> Option<usize> {
+    /// Export `name` of member `component` of composition `c`.
+    pub fn member_export(&self, c: usize, component: &str, name: &str) -> Option<ExportId> {
         let composed = self.composed[c].as_ref()?;
         self.export(&composed.member(component), name)
     }
