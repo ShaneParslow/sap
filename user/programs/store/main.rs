@@ -11,8 +11,9 @@
 //! memory. What accounts may use together is limited to less than it has, and
 //! since memory can be free in pieces too small to use, whatever adds something
 //! first checks that there is enough in one (`memory`).
-//! TODO: channels, for longer values; the capability a program is passed can't
-//! open one yet.
+//!
+//! Clients that open a channel to it, with any of its capabilities, can write
+//! and read longer values, and go on before the answers are there.
 
 #![no_std]
 #![no_main]
@@ -37,17 +38,31 @@ mod components {
     }
 }
 
+use alloc::vec;
+
 use capnp::message::{Reader, ReaderOptions, SegmentArray};
 use components::store_capnp::store_bootstrap;
 use sap_process::process_slot;
-use sap_rpc::{Listener, MAX_CAPABILITIES, NoChannels, Window};
-use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
+use sap_rpc::{Listener, MAX_CAPABILITIES, Window};
 use sap_rt::abi::object::REPLY;
+use sap_rt::channels::{Acceptor, MAX_ANSWER, Place, Room};
 use sap_rt::runtime::{self, Memory, Resources};
 use sap_rt::slots::{self, slot};
 use sap_rt::{account, startup, untyped};
 
 use crate::serve::Service;
+
+/// How many clients have a channel at once, and how many of the store's objects
+/// each uses on it. The others call through the kernel.
+const MAX_CHANNELS: usize = 8;
+const MAX_OBJECTS: usize = 32;
+
+/// The longest call on a channel, in words: a write of the longest value that an
+/// answer can have, with what a call has more around it.
+const CALL_WORDS: usize = MAX_ANSWER + 32;
+
+/// Where the channels are mapped: addresses nothing else here uses.
+const CHANNELS: usize = 0x3c_0000_0000;
 
 /// Where the heap grows.
 const HEAP: core::ops::Range<usize> = 0x08_0000_0000..0x08_4000_0000;
@@ -85,10 +100,24 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
         },
     };
     let mut service = Service::new(bootstrap.get_limit());
-    let mut answer = [0; MAX_MESSAGE_LENGTH];
-    let error = listener.run(&mut [], &mut NoChannels, &mut answer, |request, answer| {
-        serve::serve(&mut service, request, answer)
-    });
+
+    let first = slots::alloc_range(Room::slots(MAX_CHANNELS)).expect("store: slots");
+    let room = Room::new(first, CHANNELS, MAX_CHANNELS).expect("store: room for channels");
+    let mut buffers = vec![[0; CALL_WORDS]; MAX_CHANNELS];
+    let buffers = buffers.first_chunk_mut::<MAX_CHANNELS>().expect("as many");
+    let mut objects = [[None; MAX_OBJECTS]; MAX_CHANNELS];
+    let adopted = slots::alloc_range(Place::slots(MAX_CHANNELS, MAX_OBJECTS));
+    let places = Place::each(buffers, &mut objects, adopted.expect("store: slots"));
+    let mut acceptor = Acceptor::new(&room, places);
+    let mut channels = [const { None }; MAX_CHANNELS];
+
+    let mut answer = vec![0; MAX_ANSWER];
+    let error = listener.run(
+        &mut channels,
+        &mut acceptor,
+        &mut answer,
+        |request, answer| serve::serve(&mut service, request, answer),
+    );
     panic!("store: receive: {error:?}");
 }
 

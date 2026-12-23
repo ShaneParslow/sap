@@ -8,9 +8,9 @@ use alloc::vec::Vec;
 
 use crate::graph::Error;
 
-/// More than one call takes, for a value and for new nodes on every level of the
-/// graph's maps.
-const NEEDED: usize = 16 * 1024;
+/// More than one call takes, for a value of up to 8 KiB and for new nodes on
+/// every level of the graph's maps.
+const NEEDED: usize = 24 * 1024;
 
 pub struct Memory {
     /// Of the capacity `NEEDED`, or none while it is in use.

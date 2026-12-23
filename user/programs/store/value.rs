@@ -5,17 +5,13 @@
 use alloc::boxed::Box;
 
 use sap_interfaces::store_capnp::CAPABILITY_COST;
-use sap_rpc::{CAPABILITY_WORDS, MAX_CAPABILITIES, RETURN_WORDS};
-use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
+use sap_ring::as_bytes;
+use sap_rpc::{CAPABILITY_WORDS, MAX_CAPABILITIES};
 
 use crate::object::Object;
 
 /// The words of `Ref.read`'s results besides the value: the struct and the hash.
 const RESULTS_WORDS: usize = 3 + size_of::<Hash>() / size_of::<u64>();
-
-/// The words that a value and its capabilities may take, for the results of
-/// `Ref.read` to fit a message, and those the capabilities take of them.
-pub const MAX_WORDS: usize = MAX_MESSAGE_LENGTH - RETURN_WORDS - RESULTS_WORDS;
 
 pub type Hash = [u8; 32];
 
@@ -51,14 +47,15 @@ impl Value {
     }
 }
 
-/// Whether a value of `words` words with `links` capabilities can be read again.
-pub fn fits(words: usize, links: usize) -> bool {
+/// The words that a value with `links` capabilities may take for `Ref.read` to
+/// give it in results of `room` words; none if not even the capabilities fit.
+pub fn longest(room: usize, links: usize) -> Option<usize> {
     debug_assert!(links <= MAX_CAPABILITIES);
     let table = match links {
         0 => 0,
         links => CAPABILITY_WORDS * links + 1,
     };
-    words + table <= MAX_WORDS
+    room.checked_sub(RESULTS_WORDS + table)
 }
 
 /// The hash that names a value: of its type, its words, which are the same for
@@ -74,9 +71,8 @@ fn hash(type_id: u64, words: &[u64], links: &[Link]) -> Hash {
         add(link.word as u64);
         add(link.to.badge() as u64);
     }
-    for &word in words {
-        // In a message's byte order already.
-        add(u64::from_le(word));
-    }
+    // All at once, which is several times as fast as word by word. They are in a
+    // message's byte order already.
+    hasher.update(as_bytes(words));
     *hasher.finalize().as_bytes()
 }

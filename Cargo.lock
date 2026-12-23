@@ -417,6 +417,7 @@ dependencies = [
  "sap-bindings",
  "sap-interfaces",
  "sap-process",
+ "sap-ring",
  "sap-rpc",
  "sap-rt",
 ]

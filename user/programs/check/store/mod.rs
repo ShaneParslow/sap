@@ -5,6 +5,8 @@
 //! The checks keep `Sample`s (`check.capnp`) in an account of their own under
 //! the store's top one, and end it.
 
+mod channel;
+
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -18,6 +20,7 @@ use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::slots::{self, OwnedSlot, slot};
 use sap_rt::{endpoint, println};
 
+use self::channel::check_channel;
 use crate::Env;
 use crate::channels::{Random, microseconds, time};
 use crate::components::check_capnp::sample;
@@ -274,6 +277,7 @@ pub fn check_store(info: &Env) {
     check_limits(&client, top);
     let refused = check_damaged_writes(info, &client, top);
     measure(info, &client, top);
+    check_channel(info, &client, top);
     let filled = fill_store(&client, top);
     check_small_store(info, &client);
 
@@ -285,7 +289,7 @@ pub fn check_store(info: &Env) {
     println!(
         "the store gives back what was written, with its capabilities, and frees what no root \
          reaches; it refuses other programs' capabilities, stale writes, {refused} of 3000 \
-         damaged ones, and more than its limit ({filled} refs)"
+         damaged ones, and more than its limit ({filled} refs); a channel takes longer values"
     );
 }
 

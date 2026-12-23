@@ -2,6 +2,8 @@
 //! graph: which object a call is on is in the badge of the capability it came
 //! through (`object`).
 
+use alloc::boxed::Box;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use sap_interfaces::rpc::{ref_, storage_account, storage_control};
@@ -10,17 +12,20 @@ use sap_interfaces::store_capnp::{
 };
 use sap_process::parent;
 use sap_rpc::{Answer, Answered, Exception, Field, Gives, Kind, MAX_CAPABILITIES, Request, Sent};
+use sap_rt::channels::MAX_ANSWER;
 
 use crate::graph::{Error, Graph};
 use crate::memory::Memory;
 use crate::object::Object;
-use crate::value::{self, Link, MAX_WORDS, Value};
+use crate::value::{self, Link, Value};
 
 /// Answer `request`, a call on the store or one of its objects.
 pub fn serve(service: &mut Service, request: &Request, answer: Answer) -> Answered {
     service.memory.keep_reserve();
-    // The clients of the export have badges of the supervisor's.
+    // The clients of the export have badges of the supervisor's, and so do the
+    // capabilities to channels, which are to nothing.
     let object = match request.badge {
+        parent::CONNECTION_BADGES.. => None,
         parent::ROUTE_BADGES.. => Some(Object::Account(service.graph.top())),
         badge => Object::from_badge(badge),
     };
@@ -46,6 +51,8 @@ pub fn serve(service: &mut Service, request: &Request, answer: Answer) -> Answer
 pub struct Service {
     graph: Graph,
     memory: Memory,
+    /// Where the value of a write is while it is looked at.
+    received: Box<[u64]>,
 }
 
 impl Service {
@@ -54,6 +61,7 @@ impl Service {
         Service {
             graph: Graph::new(limit),
             memory: Memory::new(),
+            received: vec![0; MAX_ANSWER].into_boxed_slice(),
         }
     }
 }
@@ -82,7 +90,7 @@ struct RefServer<'a> {
 impl ref_::Server for RefServer<'_> {
     fn read(
         &mut self,
-        _: &Request,
+        request: &Request,
         _: ref_methods::read_params::Reader,
         mut results: ref_methods::read_results::Builder,
         gives: &mut Gives,
@@ -91,6 +99,13 @@ impl ref_::Server for RefServer<'_> {
         let Some(value) = graph.read(self.number)? else {
             return Ok(());
         };
+
+        let longest = value::longest(request.room, value.links.len());
+        if longest.is_none_or(|longest| value.words.len() > longest) {
+            return Err(Exception::failed(
+                "too long a value to read without a channel",
+            ));
+        }
 
         // Those whose objects are gone are left out.
         let mut capabilities = [None; MAX_CAPABILITIES];
@@ -117,7 +132,11 @@ impl ref_::Server for RefServer<'_> {
             return Err(Exception::failed("a ref that is only for reading"));
         }
 
-        let Service { graph, memory } = &mut *self.service;
+        let Service {
+            graph,
+            memory,
+            received,
+        } = &mut *self.service;
         let old = graph.read(self.number)?;
         let current = old.map_or(&[][..], |value| &value.hash);
         if params.get_expected()? != current {
@@ -128,7 +147,7 @@ impl ref_::Server for RefServer<'_> {
         // One that makes room for others has to work when there is no memory.
         let is_growth_possible = memory.check();
         memory.use_reserve()?;
-        let value = received_value(request, params)?;
+        let value = received_value(request, params, received)?;
         if value.cost() > old.map_or(0, Value::cost) {
             is_growth_possible?;
         }
@@ -160,15 +179,18 @@ fn sent(object: Object) -> Sent {
     Sent::object(object.badge())
 }
 
-/// The value in the params of `write`. Its capabilities have to be the store's
-/// own.
+/// The value in the params of `write`, copied by way of `words`. Its
+/// capabilities have to be the store's own, and it no longer than what its writer
+/// could read the way it wrote it.
 fn received_value(
     request: &Request,
     params: ref_methods::write_params::Reader,
+    words: &mut [u64],
 ) -> Result<Value, Exception> {
-    let mut words = [0; MAX_WORDS];
     let mut links = Vec::new();
-    let len = params.value_opaque(request, &mut words, |arrived, word| {
+    let longest = value::longest(request.room, 0).unwrap_or(0);
+    let words = &mut words[..longest];
+    let len = params.value_opaque(request, words, |arrived, word| {
         // One that arrived may be in the value more than once.
         if links.len() == MAX_CAPABILITIES {
             return Err(Exception::failed("too many capabilities in a value"));
@@ -177,7 +199,8 @@ fn received_value(
         links.push(Link { word, to });
         Ok(())
     })?;
-    if !value::fits(len, links.len()) {
+    let longest = value::longest(request.room, links.len());
+    if longest.is_none_or(|longest| len > longest) {
         return Err(Exception::failed("too long a value"));
     }
     Ok(Value::new(params.get_type(), &words[..len], &links))
@@ -244,7 +267,7 @@ impl storage_account::Server for AccountServer<'_> {
         mut results: account_methods::child_results::Builder,
         gives: &mut Gives,
     ) -> Result<(), Exception> {
-        let Service { graph, memory } = &mut *self.service;
+        let Service { graph, memory, .. } = &mut *self.service;
         memory.check()?;
         let child = graph.child(self.number, params.get_limit())?;
         results.give_account(gives, sent(Object::Account(child)));

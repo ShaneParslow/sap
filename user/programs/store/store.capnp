@@ -11,7 +11,8 @@ using Component = import "/system/component.capnp";
 
 # Its bootstrap message. A capability is the index of one of its imports.
 struct StoreBootstrap $Component.program("store")
-    $Component.exports([(name = "store", interface = "system/store.capnp:StorageAccount")])
+    $Component.exports([(name = "store", interface = "system/store.capnp:StorageAccount",
+                          takesChannels = true)])
     $Component.defaultLimits((memory = (reservation = 8388608, limit = 8388608, processBits = 20),
                               priority = 255, cnodeBits = 8, stackPages = 16)) {
   # The receive side of its export.

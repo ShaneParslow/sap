@@ -20,8 +20,12 @@
 # store's own limit. Unlike the capabilities the store gives itself, one to its
 # export can't be in a value.
 #
+# A value can be as long as the answer to `read` with it: about 800 bytes by the
+# kernel's calls, and 8000 on a channel, which any capability to the store
+# opens. A program with the first only can't read one that needs the second.
+#
 # TODO: in memory only, and gone with the store. On disk (M9).
-# TODO: values longer than a call (mapped, not copied); subscribing; writing
+# TODO: longer values (in parts, and mapped, not copied); subscribing; writing
 # several refs at once; taking back one capability given out.
 
 interface Ref {
