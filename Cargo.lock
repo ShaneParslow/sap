@@ -449,6 +449,7 @@ dependencies = [
  "sap-ring",
  "sap-rpc",
  "sap-rt",
+ "sap-volume",
 ]
 
 [[package]]

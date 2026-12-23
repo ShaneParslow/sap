@@ -17,11 +17,12 @@ use sap_rt::channels::MAX_ANSWER;
 use crate::graph::{Error, Graph};
 use crate::memory::Memory;
 use crate::object::Object;
+use crate::saved::{NoStore, Saved};
 use crate::value::{self, Link, Value};
 
 /// Answer `request`, a call on the store or one of its objects.
 pub fn serve(service: &mut Service, request: &Request, answer: Answer) -> Answered {
-    service.memory.keep_reserve();
+    service.keep_reserve();
     // The clients of the export have badges of the supervisor's, and so do the
     // capabilities to channels, which are to nothing.
     let object = match request.badge {
@@ -29,7 +30,7 @@ pub fn serve(service: &mut Service, request: &Request, answer: Answer) -> Answer
         parent::ROUTE_BADGES.. => Some(Object::Account(service.graph.top())),
         badge => Object::from_badge(badge),
     };
-    match object {
+    let answered = match object {
         Some(object @ (Object::Ref(number) | Object::ReadOnlyRef(number))) => {
             let mut server = RefServer {
                 service,
@@ -45,23 +46,75 @@ pub fn serve(service: &mut Service, request: &Request, answer: Answer) -> Answer
             storage_control::serve(&mut ControlServer { service, number }, request, answer)
         }
         None => answer.exception(&Exception::failed("not an object of the store's")),
-    }
+    };
+    service.save_if_due();
+    answered
 }
 
 pub struct Service {
     graph: Graph,
+    /// Where the graph is saved; none if it is only in memory.
+    saved: Option<Saved>,
     memory: Memory,
     /// Where the value of a write is while it is looked at.
     received: Box<[u64]>,
 }
 
 impl Service {
-    /// With a new graph, whose accounts may use `limit` bytes together.
+    /// With a new graph in memory, whose accounts may use `limit` bytes together.
     pub fn new(limit: u64) -> Self {
         Service {
             graph: Graph::new(limit),
             memory: Memory::new(),
+            saved: None,
             received: vec![0; MAX_ANSWER].into_boxed_slice(),
+        }
+    }
+
+    /// Have the graph on the disk that `find` finds instead.
+    pub fn open(
+        &mut self,
+        find: impl FnOnce() -> Result<(Saved, Graph), NoStore>,
+    ) -> Result<(), NoStore> {
+        let (saved, graph) = find()?;
+        self.graph = graph;
+        self.saved = Some(saved);
+        self.keep_reserve();
+        self.save_if_due();
+        Ok(())
+    }
+
+    /// Have the memory that a call and saving may need, as far as there is any.
+    fn keep_reserve(&mut self) {
+        let saved = self.saved.as_ref();
+        let needed = saved.map_or(0, |saved| saved.memory(&self.graph));
+        self.memory.keep_reserve(needed);
+    }
+
+    /// Save everything, if it is to be on a disk: whether it is.
+    fn save(&mut self) -> Result<bool, Exception> {
+        self.keep_reserve();
+        let Some(saved) = &mut self.saved else {
+            return Ok(false);
+        };
+        if !self.memory.use_reserve_to_save() {
+            return Err(Error::OutOfMemory.into());
+        }
+        let done = saved.save(&mut self.graph);
+        done.map_err(|error| match error {
+            sap_volume::Error::Full => Exception::new(Kind::Overloaded, "the disk is full"),
+            sap_volume::Error::OutOfMemory => Error::OutOfMemory.into(),
+            _ => Exception::failed("the disk fails"),
+        })?;
+        Ok(true)
+    }
+
+    fn save_if_due(&mut self) {
+        if let Some(saved) = &mut self.saved
+            && saved.is_due(&self.graph)
+            && self.memory.use_reserve_to_save()
+        {
+            saved.save_or_say(&mut self.graph);
         }
     }
 }
@@ -75,6 +128,7 @@ impl From<Error> for Exception {
             }
             Error::OutOfMemory => Exception::new(Kind::Overloaded, "the store is out of memory"),
             Error::LimitTooHigh => Exception::failed("a limit above the account's own"),
+            Error::Unsaved => Exception::failed("the store has to save first, and can't"),
             Error::TooDeep => Exception::failed("too many accounts under each other"),
         }
     }
@@ -136,6 +190,7 @@ impl ref_::Server for RefServer<'_> {
             graph,
             memory,
             received,
+            ..
         } = &mut *self.service;
         let old = graph.read(self.number)?;
         let current = old.map_or(&[][..], |value| &value.hash);
@@ -170,6 +225,17 @@ impl ref_::Server for RefServer<'_> {
             return Err(Error::Gone.into());
         }
         results.give_ref(gives, sent(object));
+        Ok(())
+    }
+
+    fn save(
+        &mut self,
+        _: &Request,
+        _: ref_methods::save_params::Reader,
+        mut results: ref_methods::save_results::Builder,
+        _: &mut Gives,
+    ) -> Result<(), Exception> {
+        results.set_is_lasting(self.service.save()?);
         Ok(())
     }
 }
@@ -283,6 +349,17 @@ impl storage_account::Server for AccountServer<'_> {
         _: &mut Gives,
     ) -> Result<(), Exception> {
         Ok(self.service.graph.collect(self.number)?)
+    }
+
+    fn save(
+        &mut self,
+        _: &Request,
+        _: account_methods::save_params::Reader,
+        mut results: account_methods::save_results::Builder,
+        _: &mut Gives,
+    ) -> Result<(), Exception> {
+        results.set_is_lasting(self.service.save()?);
+        Ok(())
     }
 }
 

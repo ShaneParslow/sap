@@ -280,6 +280,14 @@ impl Entries {
         collected.map(drop).map_err(failed)
     }
 
+    /// Have the store save everything, what the programs wrote too.
+    pub fn save(&self) -> Result<(), Exception> {
+        let mut account = storage_account::Client(self.object(self.account));
+        let mut words = words();
+        let saved = account.save(&mut words, |_, _| ());
+        saved.map(drop).map_err(failed)
+    }
+
     /// What the program of `entry` stores, and its limit.
     pub fn usage(&self, entry: &Entry) -> Result<(u64, u64), Exception> {
         let mut words = words();

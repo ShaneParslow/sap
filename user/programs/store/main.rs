@@ -1,5 +1,5 @@
-//! The store (`interfaces/system/store.capnp`): keeps values in memory, in refs
-//! that belong to storage accounts, for whoever has a capability to them.
+//! The store (`interfaces/system/store.capnp`): keeps values, in refs that belong
+//! to storage accounts, for whoever has a capability to them.
 //!
 //! All of its objects are behind one endpoint, its export: the supervisor's
 //! clients of that call the top storage account, and each capability the store
@@ -7,7 +7,10 @@
 //! answers the calls; `graph` has the objects, and counts what each account
 //! uses; `value` is what a ref holds.
 //!
-//! A store that ends takes everything in it along, so it mustn't run out of
+//! All of it is in memory. With a disk, the store also saves it there (`saved`),
+//! and starts from what is there; without, everything goes with the store.
+//!
+//! A store that ends takes along what isn't saved, so it mustn't run out of
 //! memory. What accounts may use together is limited to less than it has, and
 //! since memory can be free in pieces too small to use, whatever adds something
 //! first checks that there is enough in one (`memory`).
@@ -23,9 +26,12 @@
 
 extern crate alloc;
 
+mod disk;
 mod graph;
 mod memory;
 mod object;
+mod records;
+mod saved;
 mod serve;
 mod value;
 
@@ -48,8 +54,9 @@ use sap_rt::abi::object::REPLY;
 use sap_rt::channels::{Acceptor, MAX_ANSWER, Place, Room};
 use sap_rt::runtime::{self, Memory, Resources};
 use sap_rt::slots::{self, slot};
-use sap_rt::{account, startup, untyped};
+use sap_rt::{account, print, println, startup, untyped};
 
+use crate::saved::Saved;
 use crate::serve::Service;
 
 /// How many clients have a channel at once, and how many of the store's objects
@@ -99,8 +106,9 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
             count: MAX_CAPABILITIES,
         },
     };
-    let mut service = Service::new(bootstrap.get_limit());
-
+    if let Some(log) = startup::import(startup, bootstrap.get_log()) {
+        print::set_log(log);
+    }
     let first = slots::alloc_range(Room::slots(MAX_CHANNELS)).expect("store: slots");
     let room = Room::new(first, CHANNELS, MAX_CHANNELS).expect("store: room for channels");
     let mut buffers = vec![[0; CALL_WORDS]; MAX_CHANNELS];
@@ -112,6 +120,21 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let mut channels = [const { None }; MAX_CHANNELS];
 
     let mut answer = vec![0; MAX_ANSWER];
+
+    // Last, when the store has all else that it needs: what it saved may take
+    // the rest of its memory.
+    let limit = bootstrap.get_limit();
+    let devices = startup::import(startup, bootstrap.get_devices());
+    let mut service = Service::new(limit);
+    if let Some(devices) = devices {
+        let may_make = bootstrap.get_make_volume();
+        let find = || Saved::open(devices, may_make, limit, startup.timer_hz);
+        if let Err(why) = service.open(find) {
+            println!("store: {why:?}");
+            sap_rt::exit(1)
+        }
+    }
+
     let error = listener.run(
         &mut channels,
         &mut acceptor,

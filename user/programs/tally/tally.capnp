@@ -14,6 +14,8 @@ struct TallyBootstrap $Component.program("tally")
   state @0 :UInt32 $Component.argument("system/store.capnp:StorageAccount");
   # Where its output goes.
   log @1 :UInt32 $Component.interface("system/log.capnp:Log");
+  # Exit with 0 once it has counted, for whom another code is a failure.
+  isQuiet @2 :Bool;
 }
 
 # What the root of its storage account has: the count is in another ref, which

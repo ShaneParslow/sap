@@ -1,5 +1,6 @@
 //! A test program that keeps state: it counts how often it has run, writes the
-//! count to the log, and exits with it, or with 0 if the store refuses.
+//! count to the log, and exits with it, or with 0 if the store refuses. (With
+//! `isQuiet`, 0 is success, as usual.)
 //!
 //! Its state (`tally.capnp`) is in the storage account it gets as an argument.
 //! The count isn't in the account's root but in a ref of its own, so that a
@@ -80,6 +81,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let import = |index| startup::import(startup, index).expect("tally: no such import");
     print::set_log(import(bootstrap.get_log()));
     let account = import(bootstrap.get_state());
+    let is_quiet = bootstrap.get_is_quiet();
 
     let first = startup.free.start;
     let slots = Slots {
@@ -90,11 +92,11 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     match count_run(&slots, account) {
         Ok(runs) => {
             println!("run {runs}");
-            sap_rt::exit(runs as usize)
+            sap_rt::exit(if is_quiet { 0 } else { runs as usize })
         }
         Err(error) => {
             println!("can't count this run: {error:?}");
-            sap_rt::exit(0)
+            sap_rt::exit(if is_quiet { 1 } else { 0 })
         }
     }
 }
@@ -135,6 +137,7 @@ fn count_run(slots: &Slots, account: usize) -> Result<u64, Error> {
 
     // One that nothing leads to.
     account.create(&mut words, |_, _| ())?;
+    account.save(&mut words, |_, _| ())?;
     Ok(runs)
 }
 

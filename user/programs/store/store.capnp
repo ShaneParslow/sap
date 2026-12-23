@@ -2,9 +2,10 @@
 # The store as a component (`interfaces/system/component.capnp`): it serves
 # the top storage account, and the objects under it on the same endpoint.
 #
-# A store that failed can't start again behind the same export: it would be
-# empty. So its `onEnd` shouldn't be `restart`, which is what the resolver
-# gives a program it adds by itself: a request names the store.
+# Without a disk, everything is in its memory, and a store that failed can't start
+# again behind the same export: it would be empty. So its `onEnd` shouldn't be
+# `restart` then, which is what the resolver gives a program it adds by itself: a
+# request names the store. One with a disk starts again as it was last saved.
 # TODO: say so in a declaration, once stores aren't the only such program.
 
 using Component = import "/system/component.capnp";
@@ -19,5 +20,14 @@ struct StoreBootstrap $Component.program("store")
   endpoint @0 :UInt32 $Component.serves("store");
   # What all accounts together may hold, in bytes: less than the memory the
   # store has, as it can't answer without some.
+  # On a disk, also no more than an eighth of it.
   limit @1 :UInt64 = 4194304;
+  # The machine's disks. The store keeps everything on the first one that has a
+  # volume (`user/lib/volume`), which must be no other store's as well.
+  # TODO: have the disk that is meant as the argument, once disks have names.
+  devices @2 :UInt32 $Component.argument("system/devices.capnp:Devices") $Component.optional;
+  # Make a volume on the first disk that is blank, if none has one. A disk with
+  # anything else on it is left alone.
+  makeVolume @3 :Bool;
+  log @4 :UInt32 $Component.interface("system/log.capnp:Log");
 }

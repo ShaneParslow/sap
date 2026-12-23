@@ -6,11 +6,13 @@
 //! the store's top one, and end it.
 
 mod channel;
+mod saved;
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use capnp::message::{Builder, SingleSegmentAllocator};
+use sap_interfaces::component_capnp::NO_IMPORT;
 use sap_interfaces::rpc::{ref_, storage_account, storage_control};
 use sap_interfaces::store_capnp::{ACCOUNT_COST, CAPABILITY_COST, REF_COST, ref_::write_params};
 use sap_process::process_slot;
@@ -21,6 +23,7 @@ use sap_rt::slots::{self, OwnedSlot, slot};
 use sap_rt::{endpoint, println};
 
 use self::channel::check_channel;
+pub use self::saved::check_saved;
 use crate::Env;
 use crate::channels::{Random, microseconds, time};
 use crate::components::check_capnp::sample;
@@ -124,12 +127,17 @@ impl Client {
     }
 
     pub fn used(&self, account: impl Into<usize>) -> Result<u64, Error> {
+        Ok(self.usage(account)?.0)
+    }
+
+    /// What `account` uses, and its limit.
+    fn usage(&self, account: impl Into<usize>) -> Result<(u64, u64), Error> {
         let mut words = words();
         let mut account = storage_account::Client(self.object(account.into()));
         let reply = account.usage(&mut words, |_, _| ())?;
         let results = reply.get()?;
         assert!(results.get_used() <= results.get_limit());
-        Ok(results.get_used())
+        Ok((results.get_used(), results.get_limit()))
     }
 
     fn collect(&self, account: impl Into<usize>) -> Result<(), Error> {
@@ -140,6 +148,14 @@ impl Client {
     pub fn end(&self, control: impl Into<usize>) -> Result<(), Error> {
         let mut control = storage_control::Client(self.object(control.into()));
         control.end(&mut words(), |_, _| ()).map(drop)
+    }
+
+    /// Have everything saved: whether that is on a disk.
+    fn save(&self, account: impl Into<usize>) -> Result<bool, Error> {
+        let mut client = storage_account::Client(self.object(account.into()));
+        let mut words = words();
+        let reply = client.save(&mut words, |_, _| ())?;
+        Ok(reply.get()?.get_is_lasting())
     }
 
     fn read_only(&self, holder: impl Into<usize>) -> Result<OwnedSlot, Error> {
@@ -730,9 +746,11 @@ fn check_small_store(info: &Env, client: &Client) {
     let mut bootstrap = message.init_root::<store_bootstrap::Builder>();
     bootstrap.set_endpoint(0);
     bootstrap.set_limit(TOP_LIMIT);
+    bootstrap.set_devices(NO_IMPORT);
+    bootstrap.set_log(1);
     let segments = message.get_segments_for_output();
     let component = Component {
-        routes: &[To::Serve("store")],
+        routes: &[To::Serve("store"), To::Client("log", "log")],
         exports: &["store"],
         stack_pages: 16,
         ..Component::new("small-store", &info.store_hash, segments[0])

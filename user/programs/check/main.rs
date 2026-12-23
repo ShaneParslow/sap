@@ -84,7 +84,7 @@ use sap_rt::slots::slot;
 use sap_rt::sys::Error;
 use sap_rt::{account, println, startup};
 use slots::check_slots;
-use store::check_store;
+use store::{check_saved, check_store};
 
 /// What the checks work with: the startup record, the bootstrap message,
 /// and chunks of untyped memory from the account, laid out the way the
@@ -258,6 +258,7 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     check_store(info);
     check_launcher(info);
     check_disk(info);
+    check_saved(info);
     check_accounts(info);
     check_attacks(info);
     check_cheri(info);

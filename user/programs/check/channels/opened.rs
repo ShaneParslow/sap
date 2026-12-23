@@ -2,6 +2,8 @@
 //! check, as a client, opens them to a `peer` the supervisor runs, and to the
 //! log; and what happens to them when either end's process is gone.
 
+use alloc::vec;
+
 use capnp::message::{Builder, SingleSegmentAllocator};
 use sap_interfaces::rpc::{calls, log};
 use sap_interfaces::supervisor_capnp::OnEnd;
@@ -15,7 +17,7 @@ use sap_rpc::{
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::{fault, rights};
 use sap_rt::account::ACCOUNT_COST;
-use sap_rt::channels::{self, Room};
+use sap_rt::channels::{self, MAX_ANSWER, Room};
 use sap_rt::sys::yield_now;
 use sap_rt::{account, println, slots, sys};
 
@@ -73,7 +75,7 @@ pub fn check_opened(info: &Env) {
 
 /// Wait until check's account has `expected` bytes in use: a server lets go of
 /// a client that is gone in its own time.
-fn wait_until_used(info: &Env, expected: u64) {
+pub fn wait_until_used(info: &Env, expected: u64) {
     const TRIES: usize = 100_000;
     let used = || account::usage(info.account).expect("check's account").used;
     for _ in 0..TRIES {
@@ -553,4 +555,29 @@ fn reverse(client: &mut calls::Client<impl Caller>) -> Result<(), Error> {
     let reversed = reversed.get().unwrap().get_text().unwrap();
     assert_eq!(reversed.as_bytes().last(), Some(&b'a'));
     Ok(())
+}
+
+/// Have `run` use a channel to the server of the object whose capability is in
+/// slot `object`: with the connection, the object on it, and words for the
+/// messages of its calls. Everything is given back afterwards.
+pub fn with_channel<R>(
+    object: usize,
+    run: impl FnOnce(&mut Connection, &Import, &mut [u64]) -> R,
+) -> R {
+    let count = Room::slots(1);
+    let first = slots::alloc_range(count).expect("slots");
+    let room = Room::new(first, ROOM, 1).expect("room for a channel");
+    let mut buffer = vec![0; MAX_ANSWER + 32];
+    let mut words = vec![0; MAX_ANSWER + 32];
+
+    let opened = room.open(0, object, &mut buffer).expect("open a channel");
+    let mut connection = opened.connect(Window::NONE, Stash::none());
+    let adopted = connection.adopt(Give::copy(object), &mut words);
+    let adopted = adopted.expect("adopt the object");
+    let done = run(&mut connection, &adopted, &mut words);
+
+    drop(connection);
+    drop(room);
+    slots::free_range(first, count);
+    done
 }

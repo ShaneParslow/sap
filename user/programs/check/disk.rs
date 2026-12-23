@@ -11,19 +11,17 @@ use alloc::vec::Vec;
 use capnp::message::{Builder, SingleSegmentAllocator};
 use sap_interfaces::rpc::{block_device, devices};
 use sap_ring::as_bytes_mut;
-use sap_rpc::{Caller, Error, Give, Kind, Object, Stash, Window};
-use sap_rt::channels::{MAX_ANSWER, Room};
+use sap_rpc::{Caller, Error, Kind, Object, Window};
+use sap_rt::channels::MAX_ANSWER;
 use sap_rt::slots::OwnedSlot;
 use sap_rt::{account, println, slots};
 
 use crate::Env;
-use crate::channels::{microseconds, time};
+use crate::channels::{microseconds, time, with_channel};
 use crate::components::devices_capnp::devices_bootstrap;
 use crate::processes::{Component, Ended, To, start, stop, wait};
 use crate::store::is_refused;
 
-/// Where check maps its end of a channel.
-const ROOM: usize = 0x3c_0000_0000;
 /// For the longest call and answer.
 const WORDS: usize = MAX_ANSWER + 32;
 /// The size of a block, which check counts on.
@@ -36,13 +34,13 @@ const LONGEST: u64 = 50_000;
 const CHANNEL_SEED: u64 = 100;
 
 /// A device manager that runs: the capability to end it, and to call it.
-struct Manager {
+pub struct Manager {
     handle: usize,
-    devices: usize,
+    pub devices: usize,
 }
 
 impl Manager {
-    fn start(info: &Env) -> Self {
+    pub fn start(info: &Env) -> Self {
         let mut scratch = [0u64; 32];
         let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
         let mut message = Builder::new(&mut allocator);
@@ -72,7 +70,7 @@ impl Manager {
     }
 
     /// How many disks there are.
-    fn count(&self) -> u32 {
+    pub fn count(&self) -> u32 {
         let mut words = [0; 64];
         let count = devices::Client(Object::new(self.devices)).block_devices(&mut words, |_, _| ());
         let count = count.expect("how many disks");
@@ -100,7 +98,7 @@ impl Manager {
     }
 
     /// End it, and its drivers with it.
-    fn stop(self) {
+    pub fn stop(self) {
         stop(self.handle);
         assert_eq!(wait(self.handle), Ok(Ended::Stopped));
         let _ = slots::slot(self.devices).delete();
@@ -237,69 +235,74 @@ fn by_kernel(disk: impl Fn() -> Object, words: &mut [u64], first: u64, size: u64
 
 /// Calls on a channel, of as many blocks as one may have; and how long they take.
 fn on_channel(info: &Env, disk: usize, first: u64, max: u32) {
-    let count = Room::slots(1);
-    let slots_first = slots::alloc_range(count).expect("slots");
-    let room = Room::new(slots_first, ROOM, 1).expect("room for a channel");
-    let mut buffer = vec![0; WORDS];
-    let opened = room.open(0, disk, &mut buffer).expect("open a channel");
-    let mut connection = opened.connect(Window::NONE, Stash::none());
-    let mut words = vec![0; WORDS];
-    let on_disk = connection.adopt(Give::copy(disk), &mut words);
-    let on_disk = on_disk.expect("adopt the disk");
+    with_channel(disk, |connection, on_disk, words| {
+        let all = blocks(CHANNEL_SEED, max as usize);
+        write(connection.object(on_disk), words, first, &all).expect("write");
+        let found = read(connection.object(on_disk), words, first, max);
+        assert!(found.expect("read") == all, "a call's worth of blocks");
+        let found = read(Object::new(disk), words, first + 1, 1);
+        assert!(found.expect("read") == all[BLOCK..2 * BLOCK], "one of them");
+        let more = read(connection.object(on_disk), words, first - 1, max + 1);
+        refused("more than a call may have", more);
 
-    let all = blocks(CHANNEL_SEED, max as usize);
-    write(connection.object(&on_disk), &mut words, first, &all).expect("write");
-    let found = read(connection.object(&on_disk), &mut words, first, max);
-    assert!(found.expect("read") == all, "a call's worth of blocks");
-    let found = read(Object::new(disk), &mut words, first + 1, 1);
-    assert!(found.expect("read") == all[BLOCK..2 * BLOCK], "one of them");
-    let more = read(connection.object(&on_disk), &mut words, first - 1, max + 1);
-    refused("more than a call may have", more);
-
-    let times = [1, max].map(|count| {
-        let data = &all[..count as usize * BLOCK];
-        let write = time(info, |_| {
-            write(connection.object(&on_disk), &mut words, first, data).expect("write");
+        let times = [1, max].map(|count| {
+            let data = &all[..count as usize * BLOCK];
+            let write = time(info, |_| {
+                write(connection.object(on_disk), words, first, data).expect("write");
+            });
+            let read = time(info, |_| {
+                read(connection.object(on_disk), words, first, count).expect("read");
+            });
+            for took in [read, write] {
+                assert!(took < LONGEST, "a call took {}", microseconds(took));
+            }
+            (microseconds(read), microseconds(write))
         });
-        let read = time(info, |_| {
-            read(connection.object(&on_disk), &mut words, first, count).expect("read");
-        });
-        for took in [read, write] {
-            assert!(took < LONGEST, "a call took {}", microseconds(took));
-        }
-        (microseconds(read), microseconds(write))
+        println!(
+            "disk calls on a channel: read {}, write {}; {max} blocks {} and {}",
+            times[0].0, times[0].1, times[1].0, times[1].1
+        );
     });
-    println!(
-        "disk calls on a channel: read {}, write {}; {max} blocks {} and {}",
-        times[0].0, times[0].1, times[1].0, times[1].1
-    );
-    drop(connection);
-    drop(room);
-    slots::free_range(slots_first, count);
 }
 
 /// Start writes, and return while they are under way.
 fn stopped_while_writing(disk: usize, first: u64, seed: u64, max: u32) {
-    let count = Room::slots(1);
-    let slots_first = slots::alloc_range(count).expect("slots");
-    let room = Room::new(slots_first, ROOM, 1).expect("room for a channel");
-    let mut buffer = vec![0; WORDS];
-    let opened = room.open(0, disk, &mut buffer).expect("open a channel");
-    let mut connection = opened.connect(Window::NONE, Stash::none());
-    let mut words = vec![0; WORDS];
-    let on_disk = connection.adopt(Give::copy(disk), &mut words);
-    let on_disk = on_disk.expect("adopt the disk");
+    with_channel(disk, |connection, on_disk, words| {
+        let data = blocks(seed, max as usize);
+        for _ in 0..3 {
+            let mut client = block_device::Client(connection.object(on_disk));
+            let started = client.start_write(words, |mut params, _| {
+                params.set_first(first);
+                params.set_data(&data);
+            });
+            started.map(drop).expect("start a write");
+        }
+    });
+}
 
-    let data = blocks(seed, max as usize);
-    for _ in 0..3 {
-        let mut client = block_device::Client(connection.object(&on_disk));
-        let started = client.start_write(&mut words, |mut params, _| {
-            params.set_first(first);
-            params.set_data(&data);
-        });
-        started.map(drop).expect("start a write");
-    }
-    drop(connection);
-    drop(room);
-    slots::free_range(slots_first, count);
+/// Write `byte` all over what a store looks at first before it takes a disk for
+/// blank, on the first disk of `manager`'s. It looks at the end as well, where
+/// zeros are as long as there is no store.
+pub fn fill(manager: &Manager, byte: u8) {
+    const BLOCKS: u64 = (1 << 20) / BLOCK as u64;
+
+    let disk = manager.disk(0).expect("the disk");
+    let data = [byte; 8 * BLOCK];
+    with_channel(disk.number(), |connection, on_disk, words| {
+        for first in (0..BLOCKS).step_by(8) {
+            write(connection.object(on_disk), words, first, &data).expect("write");
+        }
+        flush(connection.object(on_disk), words);
+    });
+}
+
+/// Whether what `fill` writes to is all `byte`.
+pub fn is_filled(manager: &Manager, byte: u8) -> bool {
+    let disk = manager.disk(0).expect("the disk");
+    with_channel(disk.number(), |connection, on_disk, words| {
+        (0..256).all(|block| {
+            let found = read(connection.object(on_disk), words, block * 8, 8);
+            found.expect("read").iter().all(|&found| found == byte)
+        })
+    })
 }

@@ -17,6 +17,7 @@ sap-process = { path = "../../lib/process" }
 sap-ring = { path = "../../lib/ring" }
 sap-rpc = { path = "../../lib/rpc" }
 sap-rt = { path = "../../lib/rt" }
+sap-volume = { path = "../../lib/volume" }
 
 [build-dependencies]
 sap-bindings = { path = "../../../tools/bindings" }

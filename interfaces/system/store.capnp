@@ -24,7 +24,13 @@
 # kernel's calls, and 8000 on a channel, which any capability to the store
 # opens. A program with the first only can't read one that needs the second.
 #
-# TODO: in memory only, and gone with the store. On disk (M9).
+# A store keeps this in memory, where it goes with the store, or on a disk. What
+# is on the disk is always as it was at one moment, for all accounts together: if
+# the store or the power fails, they are as of the last time the store saved.
+# That is when somebody asks (`save`), and about once a second while there are
+# calls.
+#
+# TODO: save soon after the last call as well, once programs can wait for a time.
 # TODO: longer values (in parts, and mapped, not copied); subscribing; writing
 # several refs at once; taking back one capability given out.
 
@@ -42,6 +48,11 @@ interface Ref {
   # The same ref, without `write`. Capabilities in its value are given as
   # they were saved.
   readOnly @2 () -> (ref :Ref);
+
+  # Return once everything written to the store so far, by anybody, is saved.
+  # `isLasting` says whether that is on a disk: a store in memory has nothing to
+  # do. If it fails, everything is still there, but may be lost with the store.
+  save @3 () -> (isLasting :Bool);
 }
 
 interface StorageAccount {
@@ -65,6 +76,9 @@ interface StorageAccount {
   # isn't linked yet, so whoever uses an account does this between changes, and
   # whoever started a program with it, once the program has ended.
   collect @4 () -> ();
+
+  # As a ref's.
+  save @5 () -> (isLasting :Bool);
 }
 
 # For whoever made an account, not whoever uses it.

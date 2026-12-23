@@ -22,7 +22,7 @@ pub use echo::{check_echo_service, check_word_echo};
 pub use hostile::{Random, check_hostile};
 pub use measure::{measure_calls, measure_transfer, microseconds, time};
 pub use messages::check_messages;
-pub use opened::check_opened;
+pub use opened::{check_opened, wait_until_used, with_channel};
 
 use sap_channel::{Capabilities, Channel, End, MAX_CAPABILITIES, SLOT_BITS, signal};
 use sap_loader::{self as loader, Give, LAUNCH, Launch, Parent, Slots};

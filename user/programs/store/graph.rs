@@ -6,11 +6,15 @@
 //!
 //! `collect` and `end` take no memory, so they work when there is none left; for
 //! the others, there has to be some (`memory`).
+//!
+//! The graph notes which refs and accounts changed, for `saved` to write to a
+//! disk. How they look there is in `records`.
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use core::mem;
 
 use sap_interfaces::store_capnp::{ACCOUNT_COST, REF_COST};
+use sap_volume::Changes;
 
 use crate::object::Object;
 use crate::value::Value;
@@ -32,37 +36,45 @@ pub enum Error {
     LimitTooHigh,
     /// More than `MAX_DEPTH` accounts above one.
     TooDeep,
+    /// It has to be saved, but the disk fails.
+    Unsaved,
 }
 
-struct Ref {
-    account: u64,
-    value: Option<Value>,
+pub struct Ref {
+    pub account: u64,
+    pub value: Option<Value>,
     /// While `collect` runs: whether it found this one, and the one it found
     /// before, if it hasn't looked through that yet.
     is_reached: bool,
     before: Option<u64>,
 }
 
-struct Account {
+pub struct Account {
     /// The account that made it and pays for it; none for the top one.
-    parent: Option<u64>,
-    root: u64,
+    pub parent: Option<u64>,
+    pub root: u64,
     /// Its refs, the root among them, and the accounts it made.
     refs: BTreeSet<u64>,
     children: BTreeSet<u64>,
     used: u64,
-    limit: u64,
+    pub limit: u64,
     /// As a ref's.
     is_reached: bool,
 }
 
 /// Every ref and account, by number.
 pub struct Graph {
-    refs: BTreeMap<u64, Ref>,
-    accounts: BTreeMap<u64, Account>,
-    /// The number of the next ref or account.
-    next: u64,
+    pub refs: BTreeMap<u64, Ref>,
+    pub accounts: BTreeMap<u64, Account>,
+    /// The number of the next ref or account, and the first that it can't be yet:
+    /// a store that starts again on a disk goes on from there, so that no number
+    /// is used twice, whatever wasn't saved.
+    pub next: u64,
+    pub end_of_numbers: u64,
     top: u64,
+    /// The numbers of those that were made, changed or freed since the last time
+    /// the graph was saved.
+    pub changes: Changes,
 }
 
 impl Graph {
@@ -72,10 +84,24 @@ impl Graph {
             refs: BTreeMap::new(),
             accounts: BTreeMap::new(),
             next: 1,
+            end_of_numbers: u64::MAX,
             top: 0,
+            changes: Changes::new(),
         };
         graph.top = graph.add_account(None, limit);
         graph
+    }
+
+    /// With nothing at all, for what was saved, whose top account is `top`.
+    pub fn empty(top: u64, next: u64) -> Self {
+        Graph {
+            refs: BTreeMap::new(),
+            accounts: BTreeMap::new(),
+            next,
+            end_of_numbers: next,
+            top,
+            changes: Changes::new(),
+        }
     }
 
     pub fn top(&self) -> u64 {
@@ -88,40 +114,54 @@ impl Graph {
         number
     }
 
+    /// Whether there are numbers for one more ref, or account with its root.
+    fn check_numbers(&self) -> Result<(), Error> {
+        let are_left = self.end_of_numbers - self.next >= 2;
+        are_left.then_some(()).ok_or(Error::Unsaved)
+    }
+
+    /// Make a new account, with its root.
     fn add_account(&mut self, parent: Option<u64>, limit: u64) -> u64 {
         let account = self.number();
         let root = self.number();
-        self.accounts.insert(
-            account,
-            Account {
-                parent,
-                root,
-                refs: BTreeSet::new(),
-                children: BTreeSet::new(),
-                used: 0,
-                limit,
-                is_reached: false,
-            },
-        );
-        self.add_ref(account, root);
+        self.put_account(account, parent, root, limit);
+        self.put_ref(root, account, None);
+        self.changes.add(account);
+        self.changes.add(root);
         account
     }
 
-    fn add_ref(&mut self, account: u64, number: u64) {
-        self.refs.insert(
-            number,
-            Ref {
-                account,
-                value: None,
-                is_reached: false,
-                before: None,
-            },
-        );
+    /// Have the account `number`, without its root, and with nothing in it.
+    pub fn put_account(&mut self, number: u64, parent: Option<u64>, root: u64, limit: u64) {
+        let account = Account {
+            parent,
+            root,
+            refs: BTreeSet::new(),
+            children: BTreeSet::new(),
+            used: 0,
+            limit,
+            is_reached: false,
+        };
+        self.accounts.insert(number, account);
+        if let Some(parent) = parent {
+            self.account_mut(parent).children.insert(number);
+        }
+    }
+
+    /// Have the ref `number`, of `account`'s, which is there.
+    pub fn put_ref(&mut self, number: u64, account: u64, value: Option<Value>) {
+        let holder = Ref {
+            account,
+            value,
+            is_reached: false,
+            before: None,
+        };
+        self.refs.insert(number, holder);
         self.account_mut(account).refs.insert(number);
     }
 
     /// An account that is there, as those are that a ref or an account names.
-    fn account_mut(&mut self, account: u64) -> &mut Account {
+    pub fn account_mut(&mut self, account: u64) -> &mut Account {
         self.accounts.get_mut(&account).expect("store: an account")
     }
 
@@ -146,7 +186,7 @@ impl Graph {
 
     /// Count `bytes` more on `account` and those above it, if all of them may
     /// use that.
-    fn charge(&mut self, account: u64, bytes: u64) -> Result<(), Error> {
+    pub fn charge(&mut self, account: u64, bytes: u64) -> Result<(), Error> {
         let mut next = Some(account);
         while let Some(number) = next {
             let account = self.account(number)?;
@@ -188,9 +228,11 @@ impl Graph {
 
     /// A new ref of `account`'s.
     pub fn create(&mut self, account: u64) -> Result<u64, Error> {
+        self.check_numbers()?;
         self.charge(account, REF_COST)?;
         let number = self.number();
-        self.add_ref(account, number);
+        self.put_ref(number, account, None);
+        self.changes.add(number);
         Ok(number)
     }
 
@@ -209,10 +251,9 @@ impl Graph {
             return Err(Error::TooDeep);
         }
 
+        self.check_numbers()?;
         self.charge(parent, ACCOUNT_COST)?;
-        let child = self.add_account(Some(parent), limit);
-        self.account_mut(parent).children.insert(child);
-        Ok(child)
+        Ok(self.add_account(Some(parent), limit))
     }
 
     /// The value of a ref, if it was ever written.
@@ -235,6 +276,7 @@ impl Graph {
 
         let holder = self.refs.get_mut(&number).ok_or(Error::Gone)?;
         holder.value = Some(value);
+        self.changes.add(number);
         Ok(())
     }
 
@@ -254,6 +296,7 @@ impl Graph {
             if !is_reached {
                 freed += REF_COST + holder.value.as_ref().map_or(0, Value::cost);
                 self.refs.remove(number);
+                self.changes.add(*number);
             }
             is_reached
         });
@@ -330,8 +373,10 @@ impl Graph {
             let above = ending.parent;
             for number in mem::take(&mut ending.refs) {
                 self.refs.remove(&number);
+                self.changes.add(number);
             }
             self.accounts.remove(&next);
+            self.changes.add(next);
             match above {
                 Some(above) if next != account => next = above,
                 _ => return Ok(()),

@@ -132,7 +132,8 @@ impl launcher::Server for Service {
     ) -> Result<(), Exception> {
         let program = name(params.get_program())?;
         let name = name(params.get_name())?;
-        self.entries.add(name, program, params.get_storage())
+        self.entries.add(name, program, params.get_storage())?;
+        self.entries.save()
     }
 
     fn run(
@@ -148,6 +149,7 @@ impl launcher::Server for Service {
             .run(&entry.name, &entry.program, entry.account.number());
         // What it made and didn't keep, however it ended.
         self.entries.collect(&entry)?;
+        self.entries.save()?;
 
         let mut end = results.init_end();
         match ended? {
@@ -165,7 +167,8 @@ impl launcher::Server for Service {
         _: methods::remove_results::Builder,
         _: &mut Gives,
     ) -> Result<(), Exception> {
-        self.entries.remove(name(params.get_name())?)
+        self.entries.remove(name(params.get_name())?)?;
+        self.entries.save()
     }
 
     fn usage(
