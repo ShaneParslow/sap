@@ -95,9 +95,9 @@ else
   "$xfel" exec 0x40000000
 fi
 
-# Until the kernel halts or panics, or the watchdog's 16 s are up.
+# Until the kernel halts or panics itself, or the watchdog's 16 s are up.
 for _ in $(seq 160); do
-  grep -q "halted by user\|panic" "$log" && break
+  grep -q "halted by user\|\[error\] panic" "$log" && break
   sleep 0.1
 done
 sleep 0.2
