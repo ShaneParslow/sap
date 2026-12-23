@@ -23,11 +23,11 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use capnp::message::{Reader, ReaderOptions, SegmentArray};
-use sap_interfaces::component_capnp::manifest;
+use sap_interfaces::component_capnp::{NO_IMPORT, manifest};
 use sap_interfaces::resolver_capnp::catalog_entry;
 
 use crate::catalog::{self, manifest_of};
-use crate::plan::Planned;
+use crate::plan::{Planned, Route};
 use crate::{Refused, Status, refused, text};
 
 /// The bits of a pointer that say its kind, and the kinds.
@@ -43,7 +43,7 @@ const LIST_LENGTH_SHIFT: u32 = 35;
 /// The bootstrap message of `planned`: its settings, with every import field
 /// set to the import's index and every program-hash field to that program's
 /// hash. Its imports are the routes the resolver gives it, in the manifest's
-/// order.
+/// order, without those that are none.
 pub fn build(planned: &Planned, programs: &[catalog_entry::Reader]) -> Result<Vec<u8>, Refused> {
     let manifest = manifest_of(planned.program);
     let size = StructSize {
@@ -62,7 +62,7 @@ pub fn build(planned: &Planned, programs: &[catalog_entry::Reader]) -> Result<Ve
     };
     message[0] = ((size.data as u64) << 32) | ((size.pointers as u64) << 48);
 
-    set_imports(&mut message, manifest, &size).map_err(bad)?;
+    set_imports(&mut message, manifest, &planned.routes, &size).map_err(bad)?;
 
     // Program hashes, after everything else.
     let hashes = manifest
@@ -173,17 +173,24 @@ fn retarget(pointer: u64, by: usize) -> u64 {
     (pointer & !0xffff_ffff) | low | (pointer & KIND)
 }
 
-/// Set each import field `manifest` declares to the import's index, in the
-/// data section of `message`. Or why it can't be.
+/// Set each import field `manifest` declares to the import's index among those of
+/// `routes` that aren't none, in the data section of `message`. Or why it can't
+/// be.
 fn set_imports(
     message: &mut [u64],
     manifest: manifest::Reader,
+    routes: &[Route],
     size: &StructSize,
 ) -> Result<(), &'static str> {
     let imports = manifest
         .get_imports()
         .map_err(|_| "with a malformed manifest")?;
-    for (index, import) in imports.iter().enumerate() {
+    let mut next = 0..;
+    for (import, route) in imports.iter().zip(routes) {
+        let index = match route {
+            Route::None => NO_IMPORT,
+            _ => next.next().expect("a number for each"),
+        };
         // Two 32-bit fields to a word.
         let offset = import.get_offset() as usize;
         if offset / 2 >= size.data {
@@ -191,7 +198,7 @@ fn set_imports(
         }
         let word = &mut message[1 + offset / 2];
         let shift = 32 * (offset % 2);
-        *word = (*word & !(0xffff_ffff << shift)) | ((index as u64) << shift);
+        *word = (*word & !(0xffff_ffff << shift)) | (u64::from(index) << shift);
     }
     Ok(())
 }

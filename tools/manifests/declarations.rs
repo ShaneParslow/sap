@@ -12,7 +12,7 @@ use crate::component_capnp::{declared_export, limits, manifest};
 use crate::flat;
 
 /// The annotations of `component.capnp`, by name.
-const ANNOTATIONS: [&str; 8] = [
+const ANNOTATIONS: [&str; 9] = [
     "program",
     "exports",
     "defaultLimits",
@@ -20,6 +20,7 @@ const ANNOTATIONS: [&str; 8] = [
     "serves",
     "held",
     "argument",
+    "optional",
     "programHash",
 ];
 
@@ -195,7 +196,12 @@ fn write_fields(
             continue;
         };
         let kind = slot.get_type().unwrap().which().unwrap();
-        for (annotation, value) in schemas.declarations(field.get_annotations().unwrap()) {
+        let declarations = schemas.declarations(field.get_annotations().unwrap());
+        let is_optional = declarations.iter().any(|(name, _)| *name == "optional");
+        for (annotation, value) in declarations {
+            if annotation == "optional" {
+                continue;
+            }
             if annotation == "programHash" {
                 let is_data = matches!(kind, type_::Data(()));
                 assert!(is_data, "{display}.{name}: a program hash is Data");
@@ -203,16 +209,27 @@ fn write_fields(
             } else {
                 let is_index = matches!(kind, type_::Uint32(()));
                 assert!(is_index, "{display}.{name}: an import is a UInt32");
-                imports.push((name, slot.get_offset(), annotation, text(value)));
+                imports.push((
+                    name,
+                    slot.get_offset(),
+                    annotation,
+                    text(value),
+                    is_optional,
+                ));
             }
         }
     }
 
     let mut list = manifest.reborrow().init_imports(imports.len() as u32);
-    for (i, (name, offset, annotation, value)) in imports.iter().enumerate() {
+    for (i, (name, offset, annotation, value, is_optional)) in imports.iter().enumerate() {
         let mut out = list.reborrow().get(i as u32);
         out.set_field(*name);
         out.set_offset(*offset);
+        assert!(
+            !is_optional || *annotation == "argument",
+            "{display}.{name}: only an argument is optional"
+        );
+        out.set_is_optional(*is_optional);
         match *annotation {
             "interface" => out.set_interface(schemas.interface(value)),
             "serves" => out.set_serves(value.as_str()),

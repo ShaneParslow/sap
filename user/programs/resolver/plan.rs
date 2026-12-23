@@ -9,7 +9,8 @@
 //!
 //! An argument is one particular capability that whoever starts the component
 //! means, so only the request can say what it is: one it leaves out is an
-//! error, even if something serves its interface.
+//! error, even if something serves its interface, unless the program can do
+//! without.
 
 use alloc::format;
 use alloc::string::String;
@@ -96,6 +97,8 @@ pub enum Route {
     Held(String),
     /// The Supervisor interface.
     Supervisor,
+    /// Nothing: an argument that the request leaves out.
+    None,
 }
 
 /// Refuse a request because `what` in it can't be read.
@@ -203,12 +206,15 @@ fn bind_imports<'a>(
                 None => bind_interface(planned, programs, index, field, interface)?,
             },
 
-            import::Argument(interface) => bind_by_hand(planned, index, field, interface)
-                .ok_or_else(|| {
+            import::Argument(interface) => match bind_by_hand(planned, index, field, interface) {
+                Some(route) => route,
+                None if import.get_is_optional() => Route::None,
+                None => {
                     let name = &planned[index].name;
                     let why = format!("{name}.{field}: an argument the request doesn't give");
-                    refused(Status::BadRequest, why)
-                })?,
+                    return Err(refused(Status::BadRequest, why));
+                }
+            },
 
             import::Serves(export) => {
                 let export = text(export).ok_or_else(|| malformed("an export"))?;

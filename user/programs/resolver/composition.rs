@@ -102,8 +102,10 @@ fn describe(
         entry.set_takes_channels(export.get_takes_channels());
     }
 
-    let mut imports = component.init_imports(this.routes.len() as u32);
-    for (i, route) in this.routes.iter().enumerate() {
+    let routes = this.routes.iter();
+    let routes = routes.filter(|route| !matches!(route, Route::None));
+    let mut imports = component.init_imports(routes.clone().count() as u32);
+    for (i, route) in routes.enumerate() {
         let entry = imports.reborrow().get(i as u32);
         describe_route(entry, route, planned);
     }
@@ -137,6 +139,7 @@ fn describe_route(mut entry: route::Builder, route: &Route, planned: &[Planned])
         Route::Passed(index) => entry.set_passed(*index),
         Route::Held(name) => entry.init_held().set_name(name.as_str()),
         Route::Supervisor => entry.set_supervisor(()),
+        Route::None => unreachable!("not an import"),
     }
 }
 

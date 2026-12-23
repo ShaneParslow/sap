@@ -32,8 +32,11 @@ annotation held(field) :Text;
 # an argument: the particular capability whoever starts the program means,
 # which serves this interface ("" for unchecked). The resolver never picks
 # one itself: a request that doesn't give it is refused.
-# TODO: arguments that may be left out.
 annotation argument(field) :Text;
+
+# Beside `argument`: a request may leave it out. The field is then `noImport`.
+annotation optional(field) :Void;
+const noImport :UInt32 = 0xffffffff;
 
 # On a `Data` field, a setting: the hash of the program with this name,
 # which the resolver fills in from the programs it knows.
@@ -124,4 +127,6 @@ struct Import {
     # An argument, by its interface's type id; 0 for unchecked.
     argument @5 :UInt64;
   }
+  # Whether a request may leave the argument out.
+  isOptional @6 :Bool;
 }
