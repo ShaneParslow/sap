@@ -1,6 +1,8 @@
 //! Timers: that one signals at its deadline, once and not before; that many
 //! signal in the order they are due; and what taking capabilities away does.
 
+use core::ops::Range;
+
 use sap_rt::abi::root_task::BootInfo;
 use sap_rt::abi::{error, object, rights};
 use sap_rt::{notification, println, sys, tcb, timer};
@@ -175,49 +177,37 @@ pub fn many(info: &BootInfo) {
         ok("delete the badge", slot(badged).delete());
     }
 
-    // Deadlines spread over 40 ms from a moment that leaves time to arm them;
-    // groups of 16 are equal, others a unit apart.
-    let millisecond = info.timer_hz / 1000;
-    let start = sys::time() + time_to_arm(info);
-    let mut deadlines = [None; TIMERS];
-    let mut random: u64 = 0x5a9;
-    for (i, deadline) in deadlines.iter_mut().enumerate() {
-        random = random
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1);
-        let apart = (random >> 33) % (40 * millisecond);
-        let due = match i % 4 {
-            0 => start + (i as u64 / 64) * 10 * millisecond,
-            1 => start + 5 * millisecond + i as u64,
-            _ => start + apart,
-        };
-        *deadline = Some(due);
-    }
+    // Every fifth is armed twice, and every seventh taken back.
+    let all = timers..timers + TIMERS;
+    let signalling = notifications..notifications + NOTIFICATIONS;
+    let (start, (deadlines, took)) = arm_in_time(info, all, signalling, |start| {
+        let mut deadlines = spread::<TIMERS>(info, start).map(Some);
+        let arming = sys::time();
+        for (i, deadline) in deadlines.iter().enumerate() {
+            let first = if i % 5 == 0 {
+                u64::MAX
+            } else {
+                deadline.unwrap()
+            };
+            ok("arm", timer::arm(timers + i, first));
+        }
+        let took = sys::time() - arming;
 
-    let arming = sys::time();
-    for (i, deadline) in deadlines.iter().enumerate() {
-        let first = if i % 5 == 0 {
-            u64::MAX
-        } else {
-            deadline.unwrap()
-        };
-        ok("arm", timer::arm(timers + i, first));
-    }
-    let armed = sys::time();
-    for (i, deadline) in deadlines.iter_mut().enumerate() {
-        if i % 5 == 0 {
-            ok("arm again", timer::arm(timers + i, deadline.unwrap()));
+        for (i, deadline) in deadlines.iter_mut().enumerate() {
+            if i % 5 == 0 {
+                ok("arm again", timer::arm(timers + i, deadline.unwrap()));
+            }
+            if i % 7 == 0 {
+                ok("disarm", timer::disarm(timers + i));
+                *deadline = None;
+            }
         }
-        if i % 7 == 0 {
-            ok("disarm", timer::disarm(timers + i));
-            *deadline = None;
-        }
-    }
-    assert!(sys::time() < start, "arming took too long");
+        (deadlines, took)
+    });
 
     // Watch them signal.
     let mut signalled = [false; TIMERS];
-    let end = start + 100 * millisecond;
+    let end = start + info.timer_hz / 10;
     while sys::time() < end {
         for n in 0..NOTIFICATIONS {
             let bits = ok("poll", notification::poll(notifications + n)).unwrap_or(0);
@@ -240,13 +230,30 @@ pub fn many(info: &BootInfo) {
     }
 
     in_order(info, timers, notifications);
-    let each = micros(info, (armed - arming) * 10 / TIMERS as u64);
+    let each = micros(info, took * 10 / TIMERS as u64);
     ok("revoke", slot(parent).revoke());
     println!(
         "{TIMERS} timers signal once each, in order; arming one takes {}.{} us",
         each / 10,
         each % 10
     );
+}
+
+/// Deadlines spread over 40 ms from `start`: groups of 16 are equal, others a unit
+/// apart.
+fn spread<const TIMERS: usize>(info: &BootInfo, start: u64) -> [u64; TIMERS] {
+    let millisecond = info.timer_hz / 1000;
+    let mut random: u64 = 0x5a9;
+    core::array::from_fn(|i| {
+        random = random
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        match i % 4 {
+            0 => start + (i as u64 / 64) * 10 * millisecond,
+            1 => start + 5 * millisecond + i as u64,
+            _ => start + (random >> 33) % (40 * millisecond),
+        }
+    })
 }
 
 /// Take turns with another thread of the same priority while timers keep
@@ -297,13 +304,14 @@ extern "C" fn spinner(_: usize, _: usize, _: usize) -> ! {
 fn in_order(info: &BootInfo, timers: usize, own: usize) {
     const COUNT: usize = 64;
     let gap = info.timer_hz / 20_000;
-    let start = sys::time() + time_to_arm(info);
     // Each number below 64 once: 37 has no divisor in common with it.
     let place = |i: usize| i * 37 % COUNT;
-    for i in 0..COUNT {
-        let deadline = start + place(i) as u64 * gap;
-        ok("arm", timer::arm(timers + i, deadline));
-    }
+    arm_in_time(info, timers..timers + COUNT, own..own + 1, |start| {
+        for i in 0..COUNT {
+            let deadline = start + place(i) as u64 * gap;
+            ok("arm", timer::arm(timers + i, deadline));
+        }
+    });
 
     let mut arrived = 0;
     while arrived < COUNT {
@@ -321,8 +329,35 @@ fn in_order(info: &BootInfo, timers: usize, own: usize) {
     }
 }
 
-/// Longer than arming the timers of a test takes: the audit, if it runs, looks
-/// at every timer after each call.
+/// Have `arm` arm `timers`, with deadlines from the time it gets on, and return
+/// that time and what `arm` did. If arming them took until then, which it can on a
+/// busy machine under the emulator, start again with a later one: disarm them, and
+/// forget what they signalled to `notifications`.
+fn arm_in_time<T>(
+    info: &BootInfo,
+    timers: Range<usize>,
+    notifications: Range<usize>,
+    mut arm: impl FnMut(u64) -> T,
+) -> (u64, T) {
+    for times in [1, 4, 16, 64] {
+        let start = sys::time() + times * time_to_arm(info);
+        let armed = arm(start);
+        if sys::time() < start {
+            return (start, armed);
+        }
+
+        for timer in timers.clone() {
+            ok("disarm", timer::disarm(timer));
+        }
+        for notification in notifications.clone() {
+            ok("forget", notification::poll(notification));
+        }
+    }
+    panic!("arming takes too long");
+}
+
+/// Longer than arming the timers of a test normally takes: the audit, if it runs,
+/// looks at every timer after each call.
 fn time_to_arm(info: &BootInfo) -> u64 {
     if AUDIT {
         2 * info.timer_hz
