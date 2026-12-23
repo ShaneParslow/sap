@@ -145,9 +145,9 @@ impl Supervisor {
 
     /// Handle a message from instance `index` on its parent capability, with
     /// `caps` capabilities in the receive window: a question about a client of
-    /// its exports or about a capability, a request about a channel, its exit,
-    /// or a fault. The last two end the instance, or restart it if it failed
-    /// and its component says so.
+    /// its exports or about a capability, a request about a channel or for its
+    /// notification, its exit, or a fault. The last two end the instance, or
+    /// restart it if it failed and its component says so.
     pub fn serve_parent(
         &mut self,
         index: usize,
@@ -164,6 +164,7 @@ impl Supervisor {
             parent::ACCEPT_CHANNEL => return self.accept_channel(index, first),
             parent::CLOSE_CHANNEL => return self.close_channel(index, first),
             parent::INTERFACE => return self.own_interface(caps),
+            parent::NOTIFICATION => return self.give_notification(index),
 
             parent::EXIT => {
                 if first == 0 {

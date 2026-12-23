@@ -45,6 +45,7 @@ mod components {
 }
 
 use alloc::vec;
+use core::mem::ManuallyDrop;
 
 use capnp::message::{Reader, ReaderOptions, SegmentArray};
 use components::store_capnp::store_bootstrap;
@@ -128,19 +129,17 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let mut service = Service::new(limit);
     if let Some(devices) = devices {
         let may_make = bootstrap.get_make_volume();
-        let find = || Saved::open(devices, may_make, limit, startup.timer_hz);
+        let timer = acceptor.timer().expect("store: a timer");
+        // Its own as long as the store runs.
+        let timer = ManuallyDrop::new(timer).number();
+        let find = || Saved::open(devices, may_make, limit, timer, startup.timer_hz);
         if let Err(why) = service.open(find) {
             println!("store: {why:?}");
             sap_rt::exit(1)
         }
     }
 
-    let error = listener.run(
-        &mut channels,
-        &mut acceptor,
-        &mut answer,
-        |request, answer| serve::serve(&mut service, request, answer),
-    );
+    let error = listener.run_timed(&mut channels, &mut acceptor, &mut answer, &mut service);
     panic!("store: receive: {error:?}");
 }
 

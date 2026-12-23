@@ -97,6 +97,13 @@ pub mod parent {
     /// it is one the parent serves; or its label is `NOT_MINE`.
     pub const INTERFACE: usize = 0x105;
     pub const NOT_MINE: usize = 1;
+    /// A call for the notification that all channels to the process's exports
+    /// signal, to signal it too, for example by a timer: a thread that waits for
+    /// calls can wait for only one notification besides. The reply's label is 0,
+    /// and with it comes the capability; or its label is `NO_NOTIFICATION`, if the
+    /// process has no exports.
+    pub const NOTIFICATION: usize = 0x107;
+    pub const NO_NOTIFICATION: usize = 1;
     /// The longest name a `CLIENT` reply carries.
     pub const MAX_NAME: usize = 64;
     /// Clients' badges on a supervisor's exports start here; a server

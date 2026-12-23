@@ -11,7 +11,9 @@ use sap_interfaces::store_capnp::{
     ref_ as ref_methods, storage_account as account_methods, storage_control as control_methods,
 };
 use sap_process::parent;
-use sap_rpc::{Answer, Answered, Exception, Field, Gives, Kind, MAX_CAPABILITIES, Request, Sent};
+use sap_rpc::{
+    Answer, Answered, Exception, Field, Gives, Kind, MAX_CAPABILITIES, Request, Sent, Serve,
+};
 use sap_rt::channels::MAX_ANSWER;
 
 use crate::graph::{Error, Graph};
@@ -20,37 +22,7 @@ use crate::object::Object;
 use crate::saved::{NoStore, Saved};
 use crate::value::{self, Link, Value};
 
-/// Answer `request`, a call on the store or one of its objects.
-pub fn serve(service: &mut Service, request: &Request, answer: Answer) -> Answered {
-    service.keep_reserve();
-    // The clients of the export have badges of the supervisor's, and so do the
-    // capabilities to channels, which are to nothing.
-    let object = match request.badge {
-        parent::CONNECTION_BADGES.. => None,
-        parent::ROUTE_BADGES.. => Some(Object::Account(service.graph.top())),
-        badge => Object::from_badge(badge),
-    };
-    let answered = match object {
-        Some(object @ (Object::Ref(number) | Object::ReadOnlyRef(number))) => {
-            let mut server = RefServer {
-                service,
-                number,
-                is_writable: matches!(object, Object::Ref(_)),
-            };
-            ref_::serve(&mut server, request, answer)
-        }
-        Some(Object::Account(number)) => {
-            storage_account::serve(&mut AccountServer { service, number }, request, answer)
-        }
-        Some(Object::Control(number)) => {
-            storage_control::serve(&mut ControlServer { service, number }, request, answer)
-        }
-        None => answer.exception(&Exception::failed("not an object of the store's")),
-    };
-    service.save_if_due();
-    answered
-}
-
+/// The store, as `Listener::run_timed` serves it.
 pub struct Service {
     graph: Graph,
     /// Where the graph is saved; none if it is only in memory.
@@ -84,6 +56,42 @@ impl Service {
         Ok(())
     }
 
+    /// Answer a call on the object that its badge says (`object`).
+    fn answer(&mut self, request: &Request, answer: Answer) -> Answered {
+        // The clients of the export have badges of the supervisor's, and so do the
+        // capabilities to channels, which are to nothing.
+        let object = match request.badge {
+            parent::CONNECTION_BADGES.. => None,
+            parent::ROUTE_BADGES.. => Some(Object::Account(self.graph.top())),
+            badge => Object::from_badge(badge),
+        };
+        match object {
+            Some(object @ (Object::Ref(number) | Object::ReadOnlyRef(number))) => {
+                let mut server = RefServer {
+                    service: self,
+                    number,
+                    is_writable: matches!(object, Object::Ref(_)),
+                };
+                ref_::serve(&mut server, request, answer)
+            }
+            Some(Object::Account(number)) => {
+                let mut server = AccountServer {
+                    service: self,
+                    number,
+                };
+                storage_account::serve(&mut server, request, answer)
+            }
+            Some(Object::Control(number)) => {
+                let mut server = ControlServer {
+                    service: self,
+                    number,
+                };
+                storage_control::serve(&mut server, request, answer)
+            }
+            None => answer.exception(&Exception::failed("not an object of the store's")),
+        }
+    }
+
     /// Have the memory that a call and saving may need, as far as there is any.
     fn keep_reserve(&mut self) {
         let saved = self.saved.as_ref();
@@ -109,13 +117,28 @@ impl Service {
         Ok(true)
     }
 
+    /// Save everything if it is to be on a disk and it is time to.
     fn save_if_due(&mut self) {
-        if let Some(saved) = &mut self.saved
-            && saved.is_due(&self.graph)
-            && self.memory.use_reserve_to_save()
-        {
-            saved.save_or_say(&mut self.graph);
+        if let Some(saved) = &mut self.saved {
+            let memory = &mut self.memory;
+            saved.save_if_due(&mut self.graph, || memory.use_reserve_to_save());
         }
+    }
+}
+
+impl Serve for Service {
+    /// Answer a call on the store or one of its objects.
+    fn call(&mut self, request: &Request, answer: Answer) -> Answered {
+        self.keep_reserve();
+        let answered = self.answer(request, answer);
+        self.save_if_due();
+        answered
+    }
+
+    /// There may be something to save since the last call.
+    fn timer(&mut self) {
+        self.keep_reserve();
+        self.save_if_due();
     }
 }
 

@@ -5,6 +5,7 @@
 //! the volume's own words: from which number new objects get theirs, and which
 //! account is the top one.
 
+use sap_rt::timer::Alarm;
 use sap_rt::{println, sys};
 use sap_volume::{EXTRA_WORDS, Error, Volume, is_blank};
 
@@ -12,9 +13,10 @@ use crate::disk::{self, Channel, Device};
 use crate::graph::Graph;
 use crate::records;
 
-/// How often to save, at most, unless asked to: ticks of the time counter are
-/// `timer_hz / SAVES_PER_SECOND`.
-const SAVES_PER_SECOND: u64 = 1;
+/// How often to save, at most, unless asked to, in seconds; and how long to wait
+/// at most after it failed, which is longer each time.
+const INTERVAL: u64 = 1;
+const LONGEST_INTERVAL: u64 = 64;
 
 /// How many numbers new objects can get until the next time the graph is saved, and
 /// with how few left it is saved to have more.
@@ -49,19 +51,24 @@ pub struct Saved {
     channel: Channel,
     volume: Volume,
     /// When it was last saved, or that was last tried, since the store started;
-    /// and how long to wait after that, in ticks.
+    /// and how many times that has failed since it last worked.
     last: Option<u64>,
-    interval: u64,
+    failed: u32,
+    /// What tells the store that it is time to save, by the server's timer.
+    alarm: Alarm,
+    timer_hz: u64,
 }
 
 impl Saved {
     /// Find the volume among the disks of the device manager at `devices`, or make
     /// one on a blank disk if `may_make`; and the graph in it, whose accounts may
-    /// use `limit` bytes together.
+    /// use `limit` bytes together. It is saved by itself by the server's timer, at
+    /// `timer`.
     pub fn open(
         devices: usize,
         may_make: bool,
         limit: u64,
+        timer: usize,
         timer_hz: u64,
     ) -> Result<(Self, Graph), NoStore> {
         let mut channel = Channel::new();
@@ -80,7 +87,7 @@ impl Saved {
                         "the volume on disk {number}, saved {} time(s)",
                         volume.commit_number()
                     );
-                    let mut saved = Saved::new(device, channel, volume, timer_hz);
+                    let mut saved = Saved::new(device, channel, volume, timer, timer_hz);
                     let graph = saved.read(limit).map_err(NoStore::Volume)?;
                     return Ok((saved, graph));
                 }
@@ -111,16 +118,18 @@ impl Saved {
         let limit = limit.min(volume.capacity() / PART);
         let mut graph = Graph::new(limit);
         graph.end_of_numbers = graph.next;
-        Ok((Saved::new(device, channel, volume, timer_hz), graph))
+        Ok((Saved::new(device, channel, volume, timer, timer_hz), graph))
     }
 
-    fn new(device: Device, channel: Channel, volume: Volume, timer_hz: u64) -> Self {
+    fn new(device: Device, channel: Channel, volume: Volume, timer: usize, timer_hz: u64) -> Self {
         Saved {
             device,
             channel,
             volume,
             last: None,
-            interval: timer_hz / SAVES_PER_SECOND,
+            failed: 0,
+            alarm: Alarm::new(timer),
+            timer_hz,
         }
     }
 
@@ -158,7 +167,11 @@ impl Saved {
 
     /// Save the graph: what is on the disk is then what it is now.
     pub fn save(&mut self, graph: &mut Graph) -> Result<(), Error> {
-        self.last = Some(sys::time());
+        let done = self.commit(graph);
+        self.tried(done)
+    }
+
+    fn commit(&mut self, graph: &mut Graph) -> Result<(), Error> {
         let mut extra = [0; EXTRA_WORDS];
         extra[0] = graph.next + NUMBERS;
         extra[1] = graph.top();
@@ -185,20 +198,50 @@ impl Saved {
         Ok(())
     }
 
-    /// Whether it is time to save the graph. It is when the store has started: new
-    /// objects need numbers that none had before, saved or not.
-    pub fn is_due(&self, graph: &Graph) -> bool {
-        let is_late = self
-            .last
-            .is_none_or(|last| sys::time() - last >= self.interval);
-        let are_few = graph.end_of_numbers - graph.next < FEW_NUMBERS;
-        is_late && (!graph.changes.is_empty() || are_few)
+    /// Note that saving the graph was tried just now, and whether it is `done`.
+    fn tried(&mut self, done: Result<(), Error>) -> Result<(), Error> {
+        self.last = Some(sys::time());
+        self.failed = match done {
+            Ok(()) => 0,
+            Err(_) => self.failed.saturating_add(1),
+        };
+        done
     }
 
-    /// Save the graph, and if that fails, say so in the log.
-    pub fn save_or_say(&mut self, graph: &mut Graph) {
-        if let Err(error) = self.save(graph) {
-            println!("not saved: {error:?}");
+    /// When to save the graph, a time that may have passed; none if that is what is
+    /// on the disk. At once when the store has started: new objects need numbers
+    /// that none had before, saved or not.
+    fn due(&self, graph: &Graph) -> Option<u64> {
+        let are_few = graph.end_of_numbers - graph.next < FEW_NUMBERS;
+        if graph.changes.is_empty() && !are_few {
+            return None;
+        }
+        let Some(last) = self.last else {
+            return Some(0);
+        };
+        let longer = 1u64.checked_shl(self.failed).unwrap_or(u64::MAX);
+        let interval = INTERVAL.saturating_mul(longer).min(LONGEST_INTERVAL);
+        Some(last + interval * self.timer_hz)
+    }
+
+    /// Save the graph if it is time to, and if that fails, say so in the log;
+    /// otherwise have the alarm signal when it is. `has_memory` says whether there
+    /// is enough to save it.
+    pub fn save_if_due(&mut self, graph: &mut Graph, has_memory: impl FnOnce() -> bool) {
+        if self.due(graph).is_some_and(|due| due <= sys::time()) {
+            let saved = if has_memory() {
+                self.save(graph)
+            } else {
+                self.tried(Err(Error::OutOfMemory))
+            };
+            if let Err(error) = saved {
+                println!("not saved: {error:?}");
+            }
+        }
+
+        if let Some(due) = self.due(graph) {
+            let set = self.alarm.signal_by(due);
+            set.expect("store: its timer");
         }
     }
 }

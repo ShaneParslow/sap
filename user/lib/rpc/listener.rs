@@ -7,8 +7,11 @@
 //! A client can't hold the server up: while there is no room for an answer
 //! in a client's ring, the client's calls stay where they are.
 //! TODO: answering a call later, with a reply object for each still open.
+//!
+//! A server with something to do at some time has a timer signal the same
+//! notification, with `signal::TIMER`, and hears of it between calls (`Serve`).
 
-use sap_channel::{Channel, Received};
+use sap_channel::{Channel, Received, signal};
 use sap_process::parent;
 use sap_sys::abi::message::MAX_MESSAGE_LENGTH;
 use sap_sys::abi::syscall::recv_source;
@@ -79,6 +82,27 @@ impl Channels<'_> for NoChannels {
     fn ended(&mut self, _: ClientChannel<'_>) {}
 }
 
+/// What a server does between receives.
+pub trait Serve {
+    /// Answer a call.
+    fn call(&mut self, request: &Request<'_>, answer: Answer<'_>) -> Answered;
+
+    /// The server's timer signalled. It may have done so for a deadline that was
+    /// replaced since.
+    fn timer(&mut self);
+}
+
+/// For a server without a timer: what answers its calls.
+struct Calls<F>(F);
+
+impl<F: FnMut(&Request<'_>, Answer<'_>) -> Answered> Serve for Calls<F> {
+    fn call(&mut self, request: &Request<'_>, answer: Answer<'_>) -> Answered {
+        (self.0)(request, answer)
+    }
+
+    fn timer(&mut self) {}
+}
+
 /// What a client's channel had to offer.
 #[derive(PartialEq, Eq)]
 enum Served {
@@ -105,7 +129,19 @@ impl Listener {
         clients: &mut [Option<ClientChannel<'b>>],
         channels: &mut impl Channels<'b>,
         answer: &mut [u64],
-        mut serve: impl FnMut(&Request<'_>, Answer<'_>) -> Answered,
+        serve: impl FnMut(&Request<'_>, Answer<'_>) -> Answered,
+    ) -> Error {
+        self.run_timed(clients, channels, answer, &mut Calls(serve))
+    }
+
+    /// The same for a server with a timer: `serve` also hears when that signals.
+    /// It has to signal the notification bound to this thread.
+    pub fn run_timed<'b>(
+        &self,
+        clients: &mut [Option<ClientChannel<'b>>],
+        channels: &mut impl Channels<'b>,
+        answer: &mut [u64],
+        serve: &mut impl Serve,
     ) -> Error {
         assert!(answer.len() >= MAX_MESSAGE_LENGTH);
         let answer = &mut Memory {
@@ -133,7 +169,7 @@ impl Listener {
                         self.reply(reply, answer);
                     }
                     for client in clients.iter_mut() {
-                        self.serve_channel(client, channels, answer, &mut serve);
+                        self.serve_channel(client, channels, answer, serve);
                     }
                     endpoint::nb_recv(self.endpoint, self.reply, as_kernel_words(&mut words))
                 }
@@ -155,13 +191,16 @@ impl Listener {
                         words: &words[..message.info.length()],
                         arrived,
                     };
-                    waiting = Some(self.serve_call(call, clients, channels, answer, &mut serve));
+                    waiting = Some(self.serve_call(call, clients, channels, answer, serve));
                 }
                 recv_source::NOTIFICATION => {
                     for client in clients.iter_mut().flatten() {
                         if message.badge & client.hang_up != 0 {
                             client.channel.hang_up();
                         }
+                    }
+                    if message.badge & signal::TIMER != 0 {
+                        serve.timer();
                     }
                 }
                 _ => {}
@@ -176,7 +215,7 @@ impl Listener {
         place: &mut Option<ClientChannel<'b>>,
         channels: &mut impl Channels<'b>,
         answer: &mut Memory<'_>,
-        serve: &mut impl FnMut(&Request<'_>, Answer<'_>) -> Answered,
+        serve: &mut impl Serve,
     ) -> Served {
         let Some(client) = place else {
             return Served::Nothing;
@@ -194,7 +233,7 @@ impl Listener {
         &self,
         client: &mut ClientChannel<'_>,
         answer: &mut Memory<'_>,
-        serve: &mut impl FnMut(&Request<'_>, Answer<'_>) -> Answered,
+        serve: &mut impl Serve,
     ) -> Served {
         // What a client sent before it ended is served all the same; nobody
         // reads the answers.
@@ -260,7 +299,7 @@ impl Listener {
         clients: &mut [Option<ClientChannel<'b>>],
         channels: &mut impl Channels<'b>,
         answer: &mut Memory<'_>,
-        serve: &mut impl FnMut(&Request<'_>, Answer<'_>) -> Answered,
+        serve: &mut impl Serve,
     ) -> ToReply {
         // What the client sent through its channel comes first, but no more
         // than was there: it may go on sending.
@@ -345,7 +384,7 @@ impl Listener {
         mut objects: Option<&mut Objects<'_>>,
         memory: &mut Memory<'_>,
         longest: usize,
-        serve: &mut impl FnMut(&Request<'_>, Answer<'_>) -> Answered,
+        serve: &mut impl Serve,
     ) -> Answered {
         let endpoint = self.endpoint;
         let hosting = Hosting::new(endpoint, self.space, self.outgoing, objects.as_deref());
@@ -392,7 +431,7 @@ impl Listener {
             space: self.space,
             objects: objects.as_deref(),
         });
-        let answered = serve(&request, answer);
+        let answered = serve.call(&request, answer);
         drop(request);
 
         if let Some(objects) = objects {

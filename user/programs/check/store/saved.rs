@@ -300,16 +300,13 @@ fn yield_for(ticks: u64) {
     }
 }
 
-/// Nobody asks it to, but a store saves with the first call that comes a second
-/// after the last time it did.
+/// Nobody asks it to, and no more calls come, but a store saves what changed within
+/// about a second.
 fn check_by_itself(info: &Env, client: &Client, manager: &Manager) {
     let store = Store::start(info, manager, false);
     let root = client.root(store.top).expect("root");
     let hash = client.set(&root, 21, &[]);
-    yield_for(info.timer_hz * 11 / 10);
-    client.used(store.top).expect("usage");
-    // It has answered before it saves.
-    client.used(store.top).expect("usage");
+    yield_for(info.timer_hz * 3 / 2);
     store.stop();
 
     let store = Store::start(info, manager, false);

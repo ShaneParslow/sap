@@ -27,10 +27,8 @@
 # A store keeps this in memory, where it goes with the store, or on a disk. What
 # is on the disk is always as it was at one moment, for all accounts together: if
 # the store or the power fails, they are as of the last time the store saved.
-# That is when somebody asks (`save`), and about once a second while there are
-# calls.
+# That is when somebody asks (`save`), and within about a second of any change.
 #
-# TODO: save soon after the last call as well, once programs can wait for a time.
 # TODO: longer values (in parts, and mapped, not copied); subscribing; writing
 # several refs at once; taking back one capability given out.
 

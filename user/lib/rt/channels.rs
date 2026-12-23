@@ -22,7 +22,7 @@ use sap_sys::endpoint::{self, Give};
 use sap_sys::{sys, tcb, untyped, vspace};
 
 use crate::account;
-use crate::slots::slot;
+use crate::slots::{OwnedSlot, slot};
 use crate::timers::{self, Timer};
 
 const PAGE: usize = 4096;
@@ -59,6 +59,9 @@ pub enum Error {
     Refused,
     /// The room's memory couldn't be had.
     Account(account::Error),
+    /// Nor a slot, or a timer.
+    NoSlot,
+    Timer(timers::Error),
     Kernel(sys::Error),
 }
 
@@ -276,7 +279,7 @@ fn call(
     endpoint::set_receive_window(programs, programs_count);
 
     let info = reply?.info;
-    if info.label() != 0 || info.length() == 0 {
+    if info.label() != 0 {
         return Err(Error::Refused);
     }
     Ok((out, info.extra_caps()))
@@ -335,7 +338,7 @@ impl<'r> Place<'r> {
 /// it through the kernel.
 ///
 /// The parent gives a server one notification for all of them, which this
-/// binds to the thread that accepts the first one.
+/// binds to the thread that accepts the first one, or asks for a timer.
 pub struct Acceptor<'r, const N: usize> {
     room: &'r Room,
     /// What each place's channel uses, while there is none.
@@ -357,14 +360,33 @@ impl<'r, const N: usize> Acceptor<'r, N> {
         }
     }
 
+    /// A timer that the thread hears of while it waits for calls
+    /// (`sap_rpc::Serve`).
+    pub fn timer(&mut self) -> Result<Timer, Error> {
+        let notification = OwnedSlot::empty().ok_or(Error::NoSlot)?;
+        let (_, caps) = call(parent::NOTIFICATION, &[], &[], notification.number(), 1)?;
+        if caps != 1 {
+            return Err(Error::Refused);
+        }
+        self.bind(notification.number())?;
+        Timer::new(notification.number(), signal::TIMER).map_err(Error::Timer)
+    }
+
+    /// Have the thread hear of `notification`, the one for all channels, while it
+    /// waits for calls.
+    fn bind(&mut self, notification: usize) -> Result<(), Error> {
+        if !self.is_bound {
+            tcb::bind_notification(process_slot::TCB, notification)?;
+            self.is_bound = true;
+        }
+        Ok(())
+    }
+
     /// The parent's end of the channel that the client with `badge` opened,
     /// in place `place`.
     fn ask(&mut self, place: usize, badge: usize) -> Result<(End, Release, usize), Error> {
         let asked = self.room.accept(place, badge)?;
-        if !self.is_bound {
-            tcb::bind_notification(process_slot::TCB, asked.0.notification)?;
-            self.is_bound = true;
-        }
+        self.bind(asked.0.notification)?;
         Ok(asked)
     }
 }

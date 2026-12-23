@@ -14,10 +14,11 @@ use alloc::vec::Vec;
 use sap_interfaces::component_capnp::export;
 use sap_interfaces::supervisor_capnp::component;
 use sap_process::parent;
-use sap_rt::abi::object;
+use sap_rt::abi::{object, rights};
+use sap_rt::endpoint::Give;
 
 use crate::message::text;
-use crate::objects::new_badged;
+use crate::objects::{new_badged, slot};
 use crate::supervisor::{Answer, CLIENT_RIGHTS, StartError, Supervisor};
 
 /// An endpoint a component serves.
@@ -184,5 +185,24 @@ impl Supervisor {
             words[1 + i / 8] |= (byte as usize) << (8 * (i % 8));
         }
         Answer::Reply(0, words, Vec::new())
+    }
+
+    /// Answer instance `index`'s `parent::NOTIFICATION`: the one its exports'
+    /// channels signal, if it has any exports.
+    pub fn give_notification(&mut self, index: usize) -> Answer {
+        let refused = Answer::Reply(parent::NO_NOTIFICATION, Vec::new(), Vec::new());
+        let asker = &self.instance(index).name;
+        let mut exports = self.exports.iter();
+        let own = exports.find(|export| export.endpoint != 0 && export.component == *asker);
+        let Some(own) = own else {
+            return refused;
+        };
+
+        let copy = slot(self.outgoing);
+        let both = rights::READ | rights::WRITE;
+        match copy.copy_from(slot(own.notification), both) {
+            Ok(()) => Answer::Reply(0, Vec::new(), vec![Give::moved(self.outgoing)]),
+            Err(_) => refused,
+        }
     }
 }
