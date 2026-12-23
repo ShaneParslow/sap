@@ -292,9 +292,10 @@ pub unsafe fn derive(slot: *mut Slot, cap: Cap) -> Result<Cap, usize> {
             pa,
             size_bits,
             rights,
+            device,
             ..
         }) => {
-            let unmapped = crate::arch::unmapped_frame(pa, size_bits, rights);
+            let unmapped = crate::arch::unmapped_frame(pa, size_bits, rights, device);
             Ok(Cap::Arch(unmapped))
         }
 

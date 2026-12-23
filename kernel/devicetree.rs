@@ -1,7 +1,7 @@
 //! Boot information from a flattened device tree (RISC-V, and Arm later).
 //!
-//! The kernel reads only what it needs to run; full device discovery belongs
-//! to a userspace device manager, which gets the blob itself.
+//! The kernel reads only what it needs to run; finding devices belongs to
+//! userspace, which gets the blob itself (`sap_abi::root_task::BootInfo`).
 
 use fdt::Fdt;
 
@@ -84,6 +84,7 @@ pub fn parse(dtb: usize, boot_cpu: usize) -> BootInfo {
         timer_hz,
         memory,
         reserved,
+        kernel_devices: Regions::new(),
         devicetree: Some(blob),
     }
 }

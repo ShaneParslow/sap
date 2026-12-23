@@ -8,7 +8,7 @@
 pub const EXCLUSIVE: usize = 1 << 0;
 /// A frame or page-table capability that is mapped somewhere.
 pub const MAPPED: usize = 1 << 1;
-/// Untyped memory that is a device's, not RAM.
+/// Untyped memory or a frame that is a device's, not RAM.
 pub const DEVICE: usize = 1 << 2;
 
 /// Result word indices. For untyped memory, `SIZE_BITS` and `PADDR` say how

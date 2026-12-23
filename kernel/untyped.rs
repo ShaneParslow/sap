@@ -295,6 +295,6 @@ fn create(object_type: usize, size_bits: usize, pa: usize, device: bool) -> Cap 
         },
 
         object::REPLY => Cap::Reply { ptr },
-        other => Cap::Arch(arch::create_object(other, pa)),
+        other => Cap::Arch(arch::create_object(other, pa, device)),
     }
 }

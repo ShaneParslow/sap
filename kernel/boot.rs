@@ -80,8 +80,11 @@ pub struct BootInfo {
     /// Memory the kernel must never allocate: firmware, the firmware tables
     /// below, and the kernel image.
     pub reserved: Regions,
-    /// The device tree blob, kept intact so it can be handed to the
-    /// userspace device manager.
+    /// Registers of the devices the kernel uses itself, in whole pages:
+    /// mapped for the kernel, and never given to user mode.
+    pub kernel_devices: Regions,
+    /// The device tree blob, kept intact: userspace gets it, to find the
+    /// other devices.
     pub devicetree: Option<Region>,
 }
 
@@ -97,6 +100,9 @@ impl BootInfo {
         }
         for r in self.reserved.iter() {
             log_region("reserved", *r);
+        }
+        for r in self.kernel_devices.iter() {
+            log_region("device  ", *r);
         }
     }
 }

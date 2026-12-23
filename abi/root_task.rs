@@ -32,6 +32,8 @@ pub mod slot {
 pub struct UntypedDesc {
     pub paddr: usize,
     pub size_bits: u8,
+    /// Nonzero if it is device memory: registers, not RAM. Only smaller
+    /// device memory and frames can be made from it, and it is never zeroed.
     pub is_device: u8,
     pub _pad: [u8; 6],
 }
@@ -61,7 +63,16 @@ pub struct BootInfo {
     pub image_frames: SlotRange,
     /// Page tables of the root task's address space.
     pub image_paging: SlotRange,
-    /// Untyped memory, described in order in `untyped_list`.
+    /// The firmware's description of the machine, a flattened device tree:
+    /// the read-only frames holding it, in order, where it starts in the
+    /// first, and its length in bytes. Empty if there is none.
+    pub device_tree: SlotRange,
+    pub device_tree_offset: usize,
+    pub device_tree_size: usize,
+    /// Untyped memory, described in order in `untyped_list`: all RAM the
+    /// kernel doesn't use, then device memory (`UntypedDesc::is_device`),
+    /// which is every other physical address but those of the devices the
+    /// kernel uses. There may be nothing at an address of device memory.
     pub untyped: SlotRange,
     pub untyped_list: [UntypedDesc; MAX_BOOT_UNTYPED],
 }

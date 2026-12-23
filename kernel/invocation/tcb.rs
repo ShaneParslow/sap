@@ -79,10 +79,8 @@ fn configure(target: *mut Tcb, m: &mut Message) -> Result {
     if !cspace.1.is_space() || !crate::arch::is_vspace_root(vspace.1) {
         return Err(error::INVALID_CAPABILITY);
     }
-    if let Some((_, frame)) = buffer
-        && crate::arch::frame_kernel_address(frame, buffer_va).is_none()
-    {
-        return Err(error::ALIGNMENT_ERROR);
+    if let Some((_, frame)) = buffer {
+        crate::arch::ipc_buffer_address(frame, buffer_va)?;
     }
 
     // Everything is checked; now replace the thread's copies.

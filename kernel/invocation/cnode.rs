@@ -7,6 +7,7 @@ use sap_abi::args::{cnode_copy, cnode_read_badge, cnode_slot};
 use sap_abi::{error, identify, label, rights};
 
 use super::{Message, Result};
+use crate::arch::ArchCap;
 use crate::cap::Cap;
 use crate::cspace;
 use crate::slots::{self, Slot};
@@ -89,20 +90,18 @@ fn identify(slot: *mut Slot, m: &mut Message) -> Result {
         flags |= identify::MAPPED;
     }
 
-    // Untyped memory: its size and place, and whether it is device memory.
+    if matches!(
+        cap,
+        Cap::Untyped { device: true, .. } | Cap::Arch(ArchCap::Frame { device: true, .. })
+    ) {
+        flags |= identify::DEVICE;
+    }
+
+    // Untyped memory's size and place.
     let (size_bits, paddr) = match cap {
         Cap::Untyped {
-            size_bits,
-            device,
-            base,
-            ..
-        } => {
-            if device {
-                flags |= identify::DEVICE;
-            }
-            (size_bits as usize, base)
-        }
-
+            size_bits, base, ..
+        } => (size_bits as usize, base),
         _ => (0, 0),
     };
 

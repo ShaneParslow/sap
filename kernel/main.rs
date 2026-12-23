@@ -47,7 +47,7 @@ pub fn kmain(boot: BootInfo, alloc: BootAllocator) -> ! {
         alloc
     };
 
-    root_task::start(alloc);
+    root_task::start(&boot, alloc);
     sched::run()
 }
 

@@ -49,7 +49,7 @@ pub const USER_END: usize = 1 << 38;
 /// Size of the direct-map window: from `PHYSMAP_BASE` up to the image
 /// window. Sv39 can't direct-map RAM above 254 GiB; a machine with more
 /// would need Sv48. The boot page table maps the whole window (entry.rs).
-const PHYSMAP_SIZE: usize = 254 << 30;
+pub const PHYSMAP_SIZE: usize = 254 << 30;
 
 /// log2 of the largest untyped region: the smallest power of two that holds
 /// the direct map, so any RAM the kernel can reach fits in one region (2^38

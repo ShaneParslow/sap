@@ -12,13 +12,17 @@ mod vspace;
 pub use caps::{
     ArchCap, FRAME_RIGHTS_ALL, PtMapping, create_object, is_frame_type, object_bits, unmapped_frame,
 };
-pub use paging::{AddressSpace, MAX_UNTYPED_BITS, USER_END, UserMapping, phys_to_virt, walk_user};
+pub use paging::{
+    AddressSpace, MAX_UNTYPED_BITS, PHYSMAP_SIZE, USER_END, UserMapping, phys_to_virt, walk_user,
+};
 pub use trap::UserContext;
 pub use vspace::assign_asid;
 #[cfg(feature = "audit")]
 pub use vspace::audit;
 
 use core::sync::atomic::{AtomicU8, Ordering};
+
+use sap_abi::error;
 
 use crate::boot::Region;
 use crate::devicetree;
@@ -43,11 +47,14 @@ extern "C" fn riscv_start(hart_id: usize, dtb: usize, image_pa: usize) -> ! {
     let mut boot = devicetree::parse(dtb, hart_id);
     let reserved = boot.reserved.push(paging::kernel_image());
     assert!(reserved, "boot: no room to reserve the kernel image");
+    if let Some(start) = test_device {
+        let size = PAGE_SIZE;
+        let kept = boot.kernel_devices.push(Region { start, size });
+        assert!(kept, "boot: no room for the test device");
+    }
 
     let mut alloc = BootAllocator::new(mm::free_regions(&boot.memory, &boot.reserved));
-    let size = PAGE_SIZE;
-    let devices = test_device.map(|start| Region { start, size });
-    paging::init(&boot, devices.as_slice(), &mut alloc);
+    paging::init(&boot, &mut alloc);
     #[cfg(feature = "cheri")]
     trap::enable_cheri();
 
@@ -90,16 +97,29 @@ pub fn kernel_to_phys(ptr: usize) -> usize {
     paging::virt_to_phys(ptr)
 }
 
-/// The kernel address of a thread's IPC buffer at user address `va`, if
-/// `frame` is a frame capability and a whole, aligned IPC buffer at `va`
-/// fits inside that frame.
-pub fn frame_kernel_address(frame: crate::cap::Cap, va: usize) -> Option<usize> {
+/// The kernel address of a thread's IPC buffer at user address `va` in the
+/// frame `frame` names. The kernel reads and writes messages there on the
+/// thread's behalf, so the capability must allow both, and be to RAM, as the
+/// kernel can't reach other frames; and the whole buffer, aligned, must be
+/// inside the frame. Returns an error code (`sap_abi::error`) otherwise.
+pub fn ipc_buffer_address(frame: crate::cap::Cap, va: usize) -> Result<usize, usize> {
     const SIZE: usize = core::mem::size_of::<sap_abi::message::IpcBuffer>();
-    let crate::cap::Cap::Arch(ArchCap::Frame { pa, size_bits, .. }) = frame else {
-        return None;
+    let crate::cap::Cap::Arch(ArchCap::Frame {
+        pa,
+        size_bits,
+        rights: FRAME_RIGHTS_ALL,
+        device: false,
+        ..
+    }) = frame
+    else {
+        return Err(error::INVALID_CAPABILITY);
     };
+
     let offset = va & ((1 << size_bits) - 1);
-    (va % SIZE == 0 && offset + SIZE <= 1 << size_bits).then(|| phys_to_virt(pa + offset))
+    if va % SIZE != 0 || offset + SIZE > 1 << size_bits {
+        return Err(error::ALIGNMENT_ERROR);
+    }
+    Ok(phys_to_virt(pa + offset))
 }
 
 /// Resume a thread in user mode with the registers in `context`.

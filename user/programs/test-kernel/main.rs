@@ -17,6 +17,7 @@ mod caps;
 mod cheri;
 mod cycles;
 mod deletion;
+mod devices;
 mod endpoints;
 mod faults;
 mod hostile;
@@ -45,6 +46,7 @@ fn sap_main(boot_info: usize, _: usize, _: usize) -> ! {
     caps::deep_delete(info);
     memory::mapping(info);
     memory::reuse(info);
+    devices::registers(info);
     threads::scheduling(info);
     notifications::signalling(info);
     endpoints::calls(info);

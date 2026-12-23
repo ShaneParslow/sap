@@ -87,6 +87,7 @@ pub fn activate(cap: Cap) -> bool {
 struct FrameCap {
     size_bits: u8,
     rights: u8,
+    device: bool,
     /// The address space it maps the frame in; 0 when unmapped.
     asid: u16,
     pa: usize,
@@ -99,12 +100,14 @@ impl FrameCap {
             ArchCap::Frame {
                 size_bits,
                 rights,
+                device,
                 asid,
                 pa,
                 va,
             } => Some(FrameCap {
                 size_bits,
                 rights,
+                device,
                 asid,
                 pa,
                 va,
@@ -117,6 +120,7 @@ impl FrameCap {
         ArchCap::Frame {
             size_bits: self.size_bits,
             rights: self.rights,
+            device: self.device,
             asid: self.asid,
             pa: self.pa,
             va: self.va,
@@ -262,7 +266,12 @@ unsafe fn map_frame(slot: *mut Slot, frame: FrameCap, m: &mut Message) -> Result
     let mut perms = Perms::READ;
     perms.set(Perms::WRITE, granted & rights::WRITE != 0);
     perms.set(Perms::EXECUTE, attributes & attr::EXECUTE_NEVER == 0);
-    perms.set(Perms::CAPABILITIES, attributes & attr::CAPABILITIES != 0);
+    // Registers can't hold capabilities, whatever the mapper asks.
+    let capabilities = attributes & attr::CAPABILITIES != 0 && !frame.device;
+    perms.set(Perms::CAPABILITIES, capabilities);
+    // TODO: map device memory strongly ordered and uncached where the page
+    // table says so (Svpbmt, or the T-Head bits on the D1); QEMU and most
+    // boards fix it by address. Before a driver on the D1.
     // SAFETY: `vspace_of` gives a live address space's root.
     let mapped = unsafe { paging::map_user_page(root, va, frame.pa, frame.level(), perms) };
     mapped.map_err(|e| match e {

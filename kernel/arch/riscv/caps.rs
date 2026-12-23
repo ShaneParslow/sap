@@ -31,10 +31,13 @@ pub enum ArchCap {
 
     /// A frame of `1 << size_bits` bytes (12, 21 or 30) at physical `pa`.
     /// Each frame capability can map the frame once, at `va` in address
-    /// space `asid`; `asid` 0 (the kernel's) means unmapped.
+    /// space `asid`; `asid` 0 (the kernel's) means unmapped. `device` says
+    /// that it is a device's registers rather than RAM: the kernel's direct
+    /// map doesn't cover those, so it never touches them itself.
     Frame {
         size_bits: u8,
         rights: u8,
+        device: bool,
         asid: u16,
         pa: usize,
         va: usize,
@@ -131,21 +134,23 @@ pub fn is_frame_type(object_type: usize) -> bool {
     )
 }
 
-/// The capability for a new architecture object at physical `pa`.
-pub fn create_object(object_type: usize, pa: usize) -> ArchCap {
+/// The capability for a new architecture object at physical `pa`, which is
+/// device memory if `device` (then only a frame can be made).
+pub fn create_object(object_type: usize, pa: usize, device: bool) -> ArchCap {
     if object_type == object::PAGE_TABLE {
         let mapping = PtMapping::Unmapped;
         return ArchCap::PageTable { pa, mapping };
     }
     let bits = object_bits(object_type).expect("not a frame type");
-    unmapped_frame(pa, bits as u8, FRAME_RIGHTS_ALL)
+    unmapped_frame(pa, bits as u8, FRAME_RIGHTS_ALL, device)
 }
 
 /// A frame capability that maps nothing.
-pub fn unmapped_frame(pa: usize, size_bits: u8, rights: u8) -> ArchCap {
+pub fn unmapped_frame(pa: usize, size_bits: u8, rights: u8, device: bool) -> ArchCap {
     ArchCap::Frame {
         size_bits,
         rights,
+        device,
         asid: 0,
         pa,
         va: 0,

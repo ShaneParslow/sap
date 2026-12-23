@@ -146,9 +146,10 @@ pub unsafe fn ipc_buffer_ptr(tcb: *const Tcb) -> Option<*mut IpcBuffer> {
     let va = unsafe { (*tcb).ipc_buffer };
 
     // The frame capability in the TCB keeps the frame from being reused
-    // while the thread exists, and `frame_kernel_address` checks that a
-    // whole IpcBuffer fits inside it.
-    arch::frame_kernel_address(frame, va).map(|at| at as *mut IpcBuffer)
+    // while the thread exists, and `ipc_buffer_address` checks that a whole
+    // IpcBuffer fits inside it.
+    let address = arch::ipc_buffer_address(frame, va).ok()?;
+    Some(address as *mut IpcBuffer)
 }
 
 /// Take a blocked thread off whatever it is blocked on. Returns whether it

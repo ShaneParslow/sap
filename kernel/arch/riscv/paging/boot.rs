@@ -51,11 +51,11 @@ pub fn kernel_image() -> Region {
 
 /// Build the kernel's address space and switch to it, replacing the entry
 /// code's boot page table. It maps the kernel image and, in the direct map,
-/// all RAM and `devices` (the ranges their registers are at).
-pub fn init(boot: &BootInfo, devices: &[Region], alloc: &mut BootAllocator) {
+/// all RAM and the registers of the devices the kernel uses.
+pub fn init(boot: &BootInfo, alloc: &mut BootAllocator) {
     let mut space = AddressSpace::new(alloc);
     map_image(&mut space, alloc);
-    map_direct(&mut space, boot, devices, alloc);
+    map_direct(&mut space, boot, alloc);
 
     // SAFETY: the image, the direct map of RAM (which holds every page
     // table and the device tree) and the devices in use are all mapped.
@@ -89,14 +89,9 @@ fn map_image(space: &mut AddressSpace, alloc: &mut BootAllocator) {
     }
 }
 
-/// Map all RAM and `devices` in the direct map, readable and writable but
-/// never executable.
-fn map_direct(
-    space: &mut AddressSpace,
-    boot: &BootInfo,
-    devices: &[Region],
-    alloc: &mut BootAllocator,
-) {
+/// Map all RAM and the kernel's devices in the direct map, readable and
+/// writable but never executable.
+fn map_direct(space: &mut AddressSpace, boot: &BootInfo, alloc: &mut BootAllocator) {
     // TODO: skip reservations marked `no-map` (OpenSBI's own memory, which
     // PMP protects anyway) once the device-tree parser records the flag.
     for ram in boot.memory.iter() {
@@ -113,7 +108,7 @@ fn map_direct(
         );
     }
 
-    for device in devices {
+    for device in boot.kernel_devices.iter() {
         let start = device.start & !(PAGE_SIZE - 1);
         let size = (device.end() - start).next_multiple_of(PAGE_SIZE);
         space.map(phys_to_virt(start), start, size, KERNEL_RW, alloc);

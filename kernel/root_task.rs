@@ -7,8 +7,10 @@
 //!
 //! The kernel also gives the root task all the authority there is, as
 //! capabilities in a CNode it builds here: its own thread, CNode and address
-//! space, the frames and page tables of its image, and every byte of free
-//! memory as untyped memory. Its boot-info page says where each is.
+//! space, the frames and page tables of its image, the firmware's
+//! description of the machine, every byte of free memory as untyped memory,
+//! and the devices' registers as untyped device memory. Its boot-info page
+//! says where each is.
 
 use elf::ElfBytes;
 use elf::abi::{EM_RISCV, ET_DYN, PF_R, PF_W, PF_X, PT_LOAD, R_RISCV_RELATIVE};
@@ -19,10 +21,10 @@ use sap_abi::{SlotRange, rights};
 
 use crate::arch::USER_END;
 use crate::arch::{self, AddressSpace, ArchCap, FRAME_RIGHTS_ALL, MAX_UNTYPED_BITS, PtMapping};
-use crate::arch::{UserContext, UserMapping};
-use crate::boot::Bytes;
+use crate::arch::{PHYSMAP_SIZE, UserContext, UserMapping};
+use crate::boot::{self, Bytes, Region, Regions};
 use crate::cap::Cap;
-use crate::mm::{BootAllocator, PAGE_SIZE, Perms};
+use crate::mm::{self, BootAllocator, PAGE_SIZE, Perms};
 use crate::slots::{self, SLOT_BITS, Slot};
 use crate::thread::{self, MAX_PRIORITY, Tcb};
 
@@ -47,10 +49,11 @@ const CNODE_RADIX: usize = 12;
 type Elf = ElfBytes<'static, LittleEndian>;
 type Segments = SegmentTable<'static, LittleEndian>;
 
-/// Load the root task, give it every capability, and make it runnable. The
-/// rest of free memory becomes its untyped memory, so the boot allocator is
-/// used up here. The caller then starts the scheduler.
-pub fn start(mut alloc: BootAllocator) {
+/// Load the root task, give it every capability, and make it runnable on
+/// the machine `boot` describes. The rest of free memory becomes its untyped
+/// memory, so the boot allocator is used up here. The caller then starts the
+/// scheduler.
+pub fn start(boot: &boot::BootInfo, mut alloc: BootAllocator) {
     let alloc = &mut alloc;
     let elf = Elf::minimal_parse(IMAGE).expect("root task: not an ELF file");
     let is_pie = elf.ehdr.e_machine == EM_RISCV && elf.ehdr.e_type == ET_DYN;
@@ -77,6 +80,7 @@ pub fn start(mut alloc: BootAllocator) {
     fixed_caps(&mut caps, tcb, &space);
     let image_frames = image_frame_caps(&mut caps, space.root);
     let image_paging = image_table_caps(&mut caps, space.root);
+    let device_tree = device_tree_caps(&mut caps, boot.devicetree);
     thread_slots(tcb, &caps, &space);
 
     let used_frames = alloc.allocated();
@@ -85,30 +89,37 @@ pub fn start(mut alloc: BootAllocator) {
     // run before `start` returns, and nothing in the kernel reaches it
     // another way while this reference lives.
     let info = unsafe { &mut *(arch::phys_to_virt(space.boot_info) as *mut BootInfo) };
-    let untyped = untyped_caps(&mut caps, alloc, info);
+    let untyped = untyped_caps(&mut caps, alloc.free(), &device_memory(boot), info);
     let empty = SlotRange {
         start: caps.next,
         end: 1 << CNODE_RADIX,
     };
     fill_boot_info(info, image_frames, image_paging, untyped, empty);
+    if let Some(blob) = boot.devicetree {
+        info.device_tree = device_tree;
+        info.device_tree_offset = blob.start % PAGE_SIZE;
+        info.device_tree_size = blob.size;
+    }
 
     let entry = LOAD_BASE + elf.ehdr.e_entry as usize;
-    let untyped_bytes: usize = info.untyped_list[..untyped.len()]
-        .iter()
-        .map(|region| 1usize << region.size_bits)
-        .sum();
+    let ram = || {
+        let all = info.untyped_list[..untyped.len()].iter();
+        all.filter(|region| region.is_device == 0)
+    };
+    let untyped_bytes: usize = ram().map(|region| 1usize << region.size_bits).sum();
 
     crate::info!(
         "root task: {} image, {relocations} relocation(s), entry {entry:#x}",
         Bytes(IMAGE.len())
     );
     crate::info!(
-        "root task: {} frame(s), {} page table(s), {} untyped region(s) ({:#}), \
-         {} boot frame(s), {} slot(s) free",
+        "root task: {} frame(s), {} page table(s), {} untyped region(s) ({:#}) and {} of \
+         device memory, {} boot frame(s), {} slot(s) free",
         image_frames.len(),
         image_paging.len(),
-        untyped.len(),
+        ram().count(),
         Bytes(untyped_bytes),
+        untyped.len() - ram().count(),
         used_frames,
         info.empty.len()
     );
@@ -277,6 +288,7 @@ fn frame_cap(pa: usize, rights: u8, va: usize) -> Cap {
     Cap::Arch(ArchCap::Frame {
         size_bits: 12,
         rights,
+        device: false,
         asid: ASID,
         pa,
         va,
@@ -326,6 +338,7 @@ fn image_frame_caps(caps: &mut RootCaps, root: usize) -> SlotRange {
                 caps.push(Cap::Arch(ArchCap::Frame {
                     size_bits,
                     rights,
+                    device: false,
                     asid: ASID,
                     pa,
                     va,
@@ -362,7 +375,8 @@ fn image_table_caps(caps: &mut RootCaps, root: usize) -> SlotRange {
 fn thread_slots(tcb: *mut Tcb, caps: &RootCaps, space: &RootSpace) {
     let cnode = cnode_cap(caps.cnode);
     let vspace = vspace_cap(space.root);
-    let buffer = Cap::Arch(arch::unmapped_frame(space.ipc_buffer, 12, FRAME_RIGHTS_ALL));
+    let buffer = arch::unmapped_frame(space.ipc_buffer, 12, FRAME_RIGHTS_ALL, false);
+    let buffer = Cap::Arch(buffer);
     let copies = [
         (cnode, slot::CNODE, thread::CSPACE_ROOT_SLOT),
         (vspace, slot::VSPACE, thread::VSPACE_ROOT_SLOT),
@@ -382,14 +396,57 @@ fn thread_slots(tcb: *mut Tcb, caps: &RootCaps, space: &RootSpace) {
     unsafe { (*tcb).ipc_buffer = IPC_BUFFER_VA };
 }
 
-/// Everything still free becomes untyped memory, in naturally aligned
-/// power-of-two blocks, each described in `info`. Its contents are
-/// unknown, so its waterline starts at the top: the first retype from it
+/// Read-only capabilities to the frames holding the device tree `blob`, if
+/// there is one. Returns the slots they fill.
+fn device_tree_caps(caps: &mut RootCaps, blob: Option<Region>) -> SlotRange {
+    caps.range(|caps| {
+        let Some(blob) = blob else {
+            return;
+        };
+        let first = blob.start & !(PAGE_SIZE - 1);
+        for pa in (first..blob.end()).step_by(PAGE_SIZE) {
+            caps.push(Cap::Arch(arch::unmapped_frame(pa, 12, READ_ONLY, false)));
+        }
+    })
+}
+
+/// The machine's device memory: every physical address that is neither RAM
+/// nor registers the kernel uses, whether or not a device is there. Firmware
+/// keeps what is its own from user mode itself (on RISC-V, with PMP).
+///
+/// TODO: addresses beyond the direct map's size, once a board has devices
+/// there.
+fn device_memory(boot: &boot::BootInfo) -> Regions {
+    let mut all = Regions::new();
+    let (start, size) = (0, PHYSMAP_SIZE);
+    let kept = all.push(Region { start, size });
+    assert!(kept, "root task: no room for a region");
+
+    let mut taken = Regions::new();
+    for region in boot.memory.iter().chain(boot.kernel_devices.iter()) {
+        // Missing one would give the kernel's own memory away.
+        let kept = taken.push(*region);
+        assert!(kept, "root task: too many regions of RAM and devices");
+    }
+    mm::free_regions(&all, &taken)
+}
+
+/// The regions `ram` and `devices` become untyped memory, in naturally
+/// aligned power-of-two blocks, each described in `info`. The contents of RAM
+/// are unknown, so its waterline starts at the top: the first retype from it
 /// zeroes it (untyped.rs). Returns the slots they fill.
-fn untyped_caps(caps: &mut RootCaps, alloc: &BootAllocator, info: &mut BootInfo) -> SlotRange {
+fn untyped_caps(
+    caps: &mut RootCaps,
+    ram: &Regions,
+    devices: &Regions,
+    info: &mut BootInfo,
+) -> SlotRange {
+    let ram = ram.iter().map(|region| (region, false));
+    let devices = devices.iter().map(|region| (region, true));
+
     caps.range(|caps| {
         let mut count = 0;
-        for region in alloc.free().iter() {
+        for (region, device) in ram.chain(devices) {
             let mut start = region.start;
             let end = region.end();
             while start < end {
@@ -408,12 +465,12 @@ fn untyped_caps(caps: &mut RootCaps, alloc: &BootAllocator, info: &mut BootInfo)
                     base: start,
                     size_bits: bits as u8,
                     waterline: 1 << bits,
-                    device: false,
+                    device,
                 });
                 info.untyped_list[count] = UntypedDesc {
                     paddr: start,
                     size_bits: bits as u8,
-                    is_device: 0,
+                    is_device: device as u8,
                     _pad: [0; 6],
                 };
 
