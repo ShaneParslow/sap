@@ -6,7 +6,7 @@
 # user/.cargo/config.toml makes them position-independent.
 [workspace]
 resolver = "3"
-members = ["abi", "kernel", "user/lib/sys", "user/lib/rt", "user/lib/ring", "user/lib/channel", "user/lib/rpc", "user/lib/loader", "user/lib/process", "user/lib/interfaces", "user/lib/virtio", "user/programs/root-task", "user/programs/supervisor", "user/programs/check", "user/programs/test-kernel", "user/programs/peer", "user/programs/log", "user/programs/memory", "user/programs/resolver", "user/programs/counter", "user/programs/composer", "user/programs/probe", "user/programs/store", "user/programs/launcher", "user/programs/tally", "user/programs/devices", "user/programs/virtio-block"]
+members = ["abi", "kernel", "user/lib/sys", "user/lib/rt", "user/lib/ring", "user/lib/channel", "user/lib/rpc", "user/lib/loader", "user/lib/process", "user/lib/interfaces", "user/lib/virtio", "user/lib/volume", "user/programs/root-task", "user/programs/supervisor", "user/programs/check", "user/programs/test-kernel", "user/programs/peer", "user/programs/log", "user/programs/memory", "user/programs/resolver", "user/programs/counter", "user/programs/composer", "user/programs/probe", "user/programs/store", "user/programs/launcher", "user/programs/tally", "user/programs/devices", "user/programs/virtio-block"]
 default-members = ["kernel"]
 # Host-only crates for build scripts: never built for the bare-metal target.
 exclude = ["tools/bindings", "tools/manifests"]
