@@ -23,6 +23,16 @@ pub struct Identity {
     pub paddr: usize,
 }
 
+/// A capability that sends to an endpoint, as whoever receives there sees it
+/// (`SlotRef::sender_on`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sender {
+    pub badge: usize,
+    /// `sap_abi::rights`: WRITE, and whether capabilities can go with messages
+    /// (GRANT) and come with replies (GRANT_REPLY).
+    pub rights: usize,
+}
+
 impl Identity {
     /// No other capability names the same object.
     pub fn exclusive(&self) -> bool {
@@ -101,9 +111,19 @@ impl SlotRef {
     /// capability. This is how a server recognises an object of its own
     /// that a client passes to it.
     pub fn badge_on(self, endpoint: usize) -> Result<Option<usize>, Error> {
+        let sender = self.sender_on(endpoint)?;
+        Ok(sender.map(|sender| sender.badge))
+    }
+
+    /// As `badge_on`, with the capability's rights.
+    pub fn sender_on(self, endpoint: usize) -> Result<Option<Sender>, Error> {
         let words = self.slot_words();
         let r = invoke(self.root, label::CNODE_READ_BADGE, &words, &[endpoint])?;
-        Ok((r[cnode_read_badge::SENDS] != 0).then_some(r[cnode_read_badge::BADGE]))
+        let sender = Sender {
+            badge: r[cnode_read_badge::BADGE],
+            rights: r[cnode_read_badge::RIGHTS],
+        };
+        Ok((sender.rights != 0).then_some(sender))
     }
 
     /// The message words naming this slot (`sap_abi::args::cnode_slot`).

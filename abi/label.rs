@@ -24,8 +24,8 @@ pub const CNODE_MOVE: usize = 5;
 /// FAILED_LOOKUP if the slot is empty.
 pub const CNODE_IDENTIFY: usize = 23;
 /// Ask whether the capability in the slot sends to the endpoint named as
-/// extra capability (`args::cnode_read_badge`), and with which badge. Only
-/// told to whoever may receive on that endpoint: how a server recognises
+/// extra capability (`args::cnode_read_badge`), and with which badge and
+/// rights. Only told to whoever may receive on that endpoint: how a server recognises
 /// its own objects among the capabilities it is given. FAILED_LOOKUP if the
 /// slot is empty.
 pub const CNODE_READ_BADGE: usize = 24;

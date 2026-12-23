@@ -115,10 +115,11 @@ fn identify(slot: *mut Slot, m: &mut Message) -> Result {
 
 /// CNODE_READ_BADGE of the capability in `slot`: whether it sends to the
 /// endpoint the message names (`sap_abi::args::cnode_read_badge`), and its
-/// badge.
+/// badge and rights.
 ///
-/// The caller must be able to receive on that endpoint, so it learns nothing
-/// a message sent through the capability wouldn't tell it. A capability that
+/// The caller must be able to receive on that endpoint: messages sent through
+/// the capability would show it the badge, and whether capabilities can come
+/// with them and with the reply. A capability that
 /// can't send counts as another: holding it gives no use of the object, so
 /// showing it to the server mustn't either.
 fn read_badge(slot: *mut Slot, m: &mut Message) -> Result {
@@ -141,17 +142,17 @@ fn read_badge(slot: *mut Slot, m: &mut Message) -> Result {
         return Err(error::ILLEGAL_OPERATION);
     }
 
-    let (sends, badge) = match cap {
+    let (rights, badge) = match cap {
         Cap::Endpoint {
             rights: may,
             ptr,
             badge,
-        } if ptr == asked && may as usize & rights::WRITE != 0 => (1, badge),
+        } if ptr == asked && may as usize & rights::WRITE != 0 => (may as usize, badge),
 
         _ => (0, 0),
     };
 
-    m.set_result(cnode_read_badge::SENDS, sends)?;
+    m.set_result(cnode_read_badge::RIGHTS, rights)?;
     m.set_result(cnode_read_badge::BADGE, badge)?;
     Ok(cnode_read_badge::RESULT_LENGTH)
 }

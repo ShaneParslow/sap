@@ -19,10 +19,10 @@ pub mod cnode_read_badge {
     /// An extra capability: the endpoint asked about, with the READ right.
     pub const ENDPOINT_CAP: usize = 0;
 
-    /// Result: 1 if the capability in the slot is to that endpoint and may
-    /// send to it, else 0.
-    pub const SENDS: usize = 0;
-    /// Result: its badge, or 0 if `SENDS` is 0.
+    /// Result: the rights (`rights`) of the capability in the slot, WRITE among
+    /// them, if it is to that endpoint and may send to it, else 0.
+    pub const RIGHTS: usize = 0;
+    /// Result: its badge, or 0 if `RIGHTS` is 0.
     pub const BADGE: usize = 1;
     pub const RESULT_LENGTH: usize = 2;
 }

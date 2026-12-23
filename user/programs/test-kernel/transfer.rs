@@ -278,6 +278,16 @@ pub fn recognising(info: &BootInfo) {
         assert_eq!(slot(ep).badge_on(asked), Ok(Some(0)), "unbadged");
     }
 
+    // With the rights of the capability asked about, not of the one asked with.
+    let rights_of = |index: usize| {
+        let sender = slot(index).sender_on(receive_only);
+        sender.map(|sender| sender.map(|sender| sender.rights))
+    };
+    assert_eq!(rights_of(object), Ok(Some(send)), "its rights");
+    assert_eq!(rights_of(copy), Ok(Some(rights::WRITE)), "a copy's, fewer");
+    assert_eq!(rights_of(ep), Ok(Some(rights::ALL)), "all of them");
+    assert_eq!(rights_of(of_other), Ok(None), "another endpoint's");
+
     // Anything else: a capability that can't send, one to another endpoint
     // with the same badge, and another type.
     for (what, index) in [
