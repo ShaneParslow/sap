@@ -134,11 +134,16 @@ pub fn return_to_user(context: &mut UserContext) -> ! {
     trap::resume_user(context)
 }
 
-/// Wait for an interrupt with interrupts enabled, handle it, and return
-/// with them disabled again. The idle loop.
+/// Wait for an interrupt, handle it, and return with interrupts disabled, as
+/// they are when this is called. The idle loop.
+///
+/// The hart sleeps with interrupts disabled, which still wakes it: with them
+/// enabled, one that came just before would be handled first, and the hart then
+/// sleep although the handler made a thread runnable.
 pub fn idle_once() {
-    enable_interrupts();
     wait_for_interrupt();
+    // One that is waiting is taken as soon as they are enabled.
+    enable_interrupts();
     disable_interrupts();
 }
 
