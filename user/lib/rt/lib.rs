@@ -53,5 +53,5 @@ extern "C" fn sap_start(a0: usize, a1: usize, a2: usize) -> ! {
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     println!("panic: {info}");
-    print::halt(true)
+    startup::end_after_panic()
 }

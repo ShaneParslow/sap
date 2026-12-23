@@ -4,7 +4,8 @@
 //! gives it the ASID pool, to start processes by itself; its untyped memory
 //! is chunks of its memory account. Its output goes to the log, which puts
 //! the component's name before each line. It reports success by exiting with
-//! code 0; a failed check panics, which halts the machine.
+//! code 0; a failed check panics, which ends the composition, and with it
+//! the boot.
 //!
 //! The checks are grouped by area, one module each, and run in the order
 //! `sap_main` calls them. Helpers they share (`Env`, `slot`, `expect`, the

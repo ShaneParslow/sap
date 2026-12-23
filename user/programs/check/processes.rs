@@ -698,6 +698,12 @@ pub fn check_instances(info: &Env) {
         "a fault"
     );
 
+    // A panic is an exit like any other: this one misses its imports.
+    let panics = Component::new("panics", &info.counter_hash, &[]);
+    let (handle, _) = start(info, &panics, &[]).expect("start");
+    let panicked = Ended::Exited(parent::PANICKED as u64);
+    assert_eq!(wait(handle), Ok(panicked), "a panic");
+
     // A passed capability: an endpoint of check's, which the peer serves;
     // the caller pays while it runs; then a stop.
     let region = untyped_at_least(info, 16);

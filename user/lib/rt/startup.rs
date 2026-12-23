@@ -2,8 +2,14 @@
 //! bootstrap message, and how it reports its end (the process ABI,
 //! `sap_process`).
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 use sap_process::{BOOTSTRAP_OFFSET, Startup, parent, process_slot};
 use sap_sys::address::mapped;
+
+/// Whether a parent started this process: all but the root task's do, whose slots
+/// are the kernel's to lay out.
+static HAS_PARENT: AtomicBool = AtomicBool::new(false);
 
 /// The startup record whose address the parent passed in `a0`.
 ///
@@ -12,6 +18,7 @@ use sap_sys::address::mapped;
 /// `a0` must be the first argument the parent started this process's
 /// main thread with, and the page must stay mapped, as the loader leaves it.
 pub unsafe fn record(a0: usize) -> &'static Startup {
+    HAS_PARENT.store(true, Ordering::Relaxed);
     // SAFETY: the parent mapped the record read-only at `a0`, and nobody
     // writes it after the process starts.
     unsafe { &*mapped::<Startup>(a0) }
@@ -34,6 +41,15 @@ pub fn bootstrap(startup: &'static Startup) -> &'static [u8] {
 pub fn import(startup: &Startup, index: u32) -> Option<usize> {
     let slot = startup.imports.start.checked_add(index as usize)?;
     (slot < startup.imports.end).then_some(slot)
+}
+
+/// End the program after a panic: a process exits with `parent::PANICKED`, for its
+/// parent to deal with; the root task stops the machine.
+pub(crate) fn end_after_panic() -> ! {
+    if HAS_PARENT.load(Ordering::Relaxed) {
+        exit(parent::PANICKED);
+    }
+    crate::print::halt(true)
 }
 
 /// Report exit with `code` (0 for success) to the parent, then stop. The

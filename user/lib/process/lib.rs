@@ -56,6 +56,9 @@ pub mod parent {
     /// The process is done: word 0 is its exit code, 0 for success. No
     /// reply comes.
     pub const EXIT: usize = 0x100;
+    /// The exit code of a program that panicked, as Rust programs have it
+    /// elsewhere.
+    pub const PANICKED: usize = 101;
     /// A call asking which component a client of the process's exports
     /// is: word 0 is the badge its calls arrive with. The reply's label is
     /// 0 and its words are the name's length in bytes, then the name's
