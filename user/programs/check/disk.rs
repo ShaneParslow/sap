@@ -28,6 +28,10 @@ const ROOM: usize = 0x3c_0000_0000;
 const WORDS: usize = MAX_ANSWER + 32;
 /// The size of a block, which check counts on.
 const BLOCK: usize = 512;
+/// The longest that a call may take on average, in tenths of a microsecond: half
+/// a tick of the kernel's timer, and many times what one takes. A driver that is
+/// woken at the next tick, not by its interrupt, takes longer.
+const LONGEST: u64 = 50_000;
 /// What `on_channel` leaves on the disk.
 const CHANNEL_SEED: u64 = 100;
 
@@ -225,8 +229,9 @@ fn by_kernel(disk: impl Fn() -> Object, words: &mut [u64], first: u64, size: u64
     refused("far more", read(disk(), words, 0, u32::MAX));
     refused("write past the end", write(disk(), words, size, one));
     refused("write nothing", write(disk(), words, first, &[]));
-    let half = &one[..BLOCK / 2];
-    refused("write half a block", write(disk(), words, first, half));
+    for part in [&data[..BLOCK / 2], &data[BLOCK / 2..]] {
+        refused("write a part of a block", write(disk(), words, first, part));
+    }
     assert!(read(disk(), words, first, 1).expect("read") == one);
 }
 
@@ -259,6 +264,9 @@ fn on_channel(info: &Env, disk: usize, first: u64, max: u32) {
         let read = time(info, |_| {
             read(connection.object(&on_disk), &mut words, first, count).expect("read");
         });
+        for took in [read, write] {
+            assert!(took < LONGEST, "a call took {}", microseconds(took));
+        }
         (microseconds(read), microseconds(write))
     });
     println!(
