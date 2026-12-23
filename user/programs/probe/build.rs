@@ -1,10 +1,5 @@
-//! Generates this program's component schema (`probe.capnp`).
-
-use std::path::PathBuf;
-
-include!("../../build_components.rs");
+//! Generates Rust from this program's component schema (`probe.capnp`).
 
 fn main() {
-    let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    generate_components(&dir.join("../.."), &["probe"]);
+    sap_bindings::components(&["probe"]);
 }

@@ -17,4 +17,4 @@ capnp = { version = "0.27.2", default-features = false }
 sap-interfaces = { path = "../../lib/interfaces" }
 
 [build-dependencies]
-capnpc = "0.27.0"
+sap-bindings = { path = "../../../tools/bindings" }

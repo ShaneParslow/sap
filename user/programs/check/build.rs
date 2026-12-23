@@ -6,11 +6,10 @@
 use std::path::PathBuf;
 
 include!("../../build_program.rs");
-include!("../../build_components.rs");
 
 fn main() {
     let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let peer = build_user_program(&dir.join("../.."), "peer");
     println!("cargo:rustc-env=PEER_ELF={}", peer.display());
-    generate_components(&dir.join("../.."), &["check", "counter", "peer"]);
+    sap_bindings::components(&["check", "counter", "peer"]);
 }

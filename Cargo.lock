@@ -73,7 +73,7 @@ name = "check"
 version = "0.1.0"
 dependencies = [
  "capnp 0.27.2",
- "capnpc",
+ "sap-bindings",
  "sap-channel",
  "sap-interfaces",
  "sap-loader",
@@ -88,7 +88,7 @@ name = "composer"
 version = "0.1.0"
 dependencies = [
  "capnp 0.27.2",
- "capnpc",
+ "sap-bindings",
  "sap-interfaces",
  "sap-process",
  "sap-ring",
@@ -106,7 +106,7 @@ name = "counter"
 version = "0.1.0"
 dependencies = [
  "capnp 0.27.2",
- "capnpc",
+ "sap-bindings",
  "sap-interfaces",
  "sap-process",
  "sap-rt",
@@ -174,7 +174,7 @@ name = "log"
 version = "0.1.0"
 dependencies = [
  "capnp 0.27.2",
- "capnpc",
+ "sap-bindings",
  "sap-interfaces",
  "sap-process",
  "sap-rpc",
@@ -186,7 +186,7 @@ name = "memory"
 version = "0.1.0"
 dependencies = [
  "capnp 0.27.2",
- "capnpc",
+ "sap-bindings",
  "sap-interfaces",
  "sap-process",
  "sap-rt",
@@ -203,7 +203,7 @@ name = "peer"
 version = "0.1.0"
 dependencies = [
  "capnp 0.27.2",
- "capnpc",
+ "sap-bindings",
  "sap-channel",
  "sap-interfaces",
  "sap-process",
@@ -217,7 +217,7 @@ name = "probe"
 version = "0.1.0"
 dependencies = [
  "capnp 0.27.2",
- "capnpc",
+ "sap-bindings",
  "sap-interfaces",
  "sap-process",
  "sap-rt",
@@ -228,7 +228,7 @@ name = "resolver"
 version = "0.1.0"
 dependencies = [
  "capnp 0.27.2",
- "capnpc",
+ "sap-bindings",
  "sap-interfaces",
  "sap-process",
  "sap-ring",
@@ -271,6 +271,14 @@ name = "sap-abi"
 version = "0.1.0"
 
 [[package]]
+name = "sap-bindings"
+version = "0.1.0"
+dependencies = [
+ "capnp 0.27.2",
+ "capnpc",
+]
+
+[[package]]
 name = "sap-channel"
 version = "0.1.0"
 dependencies = [
@@ -283,7 +291,7 @@ name = "sap-interfaces"
 version = "0.1.0"
 dependencies = [
  "capnp 0.27.2",
- "capnpc",
+ "sap-bindings",
  "sap-rpc",
 ]
 
@@ -392,7 +400,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "capnp 0.27.2",
- "capnpc",
+ "sap-bindings",
  "sap-channel",
  "sap-interfaces",
  "sap-loader",

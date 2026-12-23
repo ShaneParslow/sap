@@ -9,7 +9,7 @@ resolver = "3"
 members = ["abi", "kernel", "user/lib/sys", "user/lib/rt", "user/lib/ring", "user/lib/channel", "user/lib/rpc", "user/lib/loader", "user/lib/process", "user/lib/interfaces", "user/programs/root-task", "user/programs/supervisor", "user/programs/check", "user/programs/test-kernel", "user/programs/peer", "user/programs/log", "user/programs/memory", "user/programs/resolver", "user/programs/counter", "user/programs/composer", "user/programs/probe"]
 default-members = ["kernel"]
 # Host-only crates for build scripts: never built for the bare-metal target.
-exclude = ["tools/manifests"]
+exclude = ["tools/bindings", "tools/manifests"]
 
 [profile.dev]
 panic = "abort"
@@ -24,7 +24,7 @@ panic = "abort"
 inherits = "dev"
 opt-level = 2
 
-# Cap'n Proto's code generator with `no_rpc` (user/lib/interfaces/build/),
+# Cap'n Proto's code generator with `no_rpc` (tools/bindings),
 # from a fork until upstream has it; then back to crates.io's.
 [patch.crates-io]
 capnpc = { git = "https://github.com/ShaneParslow/capnproto-rust", rev = "0800c3be27245a6ef893a5b6833249bcafc8af89" }

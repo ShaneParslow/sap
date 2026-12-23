@@ -2,7 +2,7 @@
 //! system's (at the crate root) and the bootstrap messages of the programs
 //! that start before the store and the log (`components`). Those refer to
 //! the system's as `sap_interfaces`, as programs' generated code does
-//! (`user/build_components.rs`); `lib.rs` names this crate so.
+//! (`tools/bindings`); `lib.rs` names this crate so.
 
 use std::path::Path;
 

@@ -2,7 +2,6 @@
 name = "sap-interfaces"
 version = "0.1.0"
 edition = "2024"
-build = "build/main.rs"
 
 [lib]
 path = "lib.rs"
@@ -14,5 +13,4 @@ capnp = { version = "0.27.2", default-features = false }
 sap-rpc = { path = "../rpc" }
 
 [build-dependencies]
-capnp = "0.27.2"
-capnpc = "0.27.0"
+sap-bindings = { path = "../../../tools/bindings" }

@@ -32,6 +32,7 @@ fn build_user_program(user: &std::path::Path, name: &str) -> std::path::PathBuf 
     // The workspace manifest, which picks the code generator, and the
     // host crates build scripts use.
     println!("cargo:rerun-if-changed={}", user.join("../Cargo.toml").display());
+    println!("cargo:rerun-if-changed={}", user.join("../tools/bindings").display());
     println!("cargo:rerun-if-changed={}", user.join("../tools/manifests").display());
     // What to boot, and its requests.
     println!("cargo:rerun-if-env-changed=SAP_BOOT");

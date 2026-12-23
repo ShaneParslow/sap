@@ -1,0 +1,15 @@
+[package]
+name = "sap-bindings"
+version = "0.1.0"
+edition = "2024"
+description = "Generates Rust from sap's Cap'n Proto schemas, for build scripts (host only)."
+
+[lib]
+path = "lib.rs"
+test = false
+
+[dependencies]
+capnp = "0.27.2"
+# Needs the fork the root `Cargo.toml` patches in, so this crate only builds
+# as a dependency of the workspace's.
+capnpc = "0.27.0"
