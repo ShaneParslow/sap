@@ -91,8 +91,10 @@ enum OnEnd {
   endComposition @1;
   # If it failed (faulted, or exited with a code other than 0), start it
   # again in the same memory, emptied, serving the same exports; if it
-  # exited with 0, forget it. Not after failing more than a few times in a
-  # row within a second of starting. Its routes can't move capabilities.
+  # exited with 0, forget it. If it fails within a second of starting, and
+  # again, it is started again after a while, longer each time, and after a few
+  # times, or about a second and a half, not any more. Its routes can't move
+  # capabilities.
   restart @2;
 }
 

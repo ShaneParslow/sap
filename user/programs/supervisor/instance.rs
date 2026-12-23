@@ -5,7 +5,8 @@
 //! An instance whose component says `restart` is started again when it
 //! fails, in the same memory, emptied, and behind the same exports, so its
 //! clients' capabilities keep working: a call it died in gets no reply
-//! (`NO_REPLY`), and calls after wait for the new process.
+//! (`NO_REPLY`), and calls after wait for the new process. One that keeps failing
+//! is started again later each time (`Pause`), and in the end not any more.
 
 use alloc::string::String;
 
@@ -24,7 +25,12 @@ use crate::supervisor::{
 
 /// How many times in a row an instance may fail within a second of
 /// starting before the supervisor stops restarting it.
-const MAX_RAPID: u32 = 3;
+const MAX_RAPID: u32 = 6;
+
+/// The second time in a row and later, it starts again after a while, which is
+/// this long at first, in fractions of a second, and twice as long each time. That
+/// is about a second and a half in all, for something it needs to be there again.
+const WAITS_PER_SECOND: u64 = 20;
 
 /// A running component.
 pub struct Instance {
@@ -43,8 +49,19 @@ pub struct Instance {
     /// within a second of starting.
     started: u64,
     rapid: u32,
+    /// Set while it has no process, between failing and starting again.
+    pause: Option<Pause>,
     /// The runtime composition it is a member of, by index.
     pub composed: Option<usize>,
+}
+
+/// An instance's wait to be started again.
+#[derive(Clone, Copy)]
+struct Pause {
+    /// When it is over.
+    until: u64,
+    /// How the instance failed.
+    end: End,
 }
 
 /// How an instance or composition ended for good: the schema's `End`.
@@ -133,6 +150,7 @@ impl Supervisor {
             on_end,
             started: time(),
             rapid: 0,
+            pause: None,
             composed,
         };
         if let Err(error) = self.launch(component, &instance) {
@@ -206,11 +224,9 @@ impl Supervisor {
         Answer::Nothing
     }
 
-    /// Start instance `index` again after it failed, as `end`, unless it
-    /// keeps failing: more than `MAX_RAPID` times in a row within a second
-    /// of starting.
-    /// TODO: back off between restarts, once the supervisor can wait with
-    /// a timeout (kernel timeouts or a timer service).
+    /// Start instance `index` again after it failed, as `end`: at once the first
+    /// time, and later each time it failed within a second of starting. Not after
+    /// more than `MAX_RAPID` times in a row.
     fn restart(&mut self, index: usize, end: End) {
         // What it started goes with it: its account's children do.
         self.stop_started_by(index);
@@ -236,14 +252,62 @@ impl Supervisor {
             return;
         }
 
-        println!("supervisor: restarting {}", instance.name);
-        let result = instance.component.read(|component| {
-            self.reset(component, &instance)?;
-            self.launch(component, &instance)
+        // Nothing of the process is left meanwhile.
+        let reset = instance
+            .component
+            .read(|component| self.reset(component, &instance));
+        let wait = match instance.rapid {
+            0 | 1 => 0,
+            times => (self.parent.timer_hz / WAITS_PER_SECOND) << (times - 2),
+        };
+        instance.pause = Some(Pause {
+            until: now + wait,
+            end,
         });
-        instance.started = now;
         self.instances[index] = Some(instance);
-        if let Err(error) = result {
+
+        if let Err(error) = reset {
+            println!("supervisor: restarting instance {index} failed: {error:?}");
+            self.finish(index, end);
+            return;
+        }
+        self.start_paused();
+    }
+
+    /// Start every instance again whose wait for that is over, and have the
+    /// supervisor's timer signal when the next one's is.
+    pub fn start_paused(&mut self) {
+        for index in 0..self.instances.len() {
+            let paused = self.instances[index].take_if(|instance| {
+                let pause = instance.pause.as_ref();
+                pause.is_some_and(|pause| pause.until <= time())
+            });
+            if let Some(instance) = paused {
+                self.start_again(index, instance);
+            }
+        }
+
+        let instances = self.instances.iter().flatten();
+        let pauses = instances.filter_map(|instance| instance.pause);
+        if let Some(until) = pauses.map(|pause| pause.until).min() {
+            let set = self.alarm.signal_by(until);
+            set.expect("supervisor: its timer");
+        }
+    }
+
+    /// Start `instance`, whose index is `index` and whose wait is over, again.
+    fn start_again(&mut self, index: usize, mut instance: Instance) {
+        println!("supervisor: restarting {}", instance.name);
+        let pause = instance.pause.take();
+        let started = instance
+            .component
+            .read(|component| self.launch(component, &instance));
+        instance.started = time();
+        self.instances[index] = Some(instance);
+
+        if let Err(error) = started
+            && let Some(Pause { end, .. }) = pause
+        {
             println!("supervisor: restarting instance {index} failed: {error:?}");
             self.finish(index, end);
         }

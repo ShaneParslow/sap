@@ -19,8 +19,9 @@
 //! What the supervisor writes down about a component, its description and
 //! names, is in the supervisor's own memory, and is limited instead
 //! (`MAX_MEMBERS`).
-//! TODO: cut off a server that never lets go of a channel, once the kernel has
-//! timeouts: until then it keeps the memory of a client that is gone.
+//! TODO: cut off a server that never lets go of a channel, once one does: it keeps
+//! the memory of a client that is gone. But losing the memory ends the server too,
+//! and one that is only busy for long looks the same.
 
 use alloc::string::String;
 use alloc::vec::Vec;

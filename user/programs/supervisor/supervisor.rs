@@ -15,6 +15,7 @@ use sap_rt::abi::message::MAX_EXTRA_CAPS;
 use sap_rt::abi::{object, rights};
 use sap_rt::endpoint::Give;
 use sap_rt::slots;
+use sap_rt::timer::Alarm;
 
 use crate::channels::Channel;
 use crate::compose::Scope;
@@ -144,13 +145,18 @@ pub struct Supervisor {
 
     /// Reply objects not in use, for when one is kept by a waiter.
     pub spare_replies: Vec<usize>,
+
+    /// What tells it that an instance is to be started again
+    /// (`Supervisor::start_paused`).
+    pub alarm: Alarm,
 }
 
 impl Supervisor {
     /// A supervisor that holds and runs nothing yet. Its instances reach it
     /// on `endpoint`, whose messages go to `handle`; `parent` is what the
-    /// loader needs, and `programs` what it can start.
-    pub fn new(endpoint: usize, parent: Parent, programs: Programs) -> Self {
+    /// loader needs, and `programs` what it can start. When the timer in slot
+    /// `timer` signals, `start_paused` is to be called.
+    pub fn new(endpoint: usize, timer: usize, parent: Parent, programs: Programs) -> Self {
         let window =
             slots::alloc_range(MAX_EXTRA_CAPS).expect("supervisor: slots for the receive window");
         let outgoing =
@@ -174,6 +180,7 @@ impl Supervisor {
             pending: Vec::new(),
             composed: (0..MAX_COMPOSED).map(|_| None).collect(),
             spare_replies: Vec::new(),
+            alarm: Alarm::new(timer),
         }
     }
 

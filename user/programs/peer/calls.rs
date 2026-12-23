@@ -166,7 +166,7 @@ pub fn open_and_exit(peer: Peer) {
 }
 
 /// Open a channel to the log, write a line and wait, so that the log knows
-/// this client, then one much longer than a kernel call without waiting.
+/// this client, then one without waiting.
 pub fn write_to_log(peer: Peer) {
     let room = Room::new(peer.free, CHANNELS, 1).expect("peer: room for a channel");
     let [buffer, words] = long_buffers();
@@ -180,13 +180,7 @@ pub fn write_to_log(peer: Peer) {
 
     let written = log.write(words, |mut params, _| params.set_text("peer: opened\n"));
     written.map(drop).expect("peer: write");
-    let line = [b'.'; 1500];
-    let line = core::str::from_utf8(&line).expect("peer: ASCII");
-    let started = log.start_write(words, |params, _| {
-        let mut text = params.init_text(line.len() as u32 + 1);
-        text.push_str(line);
-        text.push_str("\n");
-    });
+    let started = log.start_write(words, |mut params, _| params.set_text("peer: goes\n"));
     started.map(drop).expect("peer: start a write");
     // Its end is this process's: nothing closes the channel.
     core::mem::forget(connection);

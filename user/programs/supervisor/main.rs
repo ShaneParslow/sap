@@ -71,8 +71,9 @@ use sap_loader::Parent;
 use sap_process::{Startup, process_slot};
 use sap_rt::abi::message::{MAX_EXTRA_CAPS, MAX_MESSAGE_LENGTH};
 use sap_rt::abi::object;
+use sap_rt::abi::syscall::recv_source;
 use sap_rt::runtime::{self, Memory, Resources};
-use sap_rt::{account, endpoint, println, startup};
+use sap_rt::{account, endpoint, println, startup, tcb, timer};
 
 use crate::objects::{new_object, new_slot, slot};
 use crate::programs::Programs;
@@ -83,7 +84,7 @@ const HEAP: core::ops::Range<usize> = 0x08_0000_0000..0x08_4000_0000;
 /// Where the loader fills pages for the processes the supervisor starts.
 const SCRATCH: usize = 0x38_0000_0000;
 /// log2 of the untyped memory the supervisor's own objects are made from:
-/// its endpoint and reply objects.
+/// its endpoint, its timer with a notification, and reply objects.
 const OBJECTS_BITS: u8 = 12;
 
 /// The supervisor's entry point: start its composition, then serve its
@@ -110,6 +111,8 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
         .expect("supervisor: memory for its objects");
     let endpoint = new_object(objects, object::ENDPOINT, 0).expect("supervisor: its endpoint");
 
+    let timer = new_timer(objects);
+
     let list = bootstrap.get_programs().expect("supervisor: its programs");
     let programs = Programs::read(list).expect("supervisor: its programs");
     let parent = Parent {
@@ -123,7 +126,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
         flags: startup.flags,
     };
 
-    let mut supervisor = Supervisor::new(endpoint, parent, programs);
+    let mut supervisor = Supervisor::new(endpoint, timer, parent, programs);
     supervisor.hold("asidPool", asid_pool);
     let memory_status = startup::import(startup, bootstrap.get_memory_status())
         .expect("supervisor: no memory status import");
@@ -144,6 +147,20 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
         .enact(composition)
         .expect("supervisor: enact its composition");
     serve(supervisor, endpoint)
+}
+
+/// A timer from the untyped memory `objects`, whose signals this thread hears of
+/// while it receives.
+fn new_timer(objects: usize) -> usize {
+    let notification = new_object(objects, object::NOTIFICATION, 0);
+    let notification = notification.expect("supervisor: its notification");
+    let bound = tcb::bind_notification(process_slot::TCB, notification);
+    bound.expect("supervisor: bind its notification");
+
+    let timer = new_object(objects, object::TIMER, 0).expect("supervisor: its timer");
+    let set = timer::set_notification(timer, notification);
+    set.expect("supervisor: its timer's notification");
+    timer
 }
 
 /// The supervisor's bootstrap message, read in place: it holds every
@@ -173,13 +190,18 @@ fn grant(
 }
 
 /// Receive on `endpoint` and answer, forever: the instances report their
-/// exits and faults there, and call the interfaces the supervisor serves.
+/// exits and faults there, and call the interfaces the supervisor serves. Its
+/// timer says when to start again those that failed.
 fn serve(mut supervisor: Supervisor, endpoint: usize) -> ! {
     let mut reply = supervisor.fresh_reply();
     let mut words = [0usize; MAX_MESSAGE_LENGTH];
     loop {
         endpoint::set_receive_window(slot(supervisor.window), MAX_EXTRA_CAPS);
         let message = endpoint::recv(endpoint, reply, &mut words).expect("supervisor: receive");
+        if message.source == recv_source::NOTIFICATION {
+            supervisor.start_paused();
+            continue;
+        }
         let badge = message.badge;
         let label = message.info.label();
         let words = &words[..message.info.length()];

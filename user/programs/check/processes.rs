@@ -23,7 +23,7 @@ use sap_rpc::{Caller, Kind, Method, Object};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::{attr, error, fault, object, rights};
 use sap_rt::sys::Error;
-use sap_rt::{account, endpoint, println, slots, tcb, untyped, vspace};
+use sap_rt::{account, endpoint, println, slots, sys, tcb, untyped, vspace};
 
 /// The second program, built by this crate's build script.
 pub static PEER: &[u8] = include_bytes!(env!("PEER_ELF"));
@@ -730,6 +730,8 @@ pub fn check_instances(info: &Env) {
     assert_eq!(wait(handle), Ok(Ended::Stopped), "a stop");
     assert_eq!(used(), before);
 
+    check_failing(info);
+
     // An export of its own, restarted behind it.
     let restarts = Component {
         routes: &[To::Serve("service")],
@@ -922,6 +924,40 @@ pub fn check_log(info: &Env) {
         "the log refuses unknown methods and what isn't text; the supervisor names a client only \
          to its server"
     );
+}
+
+/// One that always fails is started again later each time, then not any more; one
+/// that waits for that can be stopped. The supervisor serves others meanwhile.
+fn check_failing(info: &Env) {
+    let used = || account::usage(info.account).expect("check's account").used;
+    let before = used();
+    let (bootstrap, len) = peer_bootstrap(Mode::Exit(3), 0);
+    let fails = Component {
+        on_end: OnEnd::Restart,
+        ..Component::new("fails", &info.peer_hash, &bootstrap[..len])
+    };
+
+    let begun = sys::time();
+    let hundredths = || (sys::time() - begun) * 100 / info.timer_hz;
+    let (handle, _) = start(info, &fails, &[]).expect("start");
+    let stopped = Component {
+        name: "stopped",
+        ..fails
+    };
+    let (stopped, _) = start(info, &stopped, &[]).expect("start");
+
+    // It has waited 5 + 10 + 20 by now, and will for 40 more.
+    while hundredths() < 50 {
+        sys::yield_now();
+    }
+    stop(stopped);
+    assert_eq!(wait(stopped), Ok(Ended::Stopped), "stopped while it waits");
+
+    // 80 more, and it has failed too often.
+    assert_eq!(wait(handle), Ok(Ended::Exited(3)), "it keeps failing");
+    let took = hundredths();
+    assert!((155..400).contains(&took), "it took {took} hundredths");
+    assert_eq!(used(), before, "their memory comes back");
 }
 
 /// Restart: a service the supervisor restarts when it fails keeps its
