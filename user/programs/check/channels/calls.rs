@@ -573,8 +573,8 @@ fn check_bad_channel(test: &Test, mut channel: Channel<'_>) {
 /// afterwards still serves. Returns how many it refused.
 fn check_bad_calls(test: &Test) -> usize {
     let given = test.make(0, 40);
-    let (good, good_len) = test.puppet.record(|mut client| {
-        let _ = client.store(&mut words(), |mut params, gives| {
+    let (good, good_len) = test.puppet.record(|object| {
+        let _ = calls::Client(object).store(&mut words(), |mut params, gives| {
             params.give_capability(gives, Give::copy(given));
         });
     });
@@ -611,9 +611,7 @@ fn check_bad_calls(test: &Test) -> usize {
         );
         let reply = reply.expect("the server answers");
         assert_eq!(reply.info.label(), label::MESSAGE);
-        // The return's first word, after those that lead to it, ends in its
-        // kind: 1 for an exception.
-        refused += usize::from(answer[3] >> 48 == 1);
+        refused += usize::from(is_exception(&answer));
     }
 
     let mut memory = words();
@@ -623,6 +621,23 @@ fn check_bad_calls(test: &Test) -> usize {
     });
     assert_eq!(sum.unwrap().get().unwrap().get_sum(), 2, "still serving");
     refused
+}
+
+/// Whether the RPC message in `answer` says that the call failed.
+pub fn is_exception(answer: &[usize]) -> bool {
+    // The return's first word, after those that lead to it, ends in its kind.
+    const EXCEPTION: usize = 1;
+    answer[3] >> 48 == EXCEPTION
+}
+
+/// The message that the call `call` makes on the object it is given, which answers
+/// nothing that makes sense: its words, and how many.
+pub fn record(info: &Env, call: impl FnOnce(Object)) -> ([usize; MAX_MESSAGE_LENGTH], usize) {
+    let (parent, mut slots) = channel_resources(info);
+    let puppet = Puppet::new(&parent, &mut slots, Window::NONE);
+    let recorded = puppet.record(call);
+    disconnect(&parent, slots);
+    recorded
 }
 
 /// A thread of check's that answers calls with whatever it is told to, and
@@ -691,12 +706,9 @@ impl Puppet {
     }
 
     /// The message that the call `call` makes on it is.
-    fn record(
-        &self,
-        call: impl FnOnce(calls::Client<Object>),
-    ) -> ([usize; MAX_MESSAGE_LENGTH], usize) {
+    fn record(&self, call: impl FnOnce(Object)) -> ([usize; MAX_MESSAGE_LENGTH], usize) {
         REPLY.set(label::MESSAGE, &[]);
-        call(calls::Client(self.object));
+        call(self.object);
         let (received, words, len) = RECEIVED.get();
         assert_eq!(received, label::MESSAGE);
         (words, len)
@@ -723,8 +735,9 @@ extern "C" fn puppet(ep: usize, _: usize, _: usize) -> ! {
 /// can be read or not, and never keeps a capability that came along.
 fn check_bad_replies(test: &Test) {
     // A good reply, as the peer sends it.
-    let (call, call_len) = test.puppet.record(|mut client| {
-        let _ = client.reverse(&mut words(), |mut params, _| params.set_text("good reply"));
+    let (call, call_len) = test.puppet.record(|object| {
+        let _ = calls::Client(object)
+            .reverse(&mut words(), |mut params, _| params.set_text("good reply"));
     });
     let mut good = [0usize; MAX_MESSAGE_LENGTH];
     let capability = test.object.capability;

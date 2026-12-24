@@ -10,15 +10,15 @@ use alloc::vec::Vec;
 
 use capnp::message::{Builder, SingleSegmentAllocator};
 use sap_interfaces::component_capnp::limits;
-use sap_interfaces::methods::supervisor;
-use sap_interfaces::supervisor_capnp::supervisor::start_params;
-use sap_interfaces::supervisor_capnp::{OnEnd, Status};
-use sap_interfaces::{block_capnp, log_capnp, words};
+use sap_interfaces::rpc::supervisor;
+use sap_interfaces::supervisor_capnp::{OnEnd, component};
+use sap_interfaces::{block_capnp, log_capnp};
+use sap_process::process_slot;
 use sap_ring::as_bytes_mut;
+use sap_rpc::{Object, Window};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
-use sap_rt::endpoint::{self, Give};
+use sap_rt::endpoint::Give;
 use sap_rt::slots::{self, slot};
-use sap_rt::sys;
 
 use crate::components::virtio_block_capnp::virtio_block_bootstrap;
 use crate::machine::{self, DmaMemory, Machine};
@@ -26,6 +26,9 @@ use crate::virtio::Found;
 
 /// The memory of a disk's driver, in bytes.
 const MEMORY: u64 = 2 << 20;
+
+/// How many capabilities a disk's driver is passed.
+const PASSED: u32 = 4;
 
 /// What drivers are started with.
 pub struct Drivers<'a> {
@@ -41,9 +44,10 @@ pub struct Drivers<'a> {
 pub enum Error {
     /// The machine doesn't have what it needs.
     Machine(machine::Error),
-    /// The supervisor said this (`Status`), or didn't answer.
-    Refused(Option<Status>),
-    Kernel(sys::Error),
+    /// The supervisor refused, or didn't answer.
+    Refused(sap_rpc::Error),
+    /// It gave no capability to the disk.
+    Missing,
 }
 
 impl From<machine::Error> for Error {
@@ -62,21 +66,58 @@ pub fn start_disk(
     number: usize,
 ) -> Result<usize, Error> {
     // As its bootstrap message numbers them, after its export.
-    let passed = [
+    let passed: [usize; PASSED as usize] = [
         disk.registers.frame,
         machine.interrupt(disk.line)?,
         memory.frame()?,
         memory.frame()?,
     ];
 
-    let mut scratch = [0u64; MAX_MESSAGE_LENGTH];
-    let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
-    let mut message = Builder::new(&mut allocator);
-    let mut component = message
-        .init_root::<start_params::Builder>()
-        .init_component();
+    // The handle, to stop it or wait for its end, isn't used: it ends with this
+    // program.
+    const COUNT: usize = 2;
+    let first = slots::alloc_range(COUNT).ok_or(machine::Error::Slots)?;
+    let mut supervisor = supervisor::Client(Object {
+        capability: drivers.supervisor,
+        window: Window {
+            space: process_slot::CNODE,
+            first,
+            count: COUNT,
+        },
+    });
+    let mut words = [0; MAX_MESSAGE_LENGTH];
+    let started = supervisor.start(&mut words, |mut params, gives| {
+        describe(
+            params.reborrow().init_component(),
+            drivers.virtio_block,
+            number,
+        );
+        let mut list = params.init_passed(passed.len() as u32);
+        for (i, cap) in passed.into_iter().enumerate() {
+            let mut entry = list.reborrow().get(i as u32);
+            entry.give_capability(gives, Give::copy(cap));
+        }
+    });
+
+    let device = started.map_err(Error::Refused).and_then(|started| {
+        let exports = started.get().map_err(Error::Refused)?.get_exports();
+        let device = exports.map_err(|_| Error::Missing)?.iter().next();
+        let arrived = device.and_then(|device| device.capability_slot(&started.capabilities()));
+
+        let device = slots::alloc().ok_or(machine::Error::Slots)?;
+        let moved = slot(device).move_from(slot(arrived.ok_or(Error::Missing)?));
+        moved.map_err(|_| Error::Missing)?;
+        Ok(device)
+    });
+    slots::free_range(first, COUNT);
+    device
+}
+
+/// Write into `component` disk `number`'s driver, the program `program`, which is given
+/// its `PASSED` capabilities, and serves the disk.
+fn describe(mut component: component::Builder, program: &[u8], number: usize) {
     component.set_name(format!("disk{number}"));
-    component.set_program(drivers.virtio_block);
+    component.set_program(program);
     component.set_on_end(OnEnd::Restart);
     component.set_takes_channels(true);
     set_limits(component.reborrow().init_limits());
@@ -87,19 +128,15 @@ pub fn start_disk(
     export.set_name("device");
     export.set_interface(block_capnp::block_device::TYPE_ID);
 
-    let mut imports = component.init_imports(passed.len() as u32 + 2);
+    let mut imports = component.init_imports(PASSED + 2);
     imports.reborrow().get(0).set_serve(());
-    for i in 0..passed.len() as u32 {
+    for i in 0..PASSED {
         imports.reborrow().get(1 + i).set_passed(i);
     }
-    let mut log = imports.get(1 + passed.len() as u32).init_client();
+    let mut log = imports.get(1 + PASSED).init_client();
     log.set_component("log");
     log.set_name("log");
     log.set_interface(log_capnp::log::TYPE_ID);
-
-    let mut out = [0usize; MAX_MESSAGE_LENGTH];
-    let length = words::pack(&message, &mut out).expect("devices: a component fits a message");
-    call_start(drivers.supervisor, &out[..length], passed)
 }
 
 fn set_limits(mut limits: limits::Builder) {
@@ -126,24 +163,4 @@ fn bootstrap_message() -> Vec<u8> {
     root.set_buffer(4);
     root.set_log(5);
     message.get_segments_for_output()[0].to_vec()
-}
-
-/// Call `Supervisor.start` with the component in `words`, passing copies of
-/// `passed`: the capability to the component's one export.
-fn call_start(supervisor: usize, words: &[usize], passed: [usize; 4]) -> Result<usize, Error> {
-    let handle = slots::alloc_range(2).ok_or(machine::Error::Slots)?;
-    let (window, count) = endpoint::receive_window();
-    endpoint::set_receive_window(slot(handle), 2);
-    let gives = passed.map(Give::copy);
-    let reply = endpoint::call(supervisor, supervisor::START, words, &gives, &mut []);
-    endpoint::set_receive_window(window, count);
-
-    let label = reply.map_err(Error::Kernel)?.info.label();
-    match u16::try_from(label).map(Status::try_from) {
-        // The handle, to stop it or wait for its end, isn't used: it ends with
-        // this program.
-        Ok(Ok(Status::Ok)) => Ok(handle + 1),
-        Ok(Ok(status)) => Err(Error::Refused(Some(status))),
-        _ => Err(Error::Refused(None)),
-    }
 }

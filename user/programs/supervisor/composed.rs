@@ -6,21 +6,17 @@
 //! A member is named after the caller ("check/helper"). Its memory is a child
 //! of the caller's account, which also pays for its overhead and for what the
 //! supervisor writes down about the composition (`crate::overhead`), so a caller can
-//! spend only its own memory. The
-//! supervisor uses the account it made for the caller, not one passed to it: it
-//! can't tell what a capability that isn't its own leads to, and a call on it
-//! might never be answered. A composition ends with its caller.
+//! spend only its own memory. The supervisor uses the account it made for the
+//! caller, not one passed to it: it can't tell what a capability that isn't its own
+//! leads to, and a call on it might never be answered. A composition ends with its
+//! caller.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use capnp::message::{Builder, SingleSegmentAllocator};
-use sap_interfaces::supervisor_capnp::Status;
 use sap_interfaces::supervisor_capnp::instance::wait_results;
-use sap_interfaces::words;
-use sap_rt::abi::rights;
-use sap_rt::endpoint;
+use sap_rpc::{Postponed, RETURN_WORDS};
 
 use crate::instance::End;
 use crate::message::Kept;
@@ -57,8 +53,8 @@ pub struct Composed {
 
     /// How it ended, while nobody has waited for it yet.
     pub ended: Option<End>,
-    /// The reply object of a caller waiting for it to end.
-    pub waiter: Option<usize>,
+    /// The call that waits for it to end.
+    pub waiter: Option<Postponed>,
 }
 
 impl Composed {
@@ -86,24 +82,6 @@ impl Composed {
     }
 }
 
-/// Answer a `wait` on the reply object `reply`: the composition ended as
-/// `end`.
-pub fn answer_wait(reply: usize, end: End) {
-    let mut scratch = [0u64; 8];
-    let mut allocator = SingleSegmentAllocator::new(sap_ring::as_bytes_mut(&mut scratch));
-    let mut message = Builder::new(&mut allocator);
-    let mut root = message.init_root::<wait_results::Builder>().init_end();
-    match end {
-        End::Exited(code) => root.set_exited(code),
-        End::Faulted(label) => root.set_faulted(label),
-        End::Stopped => root.set_stopped(()),
-    }
-
-    let mut out = [0usize; 8];
-    let length = words::pack(&message, &mut out).expect("supervisor: a wait reply fits");
-    let _ = endpoint::reply(reply, Status::Ok as usize, &out[..length], &[]);
-}
-
 impl Supervisor {
     /// Runtime composition `c`, which must exist.
     pub fn composed(&self, c: usize) -> &Composed {
@@ -120,19 +98,18 @@ impl Supervisor {
     }
 
     /// Make an empty composition for instance `caller` and return its index.
-    /// The receive window holds the capabilities of the caller's call, `caps`
-    /// of them, passed for its members, which are taken out of it. With
-    /// `compositions`, make a capability to add to it, too.
+    /// The capabilities in the slots `passed` came with the caller's call, for its
+    /// members, and are taken from there. With `compositions`, make a capability to
+    /// add to it, too.
     pub fn new_composed(
         &mut self,
         caller: usize,
-        caps: usize,
+        passed: &[usize],
         compositions: bool,
     ) -> Result<usize, StartError> {
         let records = Records::new(self.instance(caller).memory.control)?;
         let c = free_place(&mut self.composed);
-        let handle_rights = rights::WRITE | rights::GRANT_REPLY;
-        let handle = match new_badged(self.endpoint, handle_rights, HANDLE_BADGE + c) {
+        let handle = match new_badged(self.endpoint, CLIENT_RIGHTS, HANDLE_BADGE + c) {
             Ok(handle) => handle,
             Err(error) => {
                 records.end();
@@ -154,7 +131,7 @@ impl Supervisor {
             waiter: None,
         });
 
-        let filled = self.fill_composed(c, caps, compositions);
+        let filled = self.fill_composed(c, passed, compositions);
         if filled.is_err() {
             self.end_composed(c, End::Stopped, false);
         }
@@ -165,21 +142,20 @@ impl Supervisor {
     fn fill_composed(
         &mut self,
         c: usize,
-        caps: usize,
+        passed: &[usize],
         compositions: bool,
     ) -> Result<(), StartError> {
-        for index in 0..caps {
+        for &arrived in passed {
             let at = new_slot()?;
             self.composed_mut(c).passed.push(at);
             // One revoked meanwhile is gone.
             slot(at)
-                .move_from(slot(self.window + index))
+                .move_from(slot(arrived))
                 .map_err(|_| StartError::BadComponent)?;
         }
 
         if compositions {
-            let rights = CLIENT_RIGHTS & !rights::GRANT;
-            let cap = new_badged(self.endpoint, rights, COMPOSED_BADGE + c)?;
+            let cap = new_badged(self.endpoint, CLIENT_RIGHTS, COMPOSED_BADGE + c)?;
             self.composed_mut(c).compositions = cap;
         }
         Ok(())
@@ -208,8 +184,12 @@ impl Supervisor {
         composed.release();
 
         if let Some(waiter) = composed.waiter.take() {
-            answer_wait(waiter, end);
-            self.spare_replies.push(waiter);
+            let mut words = [0; RETURN_WORDS + 8];
+            let reply = waiter.results::<wait_results::Owned>(&mut words, |results| {
+                end.write(results.init_end());
+                Ok(())
+            });
+            self.spare_replies.push(reply);
             composed.forget();
         } else if keep {
             composed.ended = Some(end);

@@ -4,18 +4,17 @@
 //! declares that, and the launcher's log as its `log`. The composition ends with the
 //! program, or with the launcher.
 
-use capnp::message::{Builder, SingleSegmentAllocator};
-use sap_interfaces::methods::{compositions, instance, resolver, supervisor};
-use sap_interfaces::resolver_capnp;
 use sap_interfaces::resolver_capnp::resolver::resolve_params;
-use sap_interfaces::supervisor_capnp::instance::wait_results;
-use sap_interfaces::supervisor_capnp::{OnEnd, Status, end};
-use sap_interfaces::words;
-use sap_ring::as_bytes_mut;
-use sap_rpc::{Exception, Kind};
+use sap_interfaces::rpc::{compositions, instance, resolver, supervisor};
+use sap_interfaces::supervisor_capnp::{OnEnd, end};
+use sap_process::process_slot;
+use sap_rpc::{Error, Exception, Kind, Object, Window};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
-use sap_rt::endpoint::{self, Give};
-use sap_rt::slots::{self, slot};
+use sap_rt::endpoint::Give;
+use sap_rt::slots::{self, OwnedSlot, slot};
+
+/// Memory for the messages of one call.
+const WORDS: [u64; MAX_MESSAGE_LENGTH] = [0; MAX_MESSAGE_LENGTH];
 
 /// How a program ended (`supervisor.capnp`'s `End`).
 pub enum Ended {
@@ -34,24 +33,29 @@ pub struct Accounts {
 pub struct Runner {
     supervisor: usize,
     resolver: usize,
-    /// The two slots of the composition that runs.
-    slots: usize,
+    /// Where the two capabilities to a new composition arrive.
+    window: Window,
 }
 
 /// A composition of the launcher's, stopped when dropped before its end.
 struct Composition {
     /// The capability to add to it, and the one to wait for it and stop it.
-    compositions: usize,
-    handle: usize,
+    compositions: OwnedSlot,
+    handle: OwnedSlot,
 }
 
 impl Runner {
     /// With the capabilities to the supervisor and the resolver.
     pub fn new(supervisor: usize, resolver: usize) -> Self {
+        const COUNT: usize = 2;
         Runner {
             supervisor,
             resolver,
-            slots: slots::alloc_range(2).expect("launcher: slots"),
+            window: Window {
+                space: process_slot::CNODE,
+                first: slots::alloc_range(COUNT).expect("launcher: slots"),
+                count: COUNT,
+            },
         }
     }
 
@@ -59,23 +63,35 @@ impl Runner {
     pub fn run(&self, name: &str, program: &str, accounts: Accounts) -> Result<Ended, Exception> {
         let composition = self.compose(accounts)?;
         self.resolve(&composition, name, program)?;
-        let enact = compositions::ENACT;
-        call(composition.compositions, enact, &[], &[]).and_then(supervised)?;
+
+        let mut client = compositions::Client(Object::new(composition.compositions.number()));
+        let mut words = WORDS;
+        let enacted = client.enact(&mut words, |_, _| ());
+        enacted.map_err(unanswered)?;
         composition.wait()
     }
 
     /// A new composition, whose components may be given `accounts`.
     fn compose(&self, accounts: Accounts) -> Result<Composition, Exception> {
-        let (programs, count) = endpoint::receive_window();
-        endpoint::set_receive_window(slot(self.slots), 2);
-        let passed = [accounts.state, accounts.temporary].map(Give::copy);
-        let status = call(self.supervisor, supervisor::COMPOSE, &[], &passed);
-        endpoint::set_receive_window(programs, count);
-        status.and_then(supervised)?;
+        let mut client = supervisor::Client(Object {
+            capability: self.supervisor,
+            window: self.window,
+        });
+        let mut words = WORDS;
+        let reply = client.compose(&mut words, |params, gives| {
+            let mut passed = params.init_passed(2);
+            for (i, account) in [accounts.state, accounts.temporary].into_iter().enumerate() {
+                let mut entry = passed.reborrow().get(i as u32);
+                entry.give_capability(gives, Give::copy(account));
+            }
+        });
+        let reply = reply.map_err(unanswered)?;
+        let results = reply.get().map_err(unanswered)?;
 
+        let capabilities = reply.capabilities();
         Ok(Composition {
-            compositions: self.slots,
-            handle: self.slots + 1,
+            compositions: take(results.compositions_slot(&capabilities))?,
+            handle: take(results.instance_slot(&capabilities))?,
         })
     }
 
@@ -86,56 +102,49 @@ impl Runner {
         name: &str,
         program: &str,
     ) -> Result<(), Exception> {
-        let mut scratch = [0u64; MAX_MESSAGE_LENGTH];
-        let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
-        let mut message = Builder::new(&mut allocator);
-        let request = message
-            .init_root::<resolve_params::Builder>()
-            .init_request();
-
-        let mut wanted = request.init_components(1).get(0);
-        wanted.set_name(name);
-        wanted.set_program(program);
-        wanted.set_on_end(OnEnd::EndComposition);
-        let mut routes = wanted.init_routes(3);
-        let mut state = routes.reborrow().get(0);
-        state.set_field("state");
-        state.set_passed(0);
-        let mut temporary = routes.reborrow().get(1);
-        temporary.set_field("temporary");
-        temporary.set_if_declared(true);
-        temporary.set_passed(1);
-        let mut log = routes.get(2);
-        log.set_field("log");
-        let mut export = log.init_export();
-        export.set_component("log");
-        export.set_name("log");
-
-        let mut out = [0usize; MAX_MESSAGE_LENGTH];
-        let length = words::pack(&message, &mut out).expect("launcher: names that fit a request");
-        let gives = [Give::copy(composition.compositions)];
-        let status = call(self.resolver, resolver::RESOLVE, &out[..length], &gives)?;
-        let why = match u16::try_from(status).map(resolver_capnp::Status::try_from) {
-            Ok(Ok(resolver_capnp::Status::Ok)) => return Ok(()),
-            Ok(Ok(resolver_capnp::Status::NoSuchProgram)) => "no such program",
-            Ok(Ok(resolver_capnp::Status::Unresolved)) => "nothing serves what the program needs",
-            _ => "a program that a launcher can't start",
-        };
-        Err(Exception::failed(why))
+        let mut client = resolver::Client(Object::new(self.resolver));
+        let mut words = WORDS;
+        let resolved = client.resolve(&mut words, |mut params, gives| {
+            let to = composition.compositions.number();
+            params.give_compositions(gives, Give::copy(to));
+            describe(params, name, program);
+        });
+        resolved.map(drop).map_err(unanswered)
     }
+}
+
+/// Write a request for `program` as `name` into `params`: its arguments are the accounts
+/// passed for the composition, and the launcher's own log.
+fn describe(params: resolve_params::Builder, name: &str, program: &str) {
+    let mut wanted = params.init_request().init_components(1).get(0);
+    wanted.set_name(name);
+    wanted.set_program(program);
+    wanted.set_on_end(OnEnd::EndComposition);
+
+    let mut routes = wanted.init_routes(3);
+    let mut state = routes.reborrow().get(0);
+    state.set_field("state");
+    state.set_passed(0);
+
+    let mut temporary = routes.reborrow().get(1);
+    temporary.set_field("temporary");
+    temporary.set_if_declared(true);
+    temporary.set_passed(1);
+
+    let mut log = routes.get(2);
+    log.set_field("log");
+    let mut export = log.init_export();
+    export.set_component("log");
+    export.set_name("log");
 }
 
 impl Composition {
     /// Wait for it to end.
     fn wait(&self) -> Result<Ended, Exception> {
-        let mut out = [0usize; 8];
-        let reply = endpoint::call(self.handle, instance::WAIT, &[], &[], &mut out);
-        let info = reply.map_err(unanswered)?.info;
-        supervised(info.label())?;
-
-        let segment = [words::bytes(&out[..info.length()])];
-        let message = words::reader(&segment);
-        let end = message.get_root::<wait_results::Reader>()?.get_end()?;
+        let mut words = WORDS;
+        let mut client = instance::Client(Object::new(self.handle.number()));
+        let reply = client.wait(&mut words, |_, _| ()).map_err(unanswered)?;
+        let end = reply.get().map_err(unanswered)?.get_end()?;
         Ok(match end.which() {
             Ok(end::Exited(code)) => Ended::Exited(code),
             Ok(end::Faulted(label)) => Ended::Faulted(label),
@@ -148,36 +157,29 @@ impl Drop for Composition {
     fn drop(&mut self) {
         // Once it has ended and was waited for, the handle is gone, and these
         // calls do nothing.
-        let _ = call(self.handle, instance::STOP, &[], &[]);
-        let _ = call(self.handle, instance::WAIT, &[], &[]);
-        let _ = slot(self.compositions).delete();
-        let _ = slot(self.handle).delete();
+        let mut client = instance::Client(Object::new(self.handle.number()));
+        let mut words = WORDS;
+        let _ = client.stop(&mut words, |_, _| ());
+        let _ = client.wait(&mut words, |_, _| ());
     }
 }
 
-/// Call `capability` with a plain message (`interfaces/README.md`): the label of
-/// the reply.
-fn call(
-    capability: usize,
-    label: usize,
-    words: &[usize],
-    gives: &[Give],
-) -> Result<usize, Exception> {
-    let reply = endpoint::call(capability, label, words, gives, &mut []);
-    Ok(reply.map_err(unanswered)?.info.label())
+/// The capability that arrived in slot `arrived`, in a slot of its own.
+fn take(arrived: Option<usize>) -> Result<OwnedSlot, Exception> {
+    let missing = || Exception::new(Kind::Disconnected, "the supervisor gave no capability");
+    let taken = OwnedSlot::empty()
+        .ok_or_else(|| Exception::new(Kind::Overloaded, "the launcher has no more slots"))?;
+    let arrived = arrived.ok_or_else(missing)?;
+    let moved = slot(taken.number()).move_from(slot(arrived));
+    moved.map_err(|_| missing())?;
+    Ok(taken)
 }
 
-fn unanswered(_: sap_rt::sys::Error) -> Exception {
-    Exception::new(Kind::Disconnected, "the supervisor doesn't answer")
-}
-
-/// Whether the supervisor did what a call asked, by the `label` of its reply.
-fn supervised(label: usize) -> Result<(), Exception> {
-    let why = match u16::try_from(label).map(Status::try_from) {
-        Ok(Ok(Status::Ok)) => return Ok(()),
-        Ok(Ok(Status::OverLimit)) => "more memory than the launcher has",
-        Ok(Ok(Status::Full)) => "too many programs run",
-        _ => "the supervisor couldn't start it",
-    };
-    Err(Exception::new(Kind::Overloaded, why))
+/// Why there is no program to run: what the supervisor or the resolver said, if they
+/// did.
+fn unanswered(error: Error) -> Exception {
+    match error {
+        Error::Exception(exception) => exception,
+        _ => Exception::new(Kind::Disconnected, "the supervisor doesn't answer"),
+    }
 }

@@ -10,7 +10,7 @@
 
 use alloc::string::String;
 
-use sap_interfaces::supervisor_capnp::{OnEnd, component, route};
+use sap_interfaces::supervisor_capnp::{OnEnd, component, end, route};
 use sap_process::{parent, process_slot};
 use sap_rt::abi::fault;
 use sap_rt::sys::time;
@@ -19,7 +19,8 @@ use sap_rt::{exit, println};
 use crate::memory::Memory;
 use crate::message::{Kept, text};
 use crate::objects::{drop_original, free_place, new_badged, slot};
-use crate::supervisor::{API_BADGE, Answer, CLIENT_RIGHTS, INSTANCE_BADGE, StartError, Supervisor};
+use crate::serve::Reply;
+use crate::supervisor::{API_BADGE, CLIENT_RIGHTS, INSTANCE_BADGE, StartError, Supervisor};
 
 /// How many times in a row an instance may fail within a second of
 /// starting before the supervisor stops restarting it.
@@ -62,7 +63,7 @@ struct Pause {
     end: End,
 }
 
-/// How an instance or composition ended for good: the schema's `End`.
+/// How an instance or composition ended for good.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum End {
     /// It exited with this code.
@@ -71,6 +72,17 @@ pub enum End {
     Faulted(u64),
     /// It was stopped.
     Stopped,
+}
+
+impl End {
+    /// Write it into a message, as the schema's `End`.
+    pub fn write(self, mut to: end::Builder) {
+        match self {
+            End::Exited(code) => to.set_exited(code),
+            End::Faulted(label) => to.set_faulted(label),
+            End::Stopped => to.set_stopped(()),
+        }
+    }
 }
 
 impl Supervisor {
@@ -157,25 +169,25 @@ impl Supervisor {
     /// `caps` capabilities in the receive window: a question about a client of
     /// its exports or about a capability, a request about a channel or for its
     /// notification, its exit, or a fault. The last two end the instance, or
-    /// restart it if it failed and its component says so.
+    /// restart it if it failed and its component says so, and have no answer.
     pub fn serve_parent(
         &mut self,
         index: usize,
         label: usize,
         words: &[usize],
         caps: usize,
-    ) -> Answer {
+    ) -> Option<Reply> {
         let first = words.first().copied().unwrap_or(0);
         let name = &self.instance(index).name;
         let (success, end) = match label {
-            parent::CLIENT => return self.name_client(index, first),
-            parent::OPEN_CHANNEL => return self.open_channel(index, caps),
-            parent::TAKE_END => return self.take_end(index, first),
-            parent::ACCEPT_CHANNEL => return self.accept_channel(index, first),
-            parent::TAKE_BUFFER => return self.take_buffer(index, first),
-            parent::CLOSE_CHANNEL => return self.close_channel(index, first),
-            parent::INTERFACE => return self.own_interface(caps),
-            parent::NOTIFICATION => return self.give_notification(index),
+            parent::CLIENT => return Some(self.name_client(index, first)),
+            parent::OPEN_CHANNEL => return Some(self.open_channel(index, caps)),
+            parent::TAKE_END => return Some(self.take_end(index, first)),
+            parent::ACCEPT_CHANNEL => return Some(self.accept_channel(index, first)),
+            parent::TAKE_BUFFER => return Some(self.take_buffer(index, first)),
+            parent::CLOSE_CHANNEL => return Some(self.close_channel(index, first)),
+            parent::INTERFACE => return Some(self.own_interface(caps)),
+            parent::NOTIFICATION => return Some(self.give_notification(index)),
 
             parent::EXIT => {
                 if first == 0 {
@@ -198,7 +210,7 @@ impl Supervisor {
 
             _ => {
                 println!("supervisor: ignored a message from an instance with label {label}");
-                return Answer::Nothing;
+                return None;
             }
         };
 
@@ -214,7 +226,7 @@ impl Supervisor {
 
             OnEnd::Forget | OnEnd::Restart | OnEnd::EndComposition => self.finish(index, end),
         }
-        Answer::Nothing
+        None
     }
 
     /// Start instance `index` again after it failed, as `end`: at once the first

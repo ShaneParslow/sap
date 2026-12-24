@@ -22,7 +22,7 @@ use sap_interfaces::supervisor_capnp::OnEnd;
 use sap_process::parent;
 
 use crate::catalog::{self, exports_serving, manifest_of, name_of};
-use crate::{Refused, Status, refused, text};
+use crate::{Refused, refused, text};
 
 /// A component the resolver will add to the composition.
 pub struct Planned<'a> {
@@ -103,7 +103,7 @@ pub enum Route {
 
 /// Refuse a request because `what` in it can't be read.
 fn malformed(what: &str) -> Refused {
-    refused(Status::BadRequest, format!("malformed: {what}"))
+    refused(format!("malformed: {what}"))
 }
 
 /// The name in a request's `field`, which is of `what`. Not longer than a server
@@ -111,7 +111,7 @@ fn malformed(what: &str) -> Refused {
 fn name<'a>(field: capnp::Result<capnp::text::Reader<'a>>, what: &str) -> Result<&'a str, Refused> {
     let name = text(field).ok_or_else(|| malformed(what))?;
     if name.len() > parent::MAX_NAME {
-        return Err(refused(Status::BadRequest, format!("too long: {what}")));
+        return Err(refused(format!("too long: {what}")));
     }
     Ok(name)
 }
@@ -192,7 +192,7 @@ impl<'a> Planned<'a> {
             };
             if !is_allowed {
                 let why = format!("{}: no import {field} to bind", self.name);
-                return Err(refused(Status::BadRequest, why));
+                return Err(refused(why));
             }
         }
         Ok(())
@@ -226,7 +226,7 @@ fn bind_imports<'a>(
                 None => {
                     let name = &planned[index].name;
                     let why = format!("{name}.{field}: an argument the request doesn't give");
-                    return Err(refused(Status::BadRequest, why));
+                    return Err(refused(why));
                 }
             },
 
@@ -296,7 +296,7 @@ fn bind_interface<'a>(
         Err(why) => {
             let asker = &planned[index].name;
             let why = format!("{asker}.{field}: {why} (interface {interface:#x})");
-            Err(refused(Status::Unresolved, why))
+            Err(refused(why))
         }
     }
 }

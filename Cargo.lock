@@ -91,7 +91,7 @@ dependencies = [
  "sap-bindings",
  "sap-interfaces",
  "sap-process",
- "sap-ring",
+ "sap-rpc",
  "sap-rt",
 ]
 
@@ -260,6 +260,7 @@ dependencies = [
  "sap-interfaces",
  "sap-process",
  "sap-ring",
+ "sap-rpc",
  "sap-rt",
 ]
 
@@ -464,6 +465,7 @@ dependencies = [
  "sap-loader",
  "sap-process",
  "sap-ring",
+ "sap-rpc",
  "sap-rt",
 ]
 

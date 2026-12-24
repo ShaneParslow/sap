@@ -101,10 +101,9 @@ enum OnEnd {
   restart @2;
 }
 
-# Starting components at runtime. Calls follow the
-# convention in `README.md`; the reply's label is a `Status`.
-# TODO: capability fields once RPC brings capability tables (M6); a
-# component too large for one message (by page transfer).
+# Starting components at runtime. A component whose description is too long for a call
+# through the kernel goes on a channel, which any capability to the supervisor opens
+# (`sap_rt::channels`).
 interface Supervisor {
   # Start `component`, as its caller's: named "caller/name" (unique while
   # it runs), its memory a child of its caller's account (the caller pays,
@@ -112,13 +111,9 @@ interface Supervisor {
   # routes may be `passed` capabilities, exports the caller imports itself
   # (re-badged for it), its own endpoint, and `supervisor`; never what the
   # supervisor holds. Its end is `forget` or `restart`.
-  # Capabilities in: the passed capabilities, in order.
-  # Out on `ok`: `instance`, then a capability to call each of its exports,
-  # in the component's order.
-  # Status: `badRequest` (a malformed request or a route it may not have),
-  # `noSuchProgram`, `overLimit` (more than the account has), `full`
-  # (too many components, here or in all),
-  # `loadFailed`.
+  # `exports` has a capability to call each of its exports, in the component's order.
+  # Fails if the request is malformed or has a route it may not have, or the supervisor
+  # has no such program. Overloaded: it takes more than the account has.
   start @0 (component :Component, passed :List(Cap))
       -> (instance :Instance, exports :List(Cap));
 
@@ -131,9 +126,6 @@ interface Supervisor {
   # whose end is `endComposition` ends, when every member has ended for
   # good, by `Instance.stop`, or with its caller; what still runs is
   # stopped.
-  # Capabilities in: the passed capabilities, in order.
-  # Out on `ok`: `compositions`, `instance`.
-  # Status: `badRequest`, `full`.
   compose @1 (passed :List(Cap))
       -> (compositions :Compositions, instance :Instance);
 }
@@ -147,7 +139,8 @@ struct Cap {
 interface Instance {
   # Wait for it to end for good (a restart isn't an end). Once
   # answered, the handle stops working. One waiter at a time: a second
-  # `wait` while one is pending is `badRequest`.
+  # `wait` while one is pending fails, and so does one started on a channel without
+  # waiting for its answer.
   wait @0 () -> (end :End);
 
   # Stop it, for good. Stopping one that has ended does nothing.
@@ -165,20 +158,10 @@ struct End {
   }
 }
 
-# The label of a reply to the Supervisor interface.
-enum Status {
-  ok @0;
-  badRequest @1;
-  noSuchProgram @2;
-  overLimit @3;
-  full @4;
-  loadFailed @5;
-}
-
 # Adding components to a composition at runtime. Components are added one
-# call each (a call carries at most 120 words), each one's exports made as
-# it is added, and started together by `enact`, so a client added before
-# its server still reaches it.
+# call each, on a channel if they are long, each one's exports made as it is
+# added, and started together by `enact`, so a client added before its server
+# still reaches it.
 #
 # The supervisor's own composition has one, which the supervisor holds as
 # "compositions", for the resolver: its components are the supervisor's, paid from its account
@@ -188,15 +171,14 @@ enum Status {
 # the caller. A composition made by `Supervisor.compose` has its own, with
 # its caller's authority instead (`compose`).
 #
-# Calls follow `README.md`; the reply's label is a `Status`.
 # TODO: capabilities to call the members' exports, for whoever adds them.
 # TODO: reconcile: stop and replace what a new composition drops or
 # changes (design/processes.md).
 interface Compositions {
-  # Status: `badRequest` (malformed, a name in use, an export declared
-  # twice, a route not granted).
+  # Fails if it is malformed, its name is in use, an export is declared twice, or a
+  # route isn't granted.
   add @0 (component :Component) -> ();
   # Start everything added since the last `enact`, in the order added.
-  # Status: the first failure's; what started before it keeps running.
+  # Fails as the first that can't be started does; what started before it keeps running.
   enact @1 () -> ();
 }

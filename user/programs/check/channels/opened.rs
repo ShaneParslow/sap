@@ -8,9 +8,8 @@ use alloc::vec;
 use capnp::message::{Builder, SingleSegmentAllocator};
 use sap_interfaces::rpc::{calls, log};
 use sap_interfaces::supervisor_capnp::OnEnd;
-use sap_interfaces::words;
 use sap_process::process_slot;
-use sap_ring::as_bytes_mut;
+use sap_ring::{as_bytes, as_bytes_mut};
 use sap_rpc::{
     Caller, Connection, Error, Give, Import, MAX_CAPABILITIES, OPEN_CALLS, Object, OnConnection,
     Sent, Stash, Window, label,
@@ -27,8 +26,8 @@ use crate::Env;
 use crate::accounts::used_and_unreserved;
 use crate::components::peer_capnp::peer_bootstrap;
 use crate::processes::{
-    Component, Ended, Mode, To, add, compose, crash, enact, peer_bootstrap, start, start_call,
-    stop, wait,
+    Component, Ended, Mode, To, add, compose, crash, describe, enact, peer_bootstrap, start, stop,
+    wait,
 };
 
 /// Where check maps its ends.
@@ -297,7 +296,7 @@ fn check_orphaned_channel(info: &Env) {
         reservation: 0,
         ..Component::new("client", &info.peer_hash, &bootstrap[..len])
     };
-    let (call, call_len) = start_call(&client);
+    let description = describe(&client);
 
     let mut scratch = [0u64; MAX_MESSAGE_LENGTH];
     let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
@@ -305,7 +304,7 @@ fn check_orphaned_channel(info: &Env) {
     let mut bootstrap = message.init_root::<peer_bootstrap::Builder>();
     bootstrap.set_endpoint(0);
     let mut mode = bootstrap.init_mode();
-    mode.set_start_and_exit(words::bytes(&call[..call_len]));
+    mode.set_start_and_exit(as_bytes(&description));
     let starter = Component {
         routes: &[To::Supervisor, To::Client("keeper", "service")],
         reservation: 3 << 20,
@@ -359,9 +358,13 @@ fn check_kept_channel(info: &Env) {
     let (cap, handle) = compose(info, &[]).expect("compose");
     let before = used();
     assert!(before > before_all.0, "a composition isn't free");
-    assert_eq!((add(cap, &server), add(cap, &client)), (0, 0), "add");
+    assert_eq!(
+        (add(cap, &server), add(cap, &client)),
+        (Ok(()), Ok(())),
+        "add"
+    );
     assert_eq!(used(), before + 2 * FIXED, "what they cost, not started");
-    assert_eq!(enact(cap), 0, "enact");
+    assert_eq!(enact(cap), Ok(()), "enact");
     // The server's own account is left, too.
     let server = PEER + PAGE + ACCOUNT_COST;
     wait_until_used(info, before + server + 2 * FIXED + CHANNEL);
@@ -455,18 +458,12 @@ fn check_server(info: &Env, room: &Room, window: Window) {
     let mut connection = connect(room, server, &mut buffer, window);
     let object = connection.adopt(Give::copy(server), &mut memory);
     let object = object.expect("adopt");
-    for refused in [
-        server,
-        info.resolver,
-        info.supervisor,
-        process_slot::ACCOUNT,
-        handle,
-    ] {
+    for refused in [server, process_slot::PARENT, process_slot::ACCOUNT] {
         let result = room.open(1, refused, &mut [0; WORDS]).map(drop);
         assert_eq!(
             result,
             Err(channels::Error::Refused),
-            "a second one, a server that takes none, and other capabilities"
+            "a second one, and capabilities to no server"
         );
     }
 
@@ -707,10 +704,12 @@ fn reverse(client: &mut calls::Client<impl Caller>) -> Result<(), Error> {
 }
 
 /// Have `run` use a channel to the server of the object whose capability is in
-/// slot `object`: with the connection, the object on it, and words for the
-/// messages of its calls. Everything is given back afterwards.
+/// slot `object`: with the connection, whose answers' capabilities arrive in `window`,
+/// the object on it, and words for the messages of its calls. Everything is given back
+/// afterwards.
 pub fn with_channel<R>(
     object: usize,
+    window: Window,
     run: impl FnOnce(&mut Connection, &Import, &mut [u64]) -> R,
 ) -> R {
     let count = Room::slots(1);
@@ -720,7 +719,7 @@ pub fn with_channel<R>(
     let mut words = vec![0; MAX_ANSWER + 32];
 
     let opened = room.open(0, object, &mut buffer).expect("open a channel");
-    let mut connection = opened.connect(Window::NONE, Stash::none());
+    let mut connection = opened.connect(window, Stash::none());
     let adopted = connection.adopt(Give::copy(object), &mut words);
     let adopted = adopted.expect("adopt the object");
     let done = run(&mut connection, &adopted, &mut words);

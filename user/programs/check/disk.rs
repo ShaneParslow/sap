@@ -235,7 +235,7 @@ fn by_kernel(disk: impl Fn() -> Object, words: &mut [u64], first: u64, size: u64
 
 /// Calls on a channel, of as many blocks as one may have; and how long they take.
 fn on_channel(info: &Env, disk: usize, first: u64, max: u32) {
-    with_channel(disk, |connection, on_disk, words| {
+    with_channel(disk, Window::NONE, |connection, on_disk, words| {
         let all = blocks(CHANNEL_SEED, max as usize);
         write(connection.object(on_disk), words, first, &all).expect("write");
         let found = read(connection.object(on_disk), words, first, max);
@@ -267,7 +267,7 @@ fn on_channel(info: &Env, disk: usize, first: u64, max: u32) {
 
 /// Start writes, and return while they are under way.
 fn stopped_while_writing(disk: usize, first: u64, seed: u64, max: u32) {
-    with_channel(disk, |connection, on_disk, words| {
+    with_channel(disk, Window::NONE, |connection, on_disk, words| {
         let data = blocks(seed, max as usize);
         for _ in 0..3 {
             let mut client = block_device::Client(connection.object(on_disk));
@@ -288,7 +288,7 @@ pub fn fill(manager: &Manager, byte: u8) {
 
     let disk = manager.disk(0).expect("the disk");
     let data = [byte; 8 * BLOCK];
-    with_channel(disk.number(), |connection, on_disk, words| {
+    with_channel(disk.number(), Window::NONE, |connection, on_disk, words| {
         for first in (0..BLOCKS).step_by(8) {
             write(connection.object(on_disk), words, first, &data).expect("write");
         }
@@ -299,7 +299,7 @@ pub fn fill(manager: &Manager, byte: u8) {
 /// Whether what `fill` writes to is all `byte`.
 pub fn is_filled(manager: &Manager, byte: u8) -> bool {
     let disk = manager.disk(0).expect("the disk");
-    with_channel(disk.number(), |connection, on_disk, words| {
+    with_channel(disk.number(), Window::NONE, |connection, on_disk, words| {
         (0..256).all(|block| {
             let found = read(connection.object(on_disk), words, block * 8, 8);
             found.expect("read").iter().all(|&found| found == byte)

@@ -28,7 +28,7 @@ use sap_interfaces::resolver_capnp::catalog_entry;
 
 use crate::catalog::{self, manifest_of};
 use crate::plan::{Planned, Route};
-use crate::{Refused, Status, refused, text};
+use crate::{Refused, refused, text};
 
 /// The bits of a pointer that say its kind, and the kinds.
 const KIND: u64 = 3;
@@ -52,7 +52,7 @@ pub fn build(planned: &Planned, programs: &[catalog_entry::Reader]) -> Result<Ve
     };
     let bad = |why: &str| {
         let why = format!("{}: settings {why}", planned.name);
-        refused(Status::BadRequest, why)
+        refused(why)
     };
 
     let mut message = if planned.settings.is_empty() {

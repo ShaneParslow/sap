@@ -35,11 +35,14 @@ mod channels;
 use capnp::message::{Builder, Reader, ReaderOptions, SegmentArray, SingleSegmentAllocator};
 use components::peer_capnp::peer_bootstrap;
 use components::peer_capnp::peer_bootstrap::mode::{self, Which as Mode};
-use sap_interfaces::methods::{instance, restartable, supervisor};
+use sap_interfaces::methods::restartable;
 use sap_interfaces::restartable_capnp::restartable::count_results;
+use sap_interfaces::rpc::{instance, supervisor};
+use sap_interfaces::supervisor_capnp::component;
 use sap_interfaces::words;
 use sap_process::{Startup, parent, process_slot};
 use sap_ring::as_bytes_mut;
+use sap_rpc::{Object, Window};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::object;
 use sap_rt::address::mapped;
@@ -190,21 +193,35 @@ fn crash() {
     let _ = unsafe { core::ptr::read_volatile(mapped::<usize>(0x1000)) };
 }
 
-/// Start the component that `call` describes, the words of a call to
-/// `Supervisor.start`, wait for it to end, and exit: with 0 if both worked.
-fn start_and_exit(peer: Peer, call: &[u8]) {
-    let mut words = [0usize; MAX_MESSAGE_LENGTH];
-    for (word, bytes) in words.iter_mut().zip(call.chunks_exact(8)) {
-        *word = usize::from_le_bytes(bytes.try_into().expect("8 bytes"));
-    }
-    let words = &words[..call.len() / 8];
+/// Start the component that `description` has, a message, wait for it to end, and exit:
+/// with 0 if both worked.
+fn start_and_exit(peer: Peer, description: &[u8]) {
+    let segments = [description];
+    let reader = Reader::new(SegmentArray::new(&segments), ReaderOptions::new());
+    let component = reader.get_root::<component::Reader>();
+    let component = component.expect("peer: a component");
 
-    let handle = peer.free;
-    endpoint::set_receive_window(slot(handle), 1);
-    let started = endpoint::call(peer.endpoint, supervisor::START, words, &[], &mut []);
-    let ended = endpoint::call(handle, instance::WAIT, &[], &[], &mut [0; 8]);
-    let is_ok = |reply: Result<endpoint::Received, _>| reply.is_ok_and(|r| r.info.label() == 0);
-    sap_rt::exit(!(is_ok(started) && is_ok(ended)) as usize)
+    let mut supervisor = supervisor::Client(Object {
+        capability: peer.endpoint,
+        window: Window {
+            space: process_slot::CNODE,
+            first: peer.free,
+            count: 1,
+        },
+    });
+    let mut words = [0; MAX_MESSAGE_LENGTH];
+    let started = supervisor.start(&mut words, |mut params, _| {
+        let set = params.set_component(component);
+        set.expect("peer: a component that can be read");
+    });
+    let started = started.expect("peer: start");
+    let results = started.get().expect("peer: start's results");
+    let handle = results.instance_slot(&started.capabilities());
+
+    let mut words = [0; MAX_MESSAGE_LENGTH];
+    let mut instance = instance::Client(Object::new(handle.expect("peer: a handle")));
+    let ended = instance.wait(&mut words, |_, _| ());
+    sap_rt::exit(ended.is_err() as usize)
 }
 
 /// Make a reply object, from a page of this process's account, with the two

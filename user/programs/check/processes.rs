@@ -2,24 +2,23 @@
 //! the Supervisor interface; the supervisor's exports as the log shows them; and
 //! restart.
 
+use crate::channels::with_channel;
 use crate::components::counter_capnp::counter_bootstrap;
 use crate::components::peer_capnp::peer_bootstrap;
 use crate::{Env, expect, slot, untyped_at_least};
+use alloc::vec;
 use alloc::vec::Vec;
-use capnp::message::{Builder, SingleSegmentAllocator};
+use capnp::message::{Builder, Reader, ReaderOptions, SegmentArray, SingleSegmentAllocator};
 use sap_interfaces::log_capnp::log::{write_params, write_results};
-use sap_interfaces::methods::{compositions, instance, restartable, supervisor};
+use sap_interfaces::methods::restartable;
 use sap_interfaces::restartable_capnp::restartable::count_results;
-use sap_interfaces::rpc::log;
-use sap_interfaces::supervisor_capnp::compositions::add_params;
-use sap_interfaces::supervisor_capnp::instance::wait_results;
-use sap_interfaces::supervisor_capnp::supervisor::start_params;
-use sap_interfaces::supervisor_capnp::{OnEnd, Status, component, end};
+use sap_interfaces::rpc::{compositions, instance, log, supervisor};
+use sap_interfaces::supervisor_capnp::{OnEnd, component, end};
 use sap_interfaces::words;
 use sap_loader::{self as loader, Give, LAUNCH, Launch, LoadError, Parent, Slots};
 use sap_process::{parent, process_slot};
-use sap_ring::as_bytes_mut;
-use sap_rpc::{Caller, Kind, Method, Object};
+use sap_ring::{as_bytes, as_bytes_mut};
+use sap_rpc::{CALL_WORDS, CAPABILITY_WORDS, Caller, Exception, Kind, Method, Object, Window};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::{attr, error, fault, object, rights};
 use sap_rt::sys::Error;
@@ -397,42 +396,115 @@ pub fn fill(mut c: component::Builder, component: &Component) {
     }
 }
 
-/// The words of a call to `Supervisor.start` with `component`, and how many.
-pub fn start_call(component: &Component) -> ([usize; MAX_MESSAGE_LENGTH], usize) {
-    let mut scratch = [0u64; 128];
+/// The description of `component`, as a message.
+pub fn describe(component: &Component) -> Vec<u64> {
+    let mut scratch = vec![0; 128 + component.bootstrap.len() / 8];
     let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
     let mut message = Builder::new(&mut allocator);
-    let params = message.init_root::<start_params::Builder>();
-    fill(params.init_component(), component);
+    fill(message.init_root(), component);
 
-    let mut words = [0usize; MAX_MESSAGE_LENGTH];
-    let len = words::pack(&message, &mut words).expect("start: the request fits a message");
-    (words, len)
+    let segments = message.get_segments_for_output();
+    let (words, _) = segments[0].as_chunks();
+    words.iter().map(|&word| u64::from_le_bytes(word)).collect()
+}
+
+/// Have `read` read the component that `description` has.
+fn described<R>(description: &[u64], read: impl FnOnce(component::Reader) -> R) -> R {
+    let segments = [as_bytes(description)];
+    let reader = Reader::new(SegmentArray::new(&segments), ReaderOptions::new());
+    read(reader.get_root().expect("a component"))
+}
+
+/// Memory for the messages of one call through the kernel.
+const WORDS: [u64; MAX_MESSAGE_LENGTH] = [0; MAX_MESSAGE_LENGTH];
+
+/// Why the supervisor or the resolver refused, if that is why there is no result.
+pub fn refused<T>(result: Result<T, sap_rpc::Error>) -> Result<T, Exception> {
+    result.map_err(|error| match error {
+        sap_rpc::Error::Exception(exception) => exception,
+        error => panic!("a call failed: {error:?}"),
+    })
+}
+
+/// The supervisor's reasons to refuse a component.
+pub fn bad_component() -> Exception {
+    Exception::failed("malformed, or more than it may have")
+}
+
+pub fn no_such_program() -> Exception {
+    Exception::failed("no such program")
+}
+
+pub fn over_limit() -> Exception {
+    Exception::new(Kind::Overloaded, "more memory than the account has")
+}
+
+/// Move the capability in slot `from`, where it arrived, to the empty slot `to`.
+fn keep(from: Option<usize>, to: usize) {
+    let from = from.expect("a capability in the results");
+    let kept = slot(to).move_from(slot(from));
+    kept.expect("keep a capability");
 }
 
 /// `Supervisor.start` with `component`, which check's account pays for, with
 /// `passed` (copied); the handle's slot and the first of its exports'
-/// capabilities, or the reply's label.
-pub fn start(info: &Env, component: &Component, passed: &[usize]) -> Result<(usize, usize), usize> {
-    let (words, len) = start_call(component);
-    let caps: Vec<_> = passed
-        .iter()
-        .map(|&cap| endpoint::Give::copy(cap))
-        .collect();
-    let back = slots::alloc_range(1 + component.exports.len()).expect("slots");
-    endpoint::set_receive_window(slot(back), 1 + component.exports.len());
-    let reply = endpoint::call(
-        info.supervisor,
-        supervisor::START,
-        &words[..len],
-        &caps,
-        &mut [],
-    )
-    .expect("start: call");
-    match reply.info.label() {
-        0 => Ok((back, back + 1)),
-        label => Err(label),
+/// capabilities. A long description goes on a channel.
+pub fn start(
+    info: &Env,
+    component: &Component,
+    passed: &[usize],
+) -> Result<(usize, usize), Exception> {
+    let description = describe(component);
+    let count = 1 + component.exports.len();
+    let window = Window {
+        space: process_slot::CNODE,
+        first: slots::alloc_range(count).expect("slots"),
+        count,
+    };
+
+    // The params' pointers to the component and to the list of what is passed.
+    let capabilities = 2 + passed.len() * (1 + CAPABILITY_WORDS);
+    let length = CALL_WORDS + 2 + description.len() + capabilities;
+    let started = if length <= MAX_MESSAGE_LENGTH {
+        let capability = info.supervisor;
+        let mut supervisor = supervisor::Client(Object { capability, window });
+        start_on(&mut supervisor, &mut WORDS.clone(), &description, passed)
+    } else {
+        with_channel(info.supervisor, window, |connection, supervisor, words| {
+            let mut supervisor = supervisor::Client(connection.object(supervisor));
+            start_on(&mut supervisor, words, &description, passed)
+        })
+    };
+    slots::free_range(window.first, count);
+    refused(started)
+}
+
+/// `start`, by whichever way `supervisor` is called.
+fn start_on(
+    supervisor: &mut supervisor::Client<impl Caller>,
+    words: &mut [u64],
+    description: &[u64],
+    passed: &[usize],
+) -> Result<(usize, usize), sap_rpc::Error> {
+    let started = supervisor.start(words, |mut params, gives| {
+        let set = described(description, |component| params.set_component(component));
+        set.expect("start: a component");
+        let mut list = params.init_passed(passed.len() as u32);
+        for (i, &cap) in passed.iter().enumerate() {
+            let mut entry = list.reborrow().get(i as u32);
+            entry.give_capability(gives, sap_rpc::Give::copy(cap));
+        }
+    })?;
+
+    let results = started.get()?;
+    let exports = results.get_exports().expect("start: its exports");
+    let capabilities = started.capabilities();
+    let kept = slots::alloc_range(1 + exports.len() as usize).expect("slots");
+    keep(results.instance_slot(&capabilities), kept);
+    for (i, export) in exports.iter().enumerate() {
+        keep(export.capability_slot(&capabilities), kept + 1 + i);
     }
+    Ok((kept, kept + 1))
 }
 
 /// `Restartable.count` on `cap`: how many calls the serving process has
@@ -464,21 +536,13 @@ pub enum Ended {
     Stopped,
 }
 
-/// `wait` on `handle`: how the instance ended, or the reply's label if it
-/// isn't `ok`. The kernel answers a call through an empty slot with the
-/// label `FAILED_LOOKUP`.
-pub fn wait(handle: usize) -> Result<Ended, usize> {
-    let mut out = [0usize; 8];
-    let reply = endpoint::call(handle, instance::WAIT, &[], &[], &mut out).expect("wait: call");
-    if reply.info.label() != Status::Ok as usize {
-        return Err(reply.info.label());
-    }
-    let segment = [words::bytes(&out[..reply.info.length()])];
-    let message = words::reader(&segment);
-    let end = message
-        .get_root::<wait_results::Reader>()
-        .and_then(|r| r.get_end())
-        .expect("wait: the results");
+/// `wait` on `handle`: how the instance ended. The kernel answers a call through an empty
+/// slot with the error `FAILED_LOOKUP`.
+pub fn wait(handle: usize) -> Result<Ended, sap_rpc::Error> {
+    let mut words = WORDS;
+    let mut instance = instance::Client(Object::new(handle));
+    let ended = instance.wait(&mut words, |_, _| ())?;
+    let end = ended.get()?.get_end().expect("wait: the results");
     Ok(match end.which().expect("wait: how it ended") {
         end::Exited(code) => Ended::Exited(code),
         end::Faulted(fault) => Ended::Faulted(fault),
@@ -487,52 +551,67 @@ pub fn wait(handle: usize) -> Result<Ended, usize> {
 }
 
 pub fn stop(handle: usize) {
-    let reply = endpoint::call(handle, instance::STOP, &[], &[], &mut []).expect("stop: call");
-    assert_eq!(reply.info.label(), Status::Ok as usize, "stop");
+    let mut words = WORDS;
+    let mut instance = instance::Client(Object::new(handle));
+    let stopped = instance.stop(&mut words, |_, _| ());
+    stopped.expect("stop");
 }
 
 /// `Supervisor.compose`, which check's account pays for, with `passed` (copied):
-/// the capability to add to the composition and its handle, or the reply's
-/// label.
-pub fn compose(info: &Env, passed: &[usize]) -> Result<(usize, usize), usize> {
-    let caps: Vec<_> = passed
-        .iter()
-        .map(|&cap| endpoint::Give::copy(cap))
-        .collect();
+/// the capability to add to the composition and its handle.
+pub fn compose(info: &Env, passed: &[usize]) -> Result<(usize, usize), Exception> {
+    let window = Window {
+        space: process_slot::CNODE,
+        first: slots::alloc_range(2).expect("slots"),
+        count: 2,
+    };
+    let mut supervisor = supervisor::Client(Object {
+        capability: info.supervisor,
+        window,
+    });
+    let mut words = WORDS;
+    let composed = supervisor.compose(&mut words, |params, gives| {
+        let mut list = params.init_passed(passed.len() as u32);
+        for (i, &cap) in passed.iter().enumerate() {
+            let mut entry = list.reborrow().get(i as u32);
+            entry.give_capability(gives, sap_rpc::Give::copy(cap));
+        }
+    });
 
-    let back = slots::alloc_range(2).expect("slots");
-    endpoint::set_receive_window(slot(back), 2);
-    let reply = endpoint::call(info.supervisor, supervisor::COMPOSE, &[], &caps, &mut [])
-        .expect("compose: call");
-    match reply.info.label() {
-        0 => Ok((back, back + 1)),
-        label => Err(label),
-    }
+    let kept = refused(composed).map(|composed| {
+        let results = composed.get().expect("compose: the results");
+        let capabilities = composed.capabilities();
+        let kept = slots::alloc_range(2).expect("slots");
+        keep(results.compositions_slot(&capabilities), kept);
+        keep(results.instance_slot(&capabilities), kept + 1);
+        (kept, kept + 1)
+    });
+    slots::free_range(window.first, window.count);
+    kept
 }
 
-/// `Compositions.add` of `component` on `cap`: the reply's label.
-pub fn add(cap: usize, component: &Component) -> usize {
-    let mut scratch = [0u64; 128];
-    let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
-    let mut message = Builder::new(&mut allocator);
-    fill(
-        message.init_root::<add_params::Builder>().init_component(),
-        component,
-    );
-    let mut words = [0usize; 120];
-    let len = words::pack(&message, &mut words).expect("add: the component fits a message");
-    endpoint::call(cap, compositions::ADD, &words[..len], &[], &mut [])
-        .expect("add: call")
-        .info
-        .label()
+/// `Compositions.add` of `component` on `cap`.
+pub fn add(cap: usize, component: &Component) -> Result<(), Exception> {
+    refused(add_to(Object::new(cap), component))
 }
 
-/// `Compositions.enact` on `cap`: the reply's label.
-pub fn enact(cap: usize) -> usize {
-    endpoint::call(cap, compositions::ENACT, &[], &[], &mut [])
-        .expect("enact: call")
-        .info
-        .label()
+/// The same on `object`, whatever answers there.
+pub fn add_to(object: Object, component: &Component) -> Result<(), sap_rpc::Error> {
+    let description = describe(component);
+    let mut words = WORDS;
+    let mut compositions = compositions::Client(object);
+    let added = compositions.add(&mut words, |mut params, _| {
+        let set = described(&description, |component| params.set_component(component));
+        set.expect("add: a component");
+    });
+    added.map(drop)
+}
+
+/// `Compositions.enact` on `cap`.
+pub fn enact(cap: usize) -> Result<(), Exception> {
+    let mut words = WORDS;
+    let mut compositions = compositions::Client(Object::new(cap));
+    refused(compositions.enact(&mut words, |_, _| ()).map(drop))
 }
 
 /// A counter's bootstrap message and its length: imports `service` then
@@ -567,8 +646,7 @@ pub fn check_compose(info: &Env) {
         on_end: OnEnd::Restart,
         ..Component::new("server", &info.peer_hash, &server_bootstrap[..server_len])
     };
-    let ok = Status::Ok as usize;
-    assert_eq!(add(cap, &server), ok, "a server");
+    assert_eq!(add(cap, &server), Ok(()), "a server");
     let (client_bootstrap, client_len) = counter(2);
     let client = Component {
         routes: &[To::Client("server", "service"), To::Client("log", "log")],
@@ -579,7 +657,7 @@ pub fn check_compose(info: &Env) {
             &client_bootstrap[..client_len],
         )
     };
-    let bad = Status::BadRequest as usize;
+    let bad = Err(bad_component());
     assert_eq!(
         add(
             cap,
@@ -593,11 +671,11 @@ pub fn check_compose(info: &Env) {
     );
     assert_eq!(
         add(cap, &client),
-        ok,
+        Ok(()),
         "a client of the server and of the caller's log"
     );
     assert_eq!(add(cap, &client), bad, "a name in use");
-    assert_eq!(enact(cap), ok, "enact");
+    assert_eq!(enact(cap), Ok(()), "enact");
     assert_eq!(
         wait(handle),
         Ok(Ended::Exited(0)),
@@ -622,7 +700,11 @@ pub fn check_compose(info: &Env) {
             routes: &[To::Client(component, export), To::Client("log", "log")],
             ..client
         };
-        assert_eq!(add(cap, &orphan), ok, "a client added before its server");
+        assert_eq!(
+            add(cap, &orphan),
+            Ok(()),
+            "a client added before its server"
+        );
         assert_eq!(
             enact(cap),
             bad,
@@ -635,8 +717,8 @@ pub fn check_compose(info: &Env) {
 
     // Stopped before it ends.
     let (cap, handle) = compose(info, &[]).expect("compose");
-    assert_eq!(add(cap, &server), ok, "a server");
-    assert_eq!(enact(cap), ok, "enact");
+    assert_eq!(add(cap, &server), Ok(()), "a server");
+    assert_eq!(enact(cap), Ok(()), "enact");
     stop(handle);
     assert_eq!(wait(handle), Ok(Ended::Stopped));
     assert_eq!(used(), before, "a stopped composition's memory comes back");
@@ -683,7 +765,7 @@ pub fn check_instances(info: &Env) {
     assert_eq!(used(), before, "the caller's memory comes back");
     assert_eq!(
         wait(handle),
-        Err(error::FAILED_LOOKUP),
+        Err(sap_rpc::Error::Kernel(Error(error::FAILED_LOOKUP))),
         "the handle is gone after the wait"
     );
 
@@ -726,7 +808,7 @@ pub fn check_instances(info: &Env) {
     assert!(used() >= before + (1 << 20), "the caller pays for it");
     assert_eq!(
         start(info, &serves, &[ep]).err(),
-        Some(Status::BadRequest as usize),
+        Some(bad_component()),
         "a name already running"
     );
     stop(handle);
@@ -783,95 +865,70 @@ pub fn check_instances(info: &Env) {
     assert_eq!(wait(handle), Ok(Ended::Exited(5)));
 
     // Refusals.
-    let refused = |component: &Component, passed: &[usize]| start(info, component, passed).err();
-    let bad = Some(Status::BadRequest as usize);
+    let try_start = |component: &Component| start(info, component, &[]).err();
+    let bad = Some(bad_component());
     let base = Component::new("refused", &peer, &bootstrap[..len]);
     assert_eq!(
-        refused(
-            &Component {
-                program: &[0; 32],
-                ..base
-            },
-            &[]
-        ),
-        Some(Status::NoSuchProgram as usize),
+        try_start(&Component {
+            program: &[0; 32],
+            ..base
+        }),
+        Some(no_such_program()),
         "an unknown program"
     );
     assert_eq!(
-        refused(
-            &Component {
-                program: &peer[..31],
-                ..base
-            },
-            &[]
-        ),
+        try_start(&Component {
+            program: &peer[..31],
+            ..base
+        }),
         bad,
         "a short hash"
     );
     assert_eq!(
-        refused(
-            &Component {
-                routes: &[To::Client("memory", "account")],
-                ..base
-            },
-            &[]
-        ),
+        try_start(&Component {
+            routes: &[To::Client("memory", "account")],
+            ..base
+        }),
         bad,
         "an export the caller doesn't import"
     );
     assert_eq!(
-        refused(
-            &Component {
-                routes: &[To::Held("asidPool")],
-                ..base
-            },
-            &[]
-        ),
+        try_start(&Component {
+            routes: &[To::Held("asidPool")],
+            ..base
+        }),
         bad,
         "what the supervisor holds"
     );
     assert_eq!(
-        refused(
-            &Component {
-                routes: &[To::Passed(0)],
-                ..base
-            },
-            &[]
-        ),
+        try_start(&Component {
+            routes: &[To::Passed(0)],
+            ..base
+        }),
         bad,
         "a capability not passed"
     );
     assert_eq!(
-        refused(
-            &Component {
-                routes: &[To::Serve],
-                ..base
-            },
-            &[]
-        ),
+        try_start(&Component {
+            routes: &[To::Serve],
+            ..base
+        }),
         bad,
         "its endpoint, without an export"
     );
     assert_eq!(
-        refused(
-            &Component {
-                reservation: 1 << 30,
-                ..base
-            },
-            &[]
-        ),
-        Some(Status::OverLimit as usize),
+        try_start(&Component {
+            reservation: 1 << 30,
+            ..base
+        }),
+        Some(over_limit()),
         "more than the caller has"
     );
-    // Not a message: a root pointer to a struct far past the words.
-    let broken = [(1000 << 2) | (1 << 32)];
-    let reply = endpoint::call(info.supervisor, supervisor::START, &broken, &[], &mut [])
-        .expect("start: call");
-    assert_eq!(
-        reply.info.label(),
-        Status::BadRequest as usize,
-        "a malformed request"
-    );
+    // No component at all.
+    let mut words = WORDS;
+    let mut supervisor = supervisor::Client(Object::new(info.supervisor));
+    let nothing = supervisor.start(&mut words, |_, _| ()).map(drop);
+    assert_eq!(refused(nothing), Err(bad_component()), "no component");
     assert_eq!(used(), before, "refusals cost nothing");
 
     expect("revoke", slot(region).revoke(), Ok(()));
@@ -943,9 +1000,9 @@ fn check_two_exports(info: &Env) {
         exports: &["first", "first"],
         ..two
     };
-    let refused = start(info, &twice, &[]).err();
-    let bad = Some(Status::BadRequest as usize);
-    assert_eq!(refused, bad, "two exports with one name");
+    let twice = start(info, &twice, &[]).err();
+    let bad = Some(bad_component());
+    assert_eq!(twice, bad, "two exports with one name");
 
     let (handle, first) = start(info, &two, &[]).expect("start with two exports");
     for (export, number) in [(first, 0), (first + 1, 1), (first, 0)] {

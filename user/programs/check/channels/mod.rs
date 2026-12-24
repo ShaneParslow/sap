@@ -15,8 +15,9 @@ mod hostile;
 mod measure;
 mod messages;
 mod opened;
+mod supervisor;
 
-pub use calls::{check_calls, measure_methods};
+pub use calls::{check_calls, is_exception, measure_methods, record};
 pub use capabilities::check_capabilities;
 pub use capnp::check_capnp;
 pub use clients::check_many_clients;
@@ -25,6 +26,7 @@ pub use hostile::{Random, check_hostile};
 pub use measure::{measure_calls, measure_transfer, microseconds, time};
 pub use messages::check_messages;
 pub use opened::{check_opened, wait_until_used, with_channel};
+pub use supervisor::check_supervisor_channel;
 
 use sap_channel::{Capabilities, Channel, End, MAX_CAPABILITIES, SLOT_BITS, signal};
 use sap_loader::{self as loader, Give, LAUNCH, Launch, Parent, Slots};

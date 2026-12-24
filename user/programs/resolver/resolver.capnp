@@ -11,6 +11,7 @@ using Resolver = import "/system/resolver.capnp";
 # request.
 struct ResolverBootstrap $Component.program("resolver")
     $Component.exports([(name = "resolver", interface = "system/resolver.capnp:Resolver")])
+    $Component.takesChannels
     $Component.defaultLimits((memory = (reservation = 4194304, limit = 4194304, processBits = 21),
                               priority = 255, cnodeBits = 8, stackPages = 16)) {
   programs @0 :List(Resolver.CatalogEntry);

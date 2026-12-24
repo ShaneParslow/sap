@@ -12,24 +12,26 @@
 
 use alloc::string::String;
 
-use sap_interfaces::supervisor_capnp::compositions::add_params;
-use sap_interfaces::supervisor_capnp::{OnEnd, Status, component, route};
-use sap_interfaces::{methods, words};
-use sap_rt::abi::message::{MAX_EXTRA_CAPS, MAX_MESSAGE_LENGTH};
-use sap_rt::abi::rights;
+use sap_interfaces::rpc;
+use sap_interfaces::supervisor_capnp::compositions::{
+    add_params, add_results, enact_params, enact_results,
+};
+use sap_interfaces::supervisor_capnp::{OnEnd, component, route};
+use sap_rpc::{Exception, Gives, Request};
+use sap_rt::abi::message::MAX_EXTRA_CAPS;
 
 use crate::exports::ExportId;
 use crate::memory::Memory;
 use crate::message::{Kept, text};
 use crate::objects::{free_place, new_badged};
-use crate::supervisor::{Answer, CLIENT_RIGHTS, COMPOSITIONS_BADGE, StartError, Supervisor};
+use crate::supervisor::{CLIENT_RIGHTS, COMPOSITIONS_BADGE, StartError, Supervisor};
 
-/// Check that `component` is no longer than the message it came in: one that
-/// measures more is described by pointers that lead to the same place, and would
-/// take more memory to keep than it took to ask.
-fn check_length(component: component::Reader) -> Result<(), StartError> {
+/// Check that `component` is no longer than the message it came in, which has `length`
+/// words: one that measures more is described by pointers that lead to the same place,
+/// and would take more memory to keep than it took to ask.
+fn check_length(component: component::Reader, length: usize) -> Result<(), StartError> {
     let words = component.total_size()?.word_count as usize;
-    if words > MAX_MESSAGE_LENGTH {
+    if words > length {
         return Err(StartError::BadComponent);
     }
     Ok(())
@@ -42,45 +44,61 @@ pub enum Scope {
     Composed(usize),
 }
 
+/// The `Compositions` of `scope`, for one call.
+pub struct Adds<'a> {
+    pub supervisor: &'a mut Supervisor,
+    pub scope: Scope,
+}
+
+impl rpc::compositions::Server for Adds<'_> {
+    fn add(
+        &mut self,
+        request: &Request<'_>,
+        params: add_params::Reader<'_>,
+        _: add_results::Builder<'_>,
+        _: &mut Gives,
+    ) -> Result<(), Exception> {
+        let component = params.get_component()?;
+        self.supervisor
+            .add(self.scope, component, request.length())?;
+        Ok(())
+    }
+
+    fn enact(
+        &mut self,
+        _: &Request<'_>,
+        _: enact_params::Reader<'_>,
+        _: enact_results::Builder<'_>,
+        _: &mut Gives,
+    ) -> Result<(), Exception> {
+        self.supervisor.enact_pending(self.scope)?;
+        Ok(())
+    }
+}
+
 impl Supervisor {
     /// A capability to the supervisor's own `Compositions`, to
     /// hold for the resolver.
     pub fn compositions(&self) -> Result<usize, StartError> {
-        let rights = CLIENT_RIGHTS & !rights::GRANT;
-        new_badged(self.endpoint, rights, COMPOSITIONS_BADGE)
+        new_badged(self.endpoint, CLIENT_RIGHTS, COMPOSITIONS_BADGE)
     }
 
-    /// Handle a call on the `Compositions` of `scope`.
-    pub fn serve_compositions(&mut self, scope: Scope, label: usize, words: &[usize]) -> Answer {
-        let result = match label {
-            methods::compositions::ADD => {
-                let segment = [words::bytes(words)];
-                let message = words::reader(&segment);
-                let component = message
-                    .get_root::<add_params::Reader>()
-                    .and_then(|params| params.get_component());
-                match component {
-                    Ok(component) => self.add(scope, component),
-                    Err(_) => Err(StartError::BadComponent),
-                }
-            }
-
-            methods::compositions::ENACT => self.enact_pending(scope),
-            _ => Err(StartError::BadComponent),
-        };
-        Answer::status(result.map_or_else(Status::from, |()| Status::Ok))
-    }
-
-    /// Add `component` to `scope`, unstarted: check it against what the
-    /// composition may have, make its exports and keep it for `enact`.
-    pub fn add(&mut self, scope: Scope, component: component::Reader) -> Result<(), StartError> {
+    /// Add `component`, which came in a message of `length` words, to `scope`, unstarted:
+    /// check it against what the composition may have, make its exports and keep it for
+    /// `enact`.
+    pub fn add(
+        &mut self,
+        scope: Scope,
+        component: component::Reader,
+        length: usize,
+    ) -> Result<(), StartError> {
         let short_name = text(component.get_name())?;
         let name = self.full_name(scope, short_name);
         if short_name.contains('/') || self.is_name_taken(&name) {
             return Err(StartError::BadComponent);
         }
 
-        check_length(component)?;
+        check_length(component, length)?;
         self.check_end_and_memory(scope, &name, component)?;
         for route in component.get_imports()? {
             if !self.may_route(scope, &name, component, route)? {

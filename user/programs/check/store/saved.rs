@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use capnp::message::{Builder, SingleSegmentAllocator};
 use sap_interfaces::rpc::storage_account;
 use sap_ring::as_bytes_mut;
-use sap_rpc::{Error, Kind};
+use sap_rpc::{Error, Kind, Window};
 use sap_rt::slots::OwnedSlot;
 use sap_rt::{account, println, slots, sys};
 
@@ -302,7 +302,7 @@ fn check_stopped(info: &Env, client: &Client, manager: &Manager, took: u64) -> u
 /// Have `store` save, and stop it `after` ticks of the time counter later.
 fn stop_while_saving(store: Store, after: u64) {
     let top = store.top;
-    with_channel(top, |connection, on_store, words| {
+    with_channel(top, Window::NONE, |connection, on_store, words| {
         let mut account = storage_account::Client(connection.object(on_store));
         let started = account.start_save(words, |_, _| ());
         started.map(drop).expect("start to save");

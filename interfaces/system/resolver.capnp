@@ -7,29 +7,17 @@
 using Supervisor = import "supervisor.capnp";
 using Component = import "component.capnp";
 
-# Calls follow the convention in `README.md`; the reply's label is a
-# `Status`.
 interface Resolver {
   # Plan what `request` wants and add it all to `compositions`, unstarted:
   # whoever holds `compositions` enacts it. The resolver keeps nothing of
   # the call: its authority is the capability passed, and the request's
   # grants mean nothing to a composition that isn't the supervisor's own.
-  # Capabilities in: `compositions`.
-  # Status: `badRequest` (malformed, a `compositions` that isn't of the
-  # resolver's own supervisor, settings that aren't a canonical
-  # message of the program's struct, or an argument left out),
-  # `noSuchProgram`, `unresolved` (an
-  # import nothing, or more than one thing, serves), `refused` (the
-  # composition refused a component; nothing after it was added).
+  # Fails if the request is malformed, `compositions` isn't of the resolver's own
+  # supervisor, there is no such program, settings aren't a canonical message of the
+  # program's struct, an argument is left out, nothing or more than one thing serves
+  # an import, or the composition refuses a component: nothing after that one was
+  # added. The exception says which.
   resolve @0 (request :Request, compositions :Supervisor.Compositions) -> ();
-}
-
-enum Status {
-  ok @0;
-  badRequest @1;
-  noSuchProgram @2;
-  unresolved @3;
-  refused @4;
 }
 
 # What to run: the components named here, and whatever serves what they

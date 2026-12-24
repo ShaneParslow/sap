@@ -1,63 +1,44 @@
 //! The resolver (`interfaces/system/resolver.capnp`) as a service: filling
 //! a composition from a request, with the arguments the request gives.
 
-use capnp::message::{Builder, SingleSegmentAllocator};
-use sap_interfaces::methods::resolver;
-use sap_interfaces::resolver_capnp::Status;
-use sap_interfaces::resolver_capnp::resolver::resolve_params;
+use sap_interfaces::resolver_capnp::request;
+use sap_interfaces::rpc::resolver;
 use sap_interfaces::supervisor_capnp::OnEnd;
-use sap_interfaces::words;
-use sap_ring::as_bytes_mut;
+use sap_rpc::{Exception, Give, Object};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
-use sap_rt::{account, endpoint, println};
+use sap_rt::{account, println};
 
 use crate::Env;
-use crate::processes::{Ended, compose, count, enact, stop, wait};
+use crate::processes::{Ended, compose, count, enact, refused, stop, wait};
 
-/// `Resolver.resolve` of a request that asks for nothing, into `compositions`,
-/// which needn't be a composition: the reply's label.
-pub fn resolve_nothing(info: &Env, compositions: usize) -> usize {
-    let mut scratch = [0u64; 16];
-    let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
-    let mut message = Builder::new(&mut allocator);
-    message
-        .init_root::<resolve_params::Builder>()
-        .init_request();
-
-    let mut out = [0usize; 16];
-    let length = words::pack(&message, &mut out).expect("resolve: the request fits a message");
-    let give = [endpoint::Give::copy(compositions)];
-    endpoint::call(
-        info.resolver,
-        resolver::RESOLVE,
-        &out[..length],
-        &give,
-        &mut [],
-    )
-    .expect("resolve: call")
-    .info
-    .label()
+/// `Resolver.resolve` of the request that `describe` writes, into `compositions`, which
+/// needn't be a composition.
+fn resolve(
+    info: &Env,
+    compositions: usize,
+    describe: impl FnOnce(request::Builder),
+) -> Result<(), Exception> {
+    let mut words = [0; MAX_MESSAGE_LENGTH];
+    let mut resolver = resolver::Client(Object::new(info.resolver));
+    let resolved = resolver.resolve(&mut words, |mut params, gives| {
+        params.give_compositions(gives, Give::copy(compositions));
+        describe(params.init_request());
+    });
+    refused(resolved.map(drop))
 }
 
-/// `Resolver.resolve` of a request for `counter` as a component with `name`, into the
-/// composition `compositions`: the reply's label.
-fn resolve_named(info: &Env, compositions: usize, name: &str) -> usize {
-    let mut scratch = [0u64; MAX_MESSAGE_LENGTH];
-    let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
-    let mut message = Builder::new(&mut allocator);
-    let request = message
-        .init_root::<resolve_params::Builder>()
-        .init_request();
-    let mut counter = request.init_components(1).get(0);
-    counter.set_name(name);
-    counter.set_program("counter");
+/// `Resolver.resolve` of a request that asks for nothing.
+pub fn resolve_nothing(info: &Env, compositions: usize) -> Result<(), Exception> {
+    resolve(info, compositions, |_| ())
+}
 
-    let mut out = [0usize; MAX_MESSAGE_LENGTH];
-    let length = words::pack(&message, &mut out).expect("resolve: the request fits a message");
-    let give = [endpoint::Give::copy(compositions)];
-    let resolve = resolver::RESOLVE;
-    let reply = endpoint::call(info.resolver, resolve, &out[..length], &give, &mut []);
-    reply.expect("resolve: call").info.label()
+/// `Resolver.resolve` of a request for `counter` as a component with `name`.
+fn resolve_named(info: &Env, compositions: usize, name: &str) -> Result<(), Exception> {
+    resolve(info, compositions, |request| {
+        let mut counter = request.init_components(1).get(0);
+        counter.set_name(name);
+        counter.set_program("counter");
+    })
 }
 
 /// What a request gives as `probe`'s argument, the service it calls.
@@ -75,14 +56,20 @@ enum Service<'a> {
 
 /// `Resolver.resolve` into the composition `compositions`, of a request for
 /// `probe` with `service`, whose end ends the composition, and for a `peer`
-/// named "server" if `with_server`: the reply's label.
-fn resolve_probe(info: &Env, compositions: usize, service: Service, with_server: bool) -> usize {
-    let mut scratch = [0u64; MAX_MESSAGE_LENGTH];
-    let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
-    let mut message = Builder::new(&mut allocator);
-    let request = message
-        .init_root::<resolve_params::Builder>()
-        .init_request();
+/// named "server" if `with_server`.
+fn resolve_probe(
+    info: &Env,
+    compositions: usize,
+    service: Service,
+    with_server: bool,
+) -> Result<(), Exception> {
+    resolve(info, compositions, |request| {
+        describe_probe(request, service, with_server);
+    })
+}
+
+/// Write the request of `resolve_probe` into `request`.
+fn describe_probe(request: request::Builder, service: Service, with_server: bool) {
     let mut components = request.init_components(1 + u32::from(with_server));
 
     let mut probe = components.reborrow().get(0);
@@ -117,20 +104,6 @@ fn resolve_probe(info: &Env, compositions: usize, service: Service, with_server:
         server.set_name("server");
         server.set_program("peer");
     }
-
-    let mut out = [0usize; MAX_MESSAGE_LENGTH];
-    let length = words::pack(&message, &mut out).expect("resolve: the request fits a message");
-    let give = [endpoint::Give::copy(compositions)];
-    endpoint::call(
-        info.resolver,
-        resolver::RESOLVE,
-        &out[..length],
-        &give,
-        &mut [],
-    )
-    .expect("resolve: call")
-    .info
-    .label()
 }
 
 /// Arguments: `probe` is started with the service its request gives, a
@@ -145,9 +118,9 @@ pub fn check_arguments(info: &Env) {
     for service in [Service::Passed(0), Service::PassedTwice(0, true)] {
         let answered = count(info.restartable).expect("count");
         let (compositions, handle) = compose(info, &[info.restartable]).expect("compose");
-        let status = resolve_probe(info, compositions, service, false);
-        assert_eq!(status, Status::Ok as usize, "an argument passed");
-        assert_eq!(enact(compositions), 0, "enact");
+        let resolved = resolve_probe(info, compositions, service, false);
+        assert_eq!(resolved, Ok(()), "an argument passed");
+        assert_eq!(enact(compositions), Ok(()), "enact");
         assert_eq!(
             wait(handle),
             Ok(Ended::Exited(answered + 1)),
@@ -158,9 +131,9 @@ pub fn check_arguments(info: &Env) {
     // Another component's export: a fresh service, which answers its first
     // call.
     let (compositions, handle) = compose(info, &[]).expect("compose");
-    let status = resolve_probe(info, compositions, Service::ExportOf("server"), true);
-    assert_eq!(status, Status::Ok as usize, "an argument from the request");
-    assert_eq!(enact(compositions), 0, "enact");
+    let resolved = resolve_probe(info, compositions, Service::ExportOf("server"), true);
+    assert_eq!(resolved, Ok(()), "an argument from the request");
+    assert_eq!(enact(compositions), Ok(()), "enact");
     assert_eq!(
         wait(handle),
         Ok(Ended::Exited(1)),
@@ -171,25 +144,36 @@ pub fn check_arguments(info: &Env) {
     // Refusals: left out, though a component of the request serves its
     // interface; a capability nobody passed; and an argument it doesn't have.
     let refusals = [
-        (Service::Nothing, true, Status::BadRequest),
-        (Service::Passed(0), false, Status::Refused),
-        (Service::PassedTwice(0, false), false, Status::BadRequest),
+        (
+            Service::Nothing,
+            true,
+            "probe.service: an argument the request doesn't give",
+        ),
+        (
+            Service::Passed(0),
+            false,
+            "adding probe: malformed, or more than it may have",
+        ),
+        (
+            Service::PassedTwice(0, false),
+            false,
+            "probe: no import nothing to bind",
+        ),
     ];
-    for (service, with_server, expected) in refusals {
+    for (service, with_server, why) in refusals {
         let (compositions, handle) = compose(info, &[]).expect("compose");
-        let status = resolve_probe(info, compositions, service, with_server);
-        assert_eq!(status, expected as usize, "a refused argument");
+        let resolved = resolve_probe(info, compositions, service, with_server);
+        assert_eq!(resolved, Err(Exception::failed(why)));
         stop(handle);
         assert_eq!(wait(handle), Ok(Ended::Stopped));
     }
 
-    // One with a name as long as a request may be: with what else describes the
-    // component, that wouldn't fit a call on the composition.
+    // A name longer than a server could hear of its client.
     let (compositions, handle) = compose(info, &[]).expect("compose");
-    let long = [b'a'; 800];
+    let long = [b'a'; 400];
     let long = core::str::from_utf8(&long).expect("ASCII");
-    let status = resolve_named(info, compositions, long);
-    assert_eq!(status, Status::BadRequest as usize, "too long a name");
+    let named = resolve_named(info, compositions, long);
+    assert_eq!(named, Err(Exception::failed("too long: a name")));
     stop(handle);
     assert_eq!(wait(handle), Ok(Ended::Stopped));
     assert_eq!(used(), before, "refused requests cost nothing");

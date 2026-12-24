@@ -5,19 +5,17 @@
 use alloc::format;
 use alloc::vec::Vec;
 
-use capnp::message::{Builder, SingleSegmentAllocator};
-use sap_interfaces::methods::compositions;
-use sap_interfaces::supervisor_capnp::compositions::add_params;
-use sap_interfaces::supervisor_capnp::{OnEnd, Status};
-use sap_interfaces::{resolver_capnp, words};
-use sap_ring::as_bytes_mut;
+use sap_interfaces::supervisor_capnp::OnEnd;
+use sap_rpc::{CALL_WORDS, Exception, label};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::object;
 use sap_rt::{account, endpoint, println, slots, untyped};
 
 use crate::accounts::used_and_unreserved;
+use crate::channels::{is_exception, record};
 use crate::processes::{
-    Component, Ended, Mode, To, add, compose, enact, fill, peer_bootstrap, start, stop, wait,
+    Component, Ended, Mode, To, add, add_to, compose, enact, over_limit, peer_bootstrap, start,
+    stop, wait,
 };
 use crate::resolver::resolve_nothing;
 use crate::{Env, slot, untyped_at_least};
@@ -57,7 +55,8 @@ fn pass_own_endpoint(info: &Env) {
     let own = slots::alloc().expect("slot");
     untyped::retype(region, object::ENDPOINT, 0, slot(own), 1).expect("an endpoint");
 
-    let bad = resolver_capnp::Status::BadRequest as usize;
+    let foreign = "what it passed isn't a composition of this supervisor's";
+    let bad = Err(Exception::failed(foreign));
     assert_eq!(resolve_nothing(info, own), bad, "its own endpoint");
     assert_eq!(
         resolve_nothing(info, info.supervisor),
@@ -68,8 +67,8 @@ fn pass_own_endpoint(info: &Env) {
     slots::free(own);
 
     let (compositions, handle) = compose(info, &[]).expect("compose");
-    let ok = resolver_capnp::Status::Ok as usize;
-    assert_eq!(resolve_nothing(info, compositions), ok, "a composition");
+    let resolved = resolve_nothing(info, compositions);
+    assert_eq!(resolved, Ok(()), "a composition");
     end(handle);
 }
 
@@ -89,7 +88,7 @@ fn take_back_endpoints(info: &Env) {
         ..Component::new("client", &info.peer_hash, &bootstrap[..length])
     };
     let (cap, handle) = compose(info, &[]).expect("compose");
-    let ok = Status::Ok as usize;
+    let ok = Ok(());
     assert_eq!((add(cap, &client), add(cap, &server)), (ok, ok), "add");
 
     // Chunks are numbered in order, whoever they are for.
@@ -137,11 +136,11 @@ fn add_many(info: &Env) {
     let refused = (0..).find_map(|index| {
         let name = format!("many{index}");
         let component = Component::new(&name, &info.peer_hash, &[0; 512]);
-        Some(add(cap, &component)).filter(|&status| status != 0)
+        add(cap, &component).err()
     });
-    assert_eq!(refused, Some(Status::OverLimit as usize), "all is used up");
+    assert_eq!(refused, Some(over_limit()), "all is used up");
     let none = compose(info, &[]).map(|_| ());
-    assert_eq!(none, Err(Status::OverLimit as usize), "compose");
+    assert_eq!(none, Err(over_limit()), "compose");
 
     end(handle);
     for (chunk, id) in taken {
@@ -176,22 +175,17 @@ fn take_most(info: &Env) -> Vec<(usize, u64)> {
 fn send_shared_lists(info: &Env, lists: usize) {
     const LENGTH: usize = 12;
 
-    let mut scratch = [0u64; 128];
-    let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
-    let mut message = Builder::new(&mut allocator);
-    let params = message.init_root::<add_params::Builder>();
+    // The params are after the call's own words, a pointer to the component.
     let plain = Component::new("shared", &info.peer_hash, &[]);
-    fill(params.init_component(), &plain);
-    let mut words = [0usize; MAX_MESSAGE_LENGTH];
-    let mut end_of_message = words::pack(&message, &mut words).expect("the component fits");
+    let (mut words, mut end_of_message) = record(info, |object| {
+        let _ = add_to(object, &plain);
+    });
 
     // A pointer's low half has, from bit 2, how far after itself its struct
     // or list is; a struct pointer's high half starts with the words of data
     // the struct has before its pointers. The bootstrap is the third.
-    let target = |words: &[usize], at: usize| at + 1 + (words[at] as u32 >> 2) as usize;
-    let params = target(&words, 0);
-    let component = target(&words, params);
-    let data = words[params] >> 32 & 0xffff;
+    let component = CALL_WORDS + 1 + (words[CALL_WORDS] as u32 >> 2) as usize;
+    let data = words[CALL_WORDS] >> 32 & 0xffff;
     let bootstrap = component + data + 2;
 
     let to_list = |from: usize, list: usize| {
@@ -212,11 +206,9 @@ fn send_shared_lists(info: &Env, lists: usize) {
 
     let (cap, handle) = compose(info, &[]).expect("compose");
     let message = &words[..end_of_message];
-    let reply = endpoint::call(cap, compositions::ADD, message, &[], &mut []).expect("add: call");
-    assert_eq!(
-        reply.info.label(),
-        Status::BadRequest as usize,
-        "a component larger than its message"
-    );
+    let mut answer = [0; MAX_MESSAGE_LENGTH];
+    let reply = endpoint::call(cap, label::MESSAGE, message, &[], &mut answer);
+    assert_eq!(reply.expect("add: call").info.label(), label::MESSAGE);
+    assert!(is_exception(&answer), "a component larger than its message");
     end(handle);
 }

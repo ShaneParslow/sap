@@ -20,7 +20,8 @@ use sap_rt::endpoint::Give;
 
 use crate::message::text;
 use crate::objects::{new_badged, slot};
-use crate::supervisor::{Answer, CLIENT_RIGHTS, StartError, Supervisor};
+use crate::serve::Reply;
+use crate::supervisor::{CLIENT_RIGHTS, StartError, Supervisor};
 
 /// What the supervisor keeps for a component that has exports. Capabilities are
 /// named by their slots.
@@ -184,7 +185,7 @@ impl Supervisor {
     /// Answer instance `index`'s question which component `badge` stands
     /// for (`parent::CLIENT`): its name, if the badge is of a client of one
     /// of the instance's exports.
-    pub fn name_client(&self, index: usize, badge: usize) -> Answer {
+    pub fn name_client(&self, index: usize, badge: usize) -> Reply {
         let asker = &self.instance(index).name;
         let is_askers = |client: &Client| {
             let server = self.servers[client.server].as_ref();
@@ -193,7 +194,7 @@ impl Supervisor {
         let mut clients = self.clients.iter();
         let client = clients.find(|client| client.badge == badge && is_askers(client));
         let Some(client) = client else {
-            return Answer::Reply(parent::NO_SUCH_CLIENT, Vec::new(), Vec::new());
+            return Reply::label(parent::NO_SUCH_CLIENT);
         };
 
         let name = client.component.as_bytes();
@@ -203,13 +204,16 @@ impl Supervisor {
         for (i, &byte) in name.iter().enumerate() {
             words[1 + i / 8] |= (byte as usize) << (8 * (i % 8));
         }
-        Answer::Reply(0, words, Vec::new())
+        Reply {
+            words,
+            ..Reply::label(0)
+        }
     }
 
     /// Answer instance `index`'s `parent::NOTIFICATION`: the one its exports'
     /// channels signal, if it has any exports.
-    pub fn give_notification(&mut self, index: usize) -> Answer {
-        let refused = Answer::Reply(parent::NO_NOTIFICATION, Vec::new(), Vec::new());
+    pub fn give_notification(&mut self, index: usize) -> Reply {
+        let refused = Reply::label(parent::NO_NOTIFICATION);
         let Some(own) = self.server(&self.instance(index).name) else {
             return refused;
         };
@@ -217,7 +221,10 @@ impl Supervisor {
         let copy = slot(self.outgoing);
         let both = rights::READ | rights::WRITE;
         match copy.copy_from(slot(own.notification), both) {
-            Ok(()) => Answer::Reply(0, Vec::new(), vec![Give::moved(self.outgoing)]),
+            Ok(()) => Reply {
+                gives: vec![Give::moved(self.outgoing)],
+                ..Reply::label(0)
+            },
             Err(_) => refused,
         }
     }

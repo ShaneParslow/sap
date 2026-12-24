@@ -25,7 +25,7 @@
 //!   (`composed`), through the Supervisor interface (`api`).
 //!
 //! Every capability the supervisor gives out to itself names its one
-//! endpoint, told apart by badge (`supervisor::Supervisor::handle`). It keeps
+//! endpoint, told apart by badge (`serve`). It keeps
 //! the original of each and hands out copies, so revoking the original cuts
 //! off every holder before the index in its badge is used again.
 //!
@@ -52,6 +52,7 @@ mod message;
 mod objects;
 mod overhead;
 mod programs;
+mod serve;
 mod supervisor;
 
 /// Generated from the component schema of `supervisor` (`supervisor.capnp`).
@@ -66,23 +67,29 @@ use alloc::boxed::Box;
 
 use capnp::message::{Reader, ReaderOptions, SegmentArray};
 use components::supervisor_capnp::supervisor_bootstrap;
-use sap_interfaces::supervisor_capnp::Status;
+use sap_channel::signal;
 use sap_loader::Parent;
 use sap_process::{Startup, process_slot};
-use sap_rt::abi::message::{MAX_EXTRA_CAPS, MAX_MESSAGE_LENGTH};
-use sap_rt::abi::object;
-use sap_rt::abi::syscall::recv_source;
+use sap_rpc::{Listener, MAX_CAPABILITIES, Window};
+use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
+use sap_rt::abi::{object, rights};
+use sap_rt::channels::Acceptor;
 use sap_rt::runtime::{self, Memory, Resources};
-use sap_rt::{account, endpoint, println, startup, tcb, timer};
+use sap_rt::{account, startup, tcb, timer};
 
-use crate::objects::{new_object, new_slot, slot};
+use crate::objects::{new_badged, new_object, new_slot, slot};
 use crate::programs::Programs;
-use crate::supervisor::{Answer, Supervisor};
+use crate::serve::Service;
+use crate::supervisor::{Objects, Supervisor};
 
 /// Where the heap grows.
 const HEAP: core::ops::Range<usize> = 0x08_0000_0000..0x08_4000_0000;
 /// Where the loader fills pages for the processes the supervisor starts.
 const SCRATCH: usize = 0x38_0000_0000;
+/// Where its ends of channels are mapped, and how many objects each client may use on
+/// one: a client's own few, as compositions are released once they are filled.
+const CHANNELS: usize = 0x30_0000_0000;
+const OBJECTS: usize = 16;
 /// log2 of the untyped memory the supervisor's own objects are made from:
 /// its endpoint, its timer with a notification, and reply objects.
 const OBJECTS_BITS: u8 = 12;
@@ -106,12 +113,10 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let asid_pool = startup::import(startup, bootstrap.get_asid_pool())
         .expect("supervisor: no ASID pool import");
 
-    let objects = new_slot().expect("supervisor: a slot");
-    account::allocate(process_slot::ACCOUNT, OBJECTS_BITS, slot(objects))
+    let memory = new_slot().expect("supervisor: a slot");
+    account::allocate(process_slot::ACCOUNT, OBJECTS_BITS, slot(memory))
         .expect("supervisor: memory for its objects");
-    let endpoint = new_object(objects, object::ENDPOINT, 0).expect("supervisor: its endpoint");
-
-    let timer = new_timer(objects);
+    let objects = Objects::new(memory);
 
     let list = bootstrap.get_programs().expect("supervisor: its programs");
     let programs = Programs::read(list).expect("supervisor: its programs");
@@ -120,13 +125,13 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
         vspace: process_slot::VSPACE,
         asid_pool,
         authority: process_slot::TCB,
-        untyped: objects,
+        untyped: memory,
         scratch: SCRATCH,
         timer_hz: startup.timer_hz,
         flags: startup.flags,
     };
 
-    let mut supervisor = Supervisor::new(endpoint, timer, parent, programs);
+    let mut supervisor = Supervisor::new(objects, parent, programs);
     supervisor.hold("asidPool", asid_pool);
     let memory_status = startup::import(startup, bootstrap.get_memory_status())
         .expect("supervisor: no memory status import");
@@ -146,21 +151,32 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     supervisor
         .enact(composition)
         .expect("supervisor: enact its composition");
-    serve(supervisor, endpoint)
+    serve(supervisor)
 }
 
-/// A timer from the untyped memory `objects`, whose signals this thread hears of
-/// while it receives.
-fn new_timer(objects: usize) -> usize {
-    let notification = new_object(objects, object::NOTIFICATION, 0);
-    let notification = notification.expect("supervisor: its notification");
-    let bound = tcb::bind_notification(process_slot::TCB, notification);
-    bound.expect("supervisor: bind its notification");
+impl Objects {
+    /// Make them from the untyped memory `memory`, so that this thread hears of the
+    /// notification's signals while it receives.
+    fn new(memory: usize) -> Self {
+        let endpoint = new_object(memory, object::ENDPOINT, 0);
+        let endpoint = endpoint.expect("supervisor: its endpoint");
 
-    let timer = new_object(objects, object::TIMER, 0).expect("supervisor: its timer");
-    let set = timer::set_notification(timer, notification);
-    set.expect("supervisor: its timer's notification");
-    timer
+        let notification = new_object(memory, object::NOTIFICATION, 0);
+        let notification = notification.expect("supervisor: its notification");
+        let bound = tcb::bind_notification(process_slot::TCB, notification);
+        bound.expect("supervisor: bind its notification");
+
+        let timer = new_object(memory, object::TIMER, 0).expect("supervisor: its timer");
+        let signal = new_badged(notification, rights::WRITE, signal::TIMER);
+        let signal = signal.expect("supervisor: its timer's signal");
+        let set = timer::set_notification(timer, signal);
+        set.expect("supervisor: its timer's notification");
+        Objects {
+            endpoint,
+            notification,
+            timer,
+        }
+    }
 }
 
 /// The supervisor's bootstrap message, read in place: it holds every
@@ -189,38 +205,25 @@ fn grant(
     Ok(())
 }
 
-/// Receive on `endpoint` and answer, forever: the instances report their
-/// exits and faults there, and call the interfaces the supervisor serves. Its
-/// timer says when to start again those that failed.
-fn serve(mut supervisor: Supervisor, endpoint: usize) -> ! {
-    let mut reply = supervisor.fresh_reply();
-    let mut words = [0usize; MAX_MESSAGE_LENGTH];
-    loop {
-        endpoint::set_receive_window(slot(supervisor.window), MAX_EXTRA_CAPS);
-        let message = endpoint::recv(endpoint, reply, &mut words).expect("supervisor: receive");
-        if message.source == recv_source::NOTIFICATION {
-            supervisor.start_paused();
-            continue;
-        }
-        let badge = message.badge;
-        let label = message.info.label();
-        let words = &words[..message.info.length()];
+/// Receive and answer, forever: the instances report their exits and faults to
+/// `supervisor`, and call the interfaces it serves, on channels too. Its timer says when
+/// to start again those that failed.
+fn serve(mut supervisor: Supervisor) -> ! {
+    let listener = Listener {
+        endpoint: supervisor.endpoint,
+        reply: supervisor.fresh_reply(),
+        space: process_slot::CNODE,
+        outgoing: supervisor.outgoing,
+        window: Window {
+            space: process_slot::CNODE,
+            first: supervisor.window,
+            count: MAX_CAPABILITIES,
+        },
+    };
 
-        match supervisor.handle(badge, label, words, message.info.extra_caps(), reply) {
-            Some(Answer::Reply(label, words, caps)) => {
-                let _ = endpoint::reply(reply, label, &words, &caps);
-                // Those the caller had no room for go.
-                for give in caps.iter().filter(|give| give.moved) {
-                    let _ = slot(give.cptr).delete();
-                }
-            }
-            Some(Answer::Later) => reply = supervisor.fresh_reply(),
-            Some(Answer::Nothing) => {}
-            None => {
-                println!("supervisor: ignored a message with badge {badge:#x}, label {label}");
-                let _ = endpoint::reply(reply, Status::BadRequest as usize, &[], &[]);
-            }
-        }
-        supervisor.clear_window();
-    }
+    let mut service = Service::new(supervisor);
+    let mut channels = Acceptor::with(service.own_ends(), CHANNELS, OBJECTS, true);
+    let mut answer = [0; MAX_MESSAGE_LENGTH];
+    let error = listener.run_timed(&mut channels, &mut answer, &mut service);
+    panic!("supervisor: receive: {error:?}");
 }

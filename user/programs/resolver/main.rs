@@ -54,32 +54,46 @@ use alloc::vec::Vec;
 
 use capnp::message::{Reader, ReaderOptions, SegmentArray};
 use components::resolver_capnp::resolver_bootstrap;
-use sap_interfaces::resolver_capnp::resolver::resolve_params;
-use sap_interfaces::resolver_capnp::{Status, catalog_entry, request};
-use sap_interfaces::{methods, words};
+use sap_interfaces::resolver_capnp::resolver::{resolve_params, resolve_results};
+use sap_interfaces::resolver_capnp::{catalog_entry, request};
+use sap_interfaces::rpc::resolver;
 use sap_process::process_slot;
+use sap_rpc::{Exception, Gives, Kind, Listener, MAX_CAPABILITIES, Request, Window};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::object;
-use sap_rt::cnode::SlotRef;
+use sap_rt::channels::Acceptor;
 use sap_rt::runtime::{self, Memory, Resources};
 use sap_rt::slots::slot;
-use sap_rt::{account, endpoint, println, slots, startup, untyped};
+use sap_rt::{account, println, slots, startup, untyped};
 
 use crate::catalog::name_of;
+use crate::composition::{Composition, Supervisor};
 use crate::plan::{Planned, Route};
 
 /// Where the heap grows.
 const HEAP: core::ops::Range<usize> = 0x08_0000_0000..0x08_4000_0000;
+
+/// Where the channels of its clients are mapped, and how many objects each may use on one:
+/// there is only `Resolver`.
+const CHANNELS: usize = 0x31_0000_0000;
+const OBJECTS: usize = 1;
 
 /// The most words the resolver reads of its own bootstrap message, which
 /// holds every program's manifest: more than capnp's default allows.
 const BOOTSTRAP_LIMIT: usize = 1 << 20;
 
 /// Why a request can't be met: what to answer, and why, for the console.
-struct Refused(Status, String);
+struct Refused {
+    kind: Kind,
+    why: String,
+}
 
-fn refused(status: Status, why: impl Into<String>) -> Refused {
-    Refused(status, why.into())
+/// Refuse a request that is wrong, because of `why`.
+fn refused(why: impl Into<String>) -> Refused {
+    Refused {
+        kind: Kind::Failed,
+        why: why.into(),
+    }
 }
 
 /// The text of a message's field, if it can be read.
@@ -124,23 +138,31 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
 
     // The boot request, into the supervisor's own composition, started.
     let request = bootstrap.get_request().expect("resolver: request");
-    if let Err(Refused(_, why)) = resolve(&programs, request, compositions) {
+    let mut supervisor = Supervisor::new(compositions);
+    let resolved = resolve(&programs, request, &mut supervisor, compositions);
+    if let Err(Refused { why, .. }) = resolved.and_then(|mut composition| composition.enact()) {
         panic!("resolver: the boot request: {why}");
     }
-    composition::enact(compositions);
 
-    serve(endpoint, &programs)
+    let service = Service {
+        programs: &programs,
+        supervisor,
+    };
+    serve(endpoint, service)
 }
 
-/// Plan what `request` wants and add it all to `compositions`.
-fn resolve(
+/// Plan what `request` wants and add it all to the composition of `supervisor`'s that the
+/// capability `compositions` is to.
+fn resolve<'s>(
     programs: &[catalog_entry::Reader],
     request: request::Reader,
+    supervisor: &'s mut Supervisor,
     compositions: usize,
-) -> Result<(), Refused> {
+) -> Result<Composition<'s>, Refused> {
+    let mut composition = supervisor.composition(compositions)?;
     let wanted = request
         .get_components()
-        .map_err(|_| refused(Status::BadRequest, "malformed: components"))?;
+        .map_err(|_| refused("malformed: components"))?;
     let planned = plan::plan(programs, wanted)?;
 
     // Every bootstrap first: nothing is added unless all of them can be.
@@ -151,9 +173,9 @@ fn resolve(
 
     for (index, bootstrap) in bootstraps.iter().enumerate() {
         report(&planned, index);
-        composition::add(compositions, &planned, index, bootstrap)?;
+        composition.add(&planned, index, bootstrap)?;
     }
-    Ok(())
+    Ok(composition)
 }
 
 /// Print `planned[index]`, and the components it serves.
@@ -181,57 +203,56 @@ fn report(planned: &[Planned], index: usize) {
     }
 }
 
-/// Serve `Resolver` on the endpoint in slot `endpoint_cap`, forever.
-fn serve(endpoint_cap: usize, programs: &[catalog_entry::Reader]) -> ! {
-    let reply = new_reply();
-    // Where the capability a call passes arrives.
-    let window = slots::alloc().expect("resolver: a slot");
+/// `Resolver`, as every client has it.
+struct Service<'a> {
+    programs: &'a [catalog_entry::Reader<'a>],
+    supervisor: Supervisor,
+}
 
-    let mut words = [0usize; MAX_MESSAGE_LENGTH];
-    loop {
-        endpoint::set_receive_window(slot(window), 1);
-        let message = endpoint::recv(endpoint_cap, reply, &mut words).expect("resolver: receive");
-        let words = &words[..message.info.length()];
-
-        let is_resolve = message.info.label() == methods::resolver::RESOLVE;
-        let result = if is_resolve && message.info.extra_caps() == 1 {
-            resolve_call(programs, words, window)
-        } else {
-            let why = "not a resolve call with one capability";
-            Err(refused(Status::BadRequest, why))
-        };
-
-        let status = match result {
-            Ok(()) => Status::Ok,
-            Err(Refused(status, why)) => {
-                println!("resolver: refused a request: {why}");
-                status
-            }
-        };
-        let _ = endpoint::reply(reply, status as usize, &[], &[]);
-        let _ = SlotRef::new(process_slot::CNODE, window).delete();
+impl resolver::Server for Service<'_> {
+    fn resolve(
+        &mut self,
+        request: &Request<'_>,
+        params: resolve_params::Reader<'_>,
+        _: resolve_results::Builder<'_>,
+        _: &mut Gives,
+    ) -> Result<(), Exception> {
+        let passed = params.compositions_slot(&request.capabilities());
+        let compositions = passed.ok_or_else(|| Exception::failed("no composition"))?;
+        let resolved = resolve(
+            self.programs,
+            params.get_request()?,
+            &mut self.supervisor,
+            compositions,
+        );
+        resolved.map(drop).map_err(|Refused { kind, why }| {
+            println!("resolver: refused a request: {why}");
+            Exception::new(kind, &why)
+        })
     }
 }
 
-/// Handle a `Resolver.resolve` call: `words` is its message, and
-/// `compositions` the slot of the capability it passed.
-fn resolve_call(
-    programs: &[catalog_entry::Reader],
-    words: &[usize],
-    compositions: usize,
-) -> Result<(), Refused> {
-    if !composition::is_one(compositions) {
-        let why = "what it passed isn't a composition of this supervisor's";
-        return Err(refused(Status::BadRequest, why));
-    }
-
-    let segment = [words::bytes(words)];
-    let reader = words::reader(&segment);
-    let request = reader
-        .get_root::<resolve_params::Reader>()
-        .and_then(|params| params.get_request())
-        .map_err(|_| refused(Status::BadRequest, "malformed: the request"))?;
-    resolve(programs, request, compositions)
+/// Serve `Resolver` on `endpoint`, forever.
+fn serve(endpoint: usize, mut service: Service) -> ! {
+    let window = Window {
+        space: process_slot::CNODE,
+        first: slots::alloc_range(MAX_CAPABILITIES).expect("resolver: slots"),
+        count: MAX_CAPABILITIES,
+    };
+    let listener = Listener {
+        endpoint,
+        reply: new_reply(),
+        space: process_slot::CNODE,
+        // It has no objects to give.
+        outgoing: 0,
+        window,
+    };
+    let mut channels = Acceptor::new(CHANNELS, OBJECTS);
+    let mut answer = [0; MAX_MESSAGE_LENGTH];
+    let error = listener.run(&mut channels, &mut answer, |request, answer| {
+        resolver::serve(&mut service, request, answer)
+    });
+    panic!("resolver: receive: {error:?}");
 }
 
 /// A new reply object, to answer calls through, from a page of the

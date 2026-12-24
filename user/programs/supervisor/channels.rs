@@ -22,25 +22,34 @@
 //! (`parent::CLOSE_CHANNEL`) or is gone; the other then hears of it, by the
 //! signal `HANG_UP`.
 //!
+//! The supervisor is a server, too, of its own interfaces, and takes channels to itself
+//! (`OwnEnds`): a component's description may be longer than a call through the kernel.
+//!
 //! TODO: when a supervisor runs under another, pass on to that one what is to a
 //! server it doesn't know; it has to be settled first who pays, how many each
 //! may have, and what ends them with the supervisor that asked.
 
+use alloc::rc::Rc;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
 use sap_channel::{SLOT_BITS, signal};
 use sap_process::{channel, parent};
 use sap_ring::Layout;
 use sap_rt::abi::{object, rights};
+use sap_rt::channels::{Ends, Taken};
 use sap_rt::cnode::SlotRef;
 use sap_rt::endpoint::Give;
 use sap_rt::{account, notification, slots, untyped};
 
-use crate::exports::Server;
 use crate::objects::{drop_slot, make_room, new_badged, slot};
-use crate::supervisor::{Answer, CLIENT_RIGHTS, Supervisor};
+use crate::serve::Reply;
+use crate::supervisor::{
+    API_BADGE, BADGE_INDEX, CLIENT_RIGHTS, COMPOSED_BADGE, COMPOSITIONS_BADGE, HANDLE_BADGE,
+    Supervisor,
+};
 
 /// log2 of the memory of one: its pages, two CNodes, a notification, and as much as the
 /// supervisor writes down about it (`RECORD`).
@@ -49,6 +58,10 @@ pub const CHUNK_BITS: u8 = 16;
 /// How many bytes the supervisor writes down about a channel, at most: its entry,
 /// with two names of up to a thousand bytes, and its slots.
 const RECORD: usize = 4000;
+
+/// log2 of the memory for the supervisor's own end of one: more than the entry and slots
+/// that `sap_rt::channels::Acceptor` has for it.
+pub const RECORDS_BITS: u8 = 12;
 
 /// The memory for the objects of one is what is left.
 const _: () = {
@@ -89,11 +102,12 @@ enum Side {
 pub struct Channel {
     /// Its number, by which both ends name it, never used again.
     id: usize,
-    /// The names of the two components, and whether each may still use its
-    /// end. The server's counts from the start: it is yet to accept it.
+    /// The names of the two components, the server's none if that is the supervisor
+    /// itself, and whether each may still use its end. The server's counts from the
+    /// start: it is yet to accept it.
     client: String,
     client_open: bool,
-    server: String,
+    server: Option<String>,
     server_open: bool,
     accepted: bool,
     /// The server's notification, and the bit of it that says that the client
@@ -101,9 +115,12 @@ pub struct Channel {
     notification: usize,
     hang_up: usize,
     /// The number of the overhead that pays for it, its client's, and the
-    /// memory it is made from, by its id and slot.
+    /// memory it is made from.
     pub payer: usize,
-    chunk: (u64, usize),
+    chunk: Chunk,
+    /// Set aside, and not used, for what the supervisor writes down about its own end,
+    /// if one is.
+    records: Option<Chunk>,
     /// The first of its `SLOTS` slots.
     slots: usize,
 }
@@ -177,9 +194,61 @@ impl Channel {
             let _ = slot(at).delete();
         }
         slots::free_range(self.slots, SLOTS);
-        let (id, chunk) = self.chunk;
-        let _ = account::release(account, id);
-        drop_slot(chunk);
+        self.chunk.release(account);
+        if let Some(records) = &self.records {
+            records.release(account);
+        }
+    }
+}
+
+/// Memory of an account, by its id there and its slot.
+struct Chunk {
+    id: u64,
+    slot: usize,
+}
+
+impl Chunk {
+    /// 2^`bits` bytes of `account`.
+    fn new(account: usize, bits: u8) -> Option<Self> {
+        let at = slots::alloc()?;
+        match account::allocate(account, bits, slot(at)) {
+            Ok(memory) => Some(Chunk {
+                id: memory.id,
+                slot: at,
+            }),
+            Err(_) => {
+                slots::free(at);
+                None
+            }
+        }
+    }
+
+    /// Give it back to `account`, which it is of.
+    fn release(&self, account: usize) {
+        let _ = account::release(account, self.id);
+        drop_slot(self.slot);
+    }
+}
+
+/// Who serves what a capability calls.
+struct Called {
+    /// The component's name; none for the supervisor itself.
+    server: Option<String>,
+    /// Its endpoint, and the notification it waits on.
+    endpoint: usize,
+    notification: usize,
+}
+
+/// The supervisor's own ends of channels, for its `Acceptor`.
+pub struct OwnEnds(pub Rc<RefCell<Supervisor>>);
+
+impl Ends for OwnEnds {
+    fn take(&mut self, badge: usize, first: usize) -> Option<Taken> {
+        self.0.borrow_mut().take_own_end(badge, first)
+    }
+
+    fn give_back(&mut self, id: usize) {
+        self.0.borrow_mut().close_own_end(id);
     }
 }
 
@@ -205,39 +274,42 @@ fn make_objects(
 }
 
 /// What `OPEN_CHANNEL` and `ACCEPT_CHANNEL` answer if there is none to give.
-fn refused() -> Answer {
-    Answer::Reply(parent::NO_CHANNEL, vec![], vec![])
+fn refused() -> Reply {
+    Reply::label(parent::NO_CHANNEL)
 }
 
 impl Supervisor {
     /// Answer instance `index`'s `parent::OPEN_CHANNEL`, which came with
     /// `caps` capabilities: a channel to the server that the first of them
     /// calls, if it takes any and has none with this client yet.
-    pub fn open_channel(&mut self, index: usize, caps: usize) -> Answer {
+    pub fn open_channel(&mut self, index: usize, caps: usize) -> Reply {
         let asker = self.instance(index).name.clone();
-        if caps != 1 || make_room(RECORD).is_err() {
+        if caps != 1 || make_room(RECORD + (1 << RECORDS_BITS)).is_err() {
             return refused();
         }
-        let Some(server) = self.server_called(slot(self.window)) else {
+        let Some(called) = self.server_called(slot(self.window)) else {
             return refused();
         };
         let mut channels = self.channels.iter();
         let has_one = channels.any(|channel| {
-            channel.client_open && channel.client == asker && channel.server == server.component
+            channel.client_open && channel.client == asker && channel.server == called.server
         });
-        if server.component == asker || has_one {
+        if called.server.as_ref() == Some(&asker) || has_one {
             return refused();
         }
 
-        let endpoint = server.endpoint;
-        let (name, notification) = (server.component.clone(), server.notification);
-        let Some(channel) = self.new_channel(asker, name, notification) else {
+        let endpoint = called.endpoint;
+        let Some(channel) = self.new_channel(asker, called) else {
             return refused();
         };
         let (id, badge) = (channel.id, channel.badge());
         self.channels.push(channel);
         match new_badged(endpoint, CLIENT_RIGHTS, badge) {
-            Ok(server) => Answer::Reply(0, vec![id], vec![Give::moved(server)]),
+            Ok(server) => Reply {
+                words: vec![id],
+                gives: vec![Give::moved(server)],
+                ..Reply::label(0)
+            },
             Err(_) => {
                 self.close_channel(index, id);
                 refused()
@@ -247,19 +319,38 @@ impl Supervisor {
 
     /// The server that the capability in `asked` calls, if it takes channels and
     /// the capability may do all that one allows.
-    fn server_called(&self, asked: SlotRef) -> Option<&Server> {
-        self.servers.iter().flatten().find(|server| {
-            let sender = server
-                .takes_channels
-                .then(|| asked.sender_on(server.endpoint));
-            let sender = sender.and_then(Result::ok).flatten();
-            sender.is_some_and(|sender| sender.rights & CLIENT_RIGHTS == CLIENT_RIGHTS)
+    fn server_called(&self, asked: SlotRef) -> Option<Called> {
+        // The badge that it calls `endpoint` with, if it does.
+        let badge_on = |endpoint| {
+            let sender = asked.sender_on(endpoint).ok().flatten()?;
+            let is_full = sender.rights & CLIENT_RIGHTS == CLIENT_RIGHTS;
+            is_full.then_some(sender.badge)
+        };
+
+        if let Some(badge) = badge_on(self.endpoint) {
+            let is_object = matches!(
+                badge & !BADGE_INDEX,
+                API_BADGE | HANDLE_BADGE | COMPOSED_BADGE | COMPOSITIONS_BADGE
+            );
+            return is_object.then_some(Called {
+                server: None,
+                endpoint: self.endpoint,
+                notification: self.notification,
+            });
+        }
+        let mut servers = self.servers.iter().flatten();
+        let server =
+            servers.find(|server| server.takes_channels && badge_on(server.endpoint).is_some())?;
+        Some(Called {
+            server: Some(server.component.clone()),
+            endpoint: server.endpoint,
+            notification: server.notification,
         })
     }
 
     /// Answer instance `index`'s `parent::TAKE_END`: its end of channel `id`,
     /// which it opened.
-    pub fn take_end(&mut self, index: usize, id: usize) -> Answer {
+    pub fn take_end(&mut self, index: usize, id: usize) -> Reply {
         let asker = &self.instance(index).name;
         let mut channels = self.channels.iter();
         let opened = channels.position(|channel| {
@@ -271,15 +362,14 @@ impl Supervisor {
         }
     }
 
-    /// A channel from component `client` to `server`, which waits on
-    /// `notification`; none if the client has as many as it may, or memory or slots
-    /// are missing.
-    fn new_channel(
-        &mut self,
-        client: String,
-        server: String,
-        notification: usize,
-    ) -> Option<Channel> {
+    /// A channel from component `client` to the server `called`; none if the client has
+    /// as many as it may, or memory or slots are missing.
+    fn new_channel(&mut self, client: String, called: Called) -> Option<Channel> {
+        let Called {
+            server,
+            notification,
+            ..
+        } = called;
         // Of the server's channels, those it may still hear about; and what else
         // signals mean.
         let used = self
@@ -295,18 +385,12 @@ impl Supervisor {
         let overhead = self.overhead(&client).ok()?;
         let (payer, account) = (overhead.id, overhead.account);
         let first = slots::alloc_range(SLOTS)?;
-        let Some(chunk) = slots::alloc() else {
+        let Some(chunk) = Chunk::new(account, CHUNK_BITS) else {
             slots::free_range(first, SLOTS);
-            return None;
-        };
-        let memory = account::allocate(account, CHUNK_BITS, slot(chunk));
-        let Ok(memory) = memory else {
-            slots::free_range(first, SLOTS);
-            slots::free(chunk);
             return None;
         };
 
-        let channel = Channel {
+        let mut channel = Channel {
             id: self.next_channel,
             client,
             client_open: true,
@@ -316,10 +400,16 @@ impl Supervisor {
             notification,
             hang_up,
             payer,
-            chunk: (memory.id, chunk),
+            chunk,
+            records: None,
             slots: first,
         };
-        if make_objects(chunk, first, notification, hang_up).is_err() {
+        let is_own = channel.server.is_none();
+        if is_own {
+            channel.records = Chunk::new(account, RECORDS_BITS);
+        }
+        let made = make_objects(channel.chunk.slot, first, notification, hang_up);
+        if made.is_err() || (is_own && channel.records.is_none()) {
             channel.free(account);
             return None;
         }
@@ -329,31 +419,74 @@ impl Supervisor {
 
     /// Answer instance `index`'s `parent::ACCEPT_CHANNEL`: its end of the
     /// channel that the client with `badge` opened to it.
-    pub fn accept_channel(&mut self, index: usize, badge: usize) -> Answer {
-        let asker = &self.instance(index).name;
-        let opened = self.channels.iter().position(|channel| {
-            channel.badge() == badge
-                && channel.server == *asker
-                && channel.client_open
-                && channel.server_open
-                && !channel.accepted
-        });
-        let Some(opened) = opened else {
+    pub fn accept_channel(&mut self, index: usize, badge: usize) -> Reply {
+        let asker = Some(self.instance(index).name.clone());
+        let Some(opened) = self.accepted(asker, badge) else {
             return refused();
         };
-        let channel = &mut self.channels[opened];
-        channel.accepted = true;
+        let channel = &self.channels[opened];
         let words = vec![channel.id, channel.hang_up];
         self.give_end(opened, Side::Server, words)
     }
 
+    /// The channel, by its place, that the client with `badge` opened to `server`, which
+    /// accepts it now.
+    fn accepted(&mut self, server: Option<String>, badge: usize) -> Option<usize> {
+        let mut channels = self.channels.iter();
+        let opened = channels.position(|channel| {
+            channel.badge() == badge
+                && channel.server == server
+                && channel.client_open
+                && channel.server_open
+                && !channel.accepted
+        })?;
+        self.channels[opened].accepted = true;
+        Some(opened)
+    }
+
+    /// Put the supervisor's own end of the channel that the client with `badge` opened to
+    /// it, with what it receives into, into the empty slots from `first`
+    /// (`Ends::take`).
+    fn take_own_end(&mut self, badge: usize, first: usize) -> Option<Taken> {
+        let opened = self.accepted(None, badge)?;
+        let channel = &self.channels[opened];
+        let taken = Taken {
+            id: channel.id,
+            hang_up: channel.hang_up,
+        };
+
+        let buffer = first + channel::CAPABILITIES;
+        let copied = channel.copy_end(Side::Server, first).and_then(|()| {
+            (0..channel::BUFFER_PAGES).try_for_each(|page| {
+                let frame = slot(channel.slots + BUFFER + page);
+                slot(buffer + page).copy_from(frame, READ_WRITE)
+            })
+        });
+        if copied.is_err() {
+            self.close_own_end(taken.id);
+            return None;
+        }
+        Some(taken)
+    }
+
+    /// The supervisor doesn't use its own end of channel `id` any more.
+    fn close_own_end(&mut self, id: usize) {
+        let mut channels = self.channels.iter_mut();
+        let is_it = |channel: &&mut Channel| channel.id == id && channel.server.is_none();
+        if let Some(channel) = channels.find(is_it) {
+            channel.close_server();
+        }
+        self.free_channels();
+    }
+
     /// Answer instance `index`'s `parent::TAKE_BUFFER`: what it receives into on channel
     /// `id`, which it accepted.
-    pub fn take_buffer(&mut self, index: usize, id: usize) -> Answer {
+    pub fn take_buffer(&mut self, index: usize, id: usize) -> Reply {
         let asker = &self.instance(index).name;
         let mut channels = self.channels.iter();
         let accepted = channels.find(|channel| {
-            channel.id == id && channel.server == *asker && channel.accepted && channel.server_open
+            let is_its = channel.server.as_ref() == Some(asker);
+            channel.id == id && is_its && channel.accepted && channel.server_open
         });
         let Some(channel) = accepted else {
             return refused();
@@ -361,17 +494,24 @@ impl Supervisor {
 
         let frames = channel.slots + BUFFER;
         let frames = frames..frames + channel::BUFFER_PAGES;
-        Answer::Reply(0, vec![], frames.map(Give::copy).collect())
+        Reply {
+            gives: frames.map(Give::copy).collect(),
+            ..Reply::label(0)
+        }
     }
 
     /// The answer that gives `side` its end of channel `index`. If it can't be
     /// given, because whoever pays for the server took back the memory of its
     /// notification, that end is closed.
-    fn give_end(&mut self, index: usize, side: Side, words: Vec<usize>) -> Answer {
+    fn give_end(&mut self, index: usize, side: Side, words: Vec<usize>) -> Reply {
         let outgoing = self.outgoing..self.outgoing + channel::CAPABILITIES;
         let channel = &mut self.channels[index];
         if channel.copy_end(side, outgoing.start).is_ok() {
-            return Answer::Reply(0, words, outgoing.map(Give::moved).collect());
+            return Reply {
+                label: 0,
+                words,
+                gives: outgoing.map(Give::moved).collect(),
+            };
         }
 
         match side {
@@ -387,17 +527,17 @@ impl Supervisor {
 
     /// Instance `index` doesn't use its end of channel `id` any more
     /// (`parent::CLOSE_CHANNEL`).
-    pub fn close_channel(&mut self, index: usize, id: usize) -> Answer {
+    pub fn close_channel(&mut self, index: usize, id: usize) -> Reply {
         let asker = self.instance(index).name.clone();
         if let Some(channel) = self.channels.iter_mut().find(|channel| channel.id == id) {
             if channel.client == asker {
                 channel.close_client();
-            } else if channel.server == asker {
+            } else if channel.server.as_ref() == Some(&asker) {
                 channel.close_server();
             }
         }
         self.free_channels();
-        Answer::Reply(0, vec![], vec![])
+        Reply::label(0)
     }
 
     /// Component `name`'s process is gone, and with it its end of every
@@ -408,7 +548,8 @@ impl Supervisor {
             if channel.client == name {
                 channel.close_client();
             }
-            if channel.server == name && (channel.accepted || !restarts) {
+            let is_server = channel.server.as_deref() == Some(name);
+            if is_server && (channel.accepted || !restarts) {
                 channel.close_server();
             }
         }

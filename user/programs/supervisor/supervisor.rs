@@ -1,24 +1,20 @@
-//! The supervisor's state: what it holds, what runs and who serves whom;
-//! enacting its own composition; and `Supervisor::handle`, which passes each
-//! message that arrives to the module serving the interface it is for, by
-//! its badge.
+//! The supervisor's state: what it holds, what runs and who serves whom; and
+//! enacting its own composition. `crate::serve` has the messages that arrive.
 
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use sap_interfaces::rpc;
-use sap_interfaces::supervisor_capnp::{Status, component, composition};
+use sap_interfaces::supervisor_capnp::{component, composition};
 use sap_loader::Parent;
 use sap_process::parent;
+use sap_rpc::{Exception, Kind};
 use sap_rt::abi::message::MAX_EXTRA_CAPS;
 use sap_rt::abi::{object, rights};
-use sap_rt::endpoint::Give;
 use sap_rt::slots;
 use sap_rt::timer::Alarm;
 
 use crate::channels::Channel;
-use crate::compose::Scope;
 use crate::composed::Composed;
 use crate::exports::{Client, Server};
 use crate::instance::Instance;
@@ -26,6 +22,7 @@ use crate::message::{Kept, text};
 use crate::objects::{new_object, slot};
 use crate::overhead::Overhead;
 use crate::programs::Programs;
+use crate::serve::Reply;
 
 /// The part of the badge on a capability to the supervisor that is an index; what
 /// is above it says what the capability is for.
@@ -46,24 +43,6 @@ pub const COMPOSITIONS_BADGE: usize = 5 << 56;
 /// capabilities both ways.
 pub const CLIENT_RIGHTS: usize = rights::WRITE | rights::GRANT | rights::GRANT_REPLY;
 
-/// How to answer a message, after `Supervisor::handle` handled it.
-pub enum Answer {
-    /// Reply with this label, words and capabilities.
-    Reply(usize, Vec<usize>, Vec<Give>),
-    /// The caller is answered later; the reply object was kept, so receive
-    /// with a new one (`Supervisor::fresh_reply`).
-    Later,
-    /// Nobody to answer (a send, or a faulted thread being destroyed).
-    Nothing,
-}
-
-impl Answer {
-    /// Reply with `status` alone.
-    pub fn status(status: Status) -> Answer {
-        Answer::Reply(status as usize, Vec::new(), Vec::new())
-    }
-}
-
 /// Why a component couldn't be started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartError {
@@ -80,23 +59,39 @@ pub enum StartError {
     LoadFailed,
 }
 
-impl From<StartError> for Status {
-    fn from(error: StartError) -> Status {
+impl From<StartError> for Exception {
+    fn from(error: StartError) -> Exception {
         match error {
-            StartError::BadComponent => Status::BadRequest,
-            StartError::NoSuchProgram => Status::NoSuchProgram,
-            StartError::OverLimit => Status::OverLimit,
-            StartError::Full => Status::Full,
-            StartError::LoadFailed => Status::LoadFailed,
+            StartError::BadComponent => Exception::failed("malformed, or more than it may have"),
+            StartError::NoSuchProgram => Exception::failed("no such program"),
+            StartError::OverLimit => {
+                Exception::new(Kind::Overloaded, "more memory than the account has")
+            }
+            StartError::Full => {
+                Exception::new(Kind::Overloaded, "the supervisor is out of memory or slots")
+            }
+            StartError::LoadFailed => Exception::failed("the program couldn't be loaded"),
         }
     }
+}
+
+/// The kernel objects it hears of everything by, by their slots.
+pub struct Objects {
+    /// Where messages arrive.
+    pub endpoint: usize,
+    /// Bound to the thread that receives them.
+    pub notification: usize,
+    /// Signals that `Supervisor::start_paused` is to be called.
+    pub timer: usize,
 }
 
 /// The supervisor's state. Capabilities are named by their slots in its
 /// CNode.
 pub struct Supervisor {
-    /// The endpoint it receives on, which all the badged capabilities name.
+    /// The endpoint it receives on, which all the badged capabilities name, and the
+    /// notification bound to its thread.
     pub endpoint: usize,
+    pub notification: usize,
     /// Where received capabilities arrive: `MAX_EXTRA_CAPS` slots.
     pub window: usize,
     /// Where capabilities made for a reply wait for it: as many. The reply
@@ -145,17 +140,16 @@ pub struct Supervisor {
 }
 
 impl Supervisor {
-    /// A supervisor that holds and runs nothing yet. Its instances reach it
-    /// on `endpoint`, whose messages go to `handle`; `parent` is what the
-    /// loader needs, and `programs` what it can start. When the timer in slot
-    /// `timer` signals, `start_paused` is to be called.
-    pub fn new(endpoint: usize, timer: usize, parent: Parent, programs: Programs) -> Self {
+    /// A supervisor that holds and runs nothing yet, and is reached through `objects`;
+    /// `parent` is what the loader needs, and `programs` what it can start.
+    pub fn new(objects: Objects, parent: Parent, programs: Programs) -> Self {
         let window =
             slots::alloc_range(MAX_EXTRA_CAPS).expect("supervisor: slots for the receive window");
         let outgoing =
             slots::alloc_range(MAX_EXTRA_CAPS).expect("supervisor: slots for what it gives");
         Self {
-            endpoint,
+            endpoint: objects.endpoint,
+            notification: objects.notification,
             window,
             outgoing,
             parent,
@@ -173,7 +167,7 @@ impl Supervisor {
             pending: Vec::new(),
             composed: Vec::new(),
             spare_replies: Vec::new(),
-            alarm: Alarm::new(timer),
+            alarm: Alarm::new(objects.timer),
         }
     }
 
@@ -224,40 +218,9 @@ impl Supervisor {
         self.make_exports(name, component)
     }
 
-    /// Handle a message that arrived on the supervisor's endpoint with `badge`:
-    /// `label`, `words`, and `caps` capabilities in the receive window, with
-    /// the reply object `reply`. `None` if the badge isn't one of the
-    /// supervisor's, or what it stood for is gone.
-    pub fn handle(
-        &mut self,
-        badge: usize,
-        label: usize,
-        words: &[usize],
-        caps: usize,
-        reply: usize,
-    ) -> Option<Answer> {
-        let index = badge & BADGE_INDEX;
-        let composed = self.composed.get(index).and_then(Option::as_ref);
-        let answer = match badge & !BADGE_INDEX {
-            INSTANCE_BADGE if self.is_running(index) => {
-                self.serve_parent(index, label, words, caps)
-            }
-            API_BADGE if self.is_running(index) => self.serve_api(index, label, words, caps),
-            HANDLE_BADGE if composed.is_some() => self.serve_handle(index, label, reply),
-
-            COMPOSED_BADGE if composed.is_some_and(|c| c.ended.is_none()) => {
-                self.serve_compositions(Scope::Composed(index), label, words)
-            }
-            COMPOSITIONS_BADGE if index == 0 => self.serve_compositions(Scope::Root, label, words),
-
-            _ => return None,
-        };
-        Some(answer)
-    }
-
     /// Answer `parent::INTERFACE`, which came with `caps` capabilities: the
     /// interface the first of them is for, if it is one the supervisor serves.
-    pub fn own_interface(&self, caps: usize) -> Answer {
+    pub fn own_interface(&self, caps: usize) -> Reply {
         let badge = match slot(self.window).badge_on(self.endpoint) {
             Ok(Some(badge)) if caps == 1 => badge,
             _ => 0,
@@ -266,9 +229,12 @@ impl Supervisor {
             API_BADGE => rpc::supervisor::INTERFACE,
             HANDLE_BADGE => rpc::instance::INTERFACE,
             COMPOSED_BADGE | COMPOSITIONS_BADGE => rpc::compositions::INTERFACE,
-            _ => return Answer::Reply(parent::NOT_MINE, Vec::new(), Vec::new()),
+            _ => return Reply::label(parent::NOT_MINE),
         };
-        Answer::Reply(0, vec![interface as usize], Vec::new())
+        Reply {
+            words: Vec::from([interface as usize]),
+            ..Reply::label(0)
+        }
     }
 
     /// A reply object for the next receive, after the last one was kept.
@@ -276,12 +242,5 @@ impl Supervisor {
         self.spare_replies.pop().unwrap_or_else(|| {
             new_object(self.parent.untyped, object::REPLY, 0).expect("supervisor: reply object")
         })
-    }
-
-    /// Empty the receive window of anything a request left there.
-    pub fn clear_window(&self) {
-        for index in 0..MAX_EXTRA_CAPS {
-            let _ = slot(self.window + index).delete();
-        }
     }
 }

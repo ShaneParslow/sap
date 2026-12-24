@@ -120,7 +120,9 @@ impl Overhead {
         let object_bits = object_bits(process_bits);
         let fixed_bits = fixed_bits(object_bits, records);
         let fixed = 1 << fixed_bits;
-        let limit = fixed + (CHANNELS << channels::CHUNK_BITS);
+        // One of the channels may be to the supervisor.
+        let own = 1 << channels::RECORDS_BITS;
+        let limit = fixed + (CHANNELS << channels::CHUNK_BITS) + own;
         let made = match payer {
             Some(payer) => account::child_by_control(payer, fixed, limit, slot(caps)),
             None => account::child(process_slot::ACCOUNT, fixed, limit, slot(caps)),

@@ -1,7 +1,7 @@
-//! Cap'n Proto messages carried in the words of one IPC message, as
-//! interfaces with methods are until Cap'n Proto RPC runs over sap's IPC
-//! (M6): the single-segment encoding without a segment table, as the
-//! bootstrap message has it (`sap_process::Startup`), little-endian.
+//! Cap'n Proto messages carried in the words of one IPC message, for the interfaces
+//! that aren't called by Cap'n Proto RPC (`interfaces/README.md`): the single-segment
+//! encoding without a segment table, as the bootstrap message has it
+//! (`sap_process::Startup`), little-endian.
 
 use capnp::message::{Builder, SegmentArray, SingleSegmentAllocator};
 

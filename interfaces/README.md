@@ -18,22 +18,22 @@ without capnp-rust's RPC code.
 ## Calls
 
 A call on an interface is one kernel message on a capability to the server,
-whose badge says which object it is, and for which client. Interfaces are
-moving from the second form to the first:
+whose badge says which object it is, and for which client. There are two forms:
 
-**Cap'n Proto RPC** (`Log`, the store's, `Launcher`, and the test interface
-`Calls`). The message is a `Call` or `Return` of `system/rpc.capnp`, a single
-segment without a segment table; capability fields are indices into its table of capabilities. It is the
-words of the kernel message, with the label `sap_rpc::label::MESSAGE`, or it
-goes through the ring of a channel between client and server, which the
-supervisor makes on request (`sap_rt::channels`): for longer calls, and ones
-whose answer isn't waited for at once. On such a connection objects have
+**Cap'n Proto RPC** (all but the memory manager's). The message is a `Call` or
+`Return` of `system/rpc.capnp`, a single segment without a segment table;
+capability fields are indices into its table of capabilities. It is the words of
+the kernel message, with the label `sap_rpc::label::MESSAGE`, or it goes through
+the ring of a channel between client and server, which the supervisor makes on
+request (`sap_rt::channels`), to itself too: for longer calls, up to 1024 words,
+and ones whose answer isn't waited for at once. On such a connection objects have
 numbers, and capability fields may hold those (`system/connection.capnp`).
-`user/lib/rpc` implements both, and
-programs use the generated client, server trait and `serve` of each interface
-(`sap_interfaces::rpc`). What goes wrong comes back as an exception.
+`user/lib/rpc` implements both, and programs use the generated client, server
+trait and `serve` of each interface (`sap_interfaces::rpc`). What goes wrong
+comes back as an exception.
 
-**Params as plain words** (the others):
+**Params as plain words** (the memory manager's, as the heap that calls need grows
+through them, and the test interface `Restartable`):
 
 - the label is the method's ordinal (`sap_interfaces::methods`);
 - the words are its params struct as a single-segment message without a
@@ -48,6 +48,4 @@ A call on a capability that isn't an endpoint is answered by the kernel
 instead, with its error code as the label. An RPC reply can't be mistaken for
 that; the labels of the plain form can (design/kernel.md in sap-docs).
 
-TODO: move the supervisor's and the resolver's interfaces to RPC; memory
-accounts stay plain, since the heap grows through them. own/borrow
-annotations, and promises.
+TODO: own/borrow annotations, and promises.

@@ -19,16 +19,14 @@ mod components {
     }
 }
 
-use capnp::message::{Builder, Reader, ReaderOptions, SegmentArray, SingleSegmentAllocator};
+use capnp::message::{Reader, ReaderOptions, SegmentArray};
 use components::composer_capnp::composer_bootstrap;
-use sap_interfaces::methods::{compositions, instance, resolver, supervisor};
-use sap_interfaces::resolver_capnp::resolver::resolve_params;
-use sap_interfaces::supervisor_capnp::instance::wait_results;
-use sap_interfaces::supervisor_capnp::{Status, end};
-use sap_interfaces::words;
+use sap_interfaces::rpc::{compositions, instance, resolver, supervisor};
+use sap_interfaces::supervisor_capnp::end;
+use sap_process::process_slot;
+use sap_rpc::{Object, Window};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
-use sap_rt::endpoint::{self, Give};
-use sap_rt::slots::slot;
+use sap_rt::endpoint::Give;
 use sap_rt::{print, println, startup};
 
 #[unsafe(no_mangle)]
@@ -49,65 +47,48 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
 
     // A composition of its own, which its account pays for: a capability to add
     // to it, and its handle.
-    let (compositions_cap, handle) = (startup.free.start, startup.free.start + 1);
-    endpoint::set_receive_window(slot(compositions_cap), 2);
-    let reply = endpoint::call(supervisor_cap, supervisor::COMPOSE, &[], &[], &mut [])
-        .expect("composer: compose");
-    assert_eq!(
-        reply.info.label(),
-        Status::Ok as usize,
-        "composer: the supervisor refused to compose"
-    );
-    endpoint::set_receive_window(slot(0), 0);
+    let mut supervisor = supervisor::Client(Object {
+        capability: supervisor_cap,
+        window: Window {
+            space: process_slot::CNODE,
+            first: startup.free.start,
+            count: 2,
+        },
+    });
+    let mut words = [0; MAX_MESSAGE_LENGTH];
+    let composed = supervisor.compose(&mut words, |_, _| ());
+    let composed = composed.expect("composer: compose");
+    let results = composed.get().expect("composer: compose's results");
+    let capabilities = composed.capabilities();
+    let compositions_cap = results.compositions_slot(&capabilities);
+    let compositions_cap = compositions_cap.expect("composer: a composition");
+    let handle = results.instance_slot(&capabilities);
+    let handle = handle.expect("composer: its handle");
 
     // The resolver fills it from the request.
-    let mut scratch = [0u64; MAX_MESSAGE_LENGTH];
-    let mut allocator = SingleSegmentAllocator::new(sap_ring::as_bytes_mut(&mut scratch));
-    let mut message = Builder::new(&mut allocator);
     let request = bootstrap.get_request().expect("composer: a request");
-    message
-        .init_root::<resolve_params::Builder>()
-        .set_request(request)
-        .expect("composer: the request fits a call");
-    let mut out = [0usize; MAX_MESSAGE_LENGTH];
-    let n = words::pack(&message, &mut out).expect("composer: the request fits a call");
-    let reply = endpoint::call(
-        resolver_cap,
-        resolver::RESOLVE,
-        &out[..n],
-        &[Give::copy(compositions_cap)],
-        &mut [],
-    )
-    .expect("composer: resolve");
-    assert_eq!(
-        reply.info.label(),
-        0,
-        "composer: the resolver refused the request"
-    );
+    let mut words = [0; MAX_MESSAGE_LENGTH];
+    let resolved =
+        resolver::Client(Object::new(resolver_cap)).resolve(&mut words, |mut params, gives| {
+            params.give_compositions(gives, Give::copy(compositions_cap));
+            let set = params.set_request(request);
+            set.expect("composer: a request that can be read");
+        });
+    resolved.expect("composer: resolve");
 
-    let reply = endpoint::call(compositions_cap, compositions::ENACT, &[], &[], &mut [])
-        .expect("composer: enact");
-    assert_eq!(
-        reply.info.label(),
-        Status::Ok as usize,
-        "composer: starting the composition failed"
-    );
+    let mut words = [0; MAX_MESSAGE_LENGTH];
+    let mut compositions = compositions::Client(Object::new(compositions_cap));
+    let enacted = compositions.enact(&mut words, |_, _| ());
+    enacted.expect("composer: start the composition");
     println!("started its composition; waiting for it to end");
 
-    let mut out = [0usize; 8];
-    let reply = endpoint::call(handle, instance::WAIT, &[], &[], &mut out).expect("composer: wait");
-    assert_eq!(
-        reply.info.label(),
-        Status::Ok as usize,
-        "composer: wait refused"
-    );
-    let segment = [words::bytes(&out[..reply.info.length()])];
-    let message = words::reader(&segment);
-    let ended = message
-        .get_root::<wait_results::Reader>()
-        .and_then(|r| r.get_end())
-        .expect("composer: wait's results");
-    let code = match ended.which() {
+    let mut words = [0; MAX_MESSAGE_LENGTH];
+    let mut instance = instance::Client(Object::new(handle));
+    let ended = instance.wait(&mut words, |_, _| ());
+    let ended = ended.expect("composer: wait");
+    let end = ended.get().map(|results| results.get_end());
+    let end = end.expect("composer: wait's results");
+    let code = match end.expect("composer: how it ended").which() {
         Ok(end::Exited(code)) => {
             println!("its composition ended: exited with {code}");
             code

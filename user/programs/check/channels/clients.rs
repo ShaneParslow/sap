@@ -38,7 +38,7 @@ pub fn check_many_clients(info: &Env) {
         ..Component::new("popular", &info.peer_hash, &bootstrap[..len])
     };
     let (composition, handle) = compose(info, &[called]).expect("compose");
-    assert_eq!(add(composition, &server), 0, "add the server");
+    assert_eq!(add(composition, &server), Ok(()), "add the server");
     let (bootstrap, len) = peer_bootstrap(Mode::OpenAndStay, 0);
     for index in 0..CLIENTS {
         let name = format!("client{index}");
@@ -48,10 +48,10 @@ pub fn check_many_clients(info: &Env) {
             reservation: 0,
             ..Component::new(&name, &info.peer_hash, &bootstrap[..len])
         };
-        assert_eq!(add(composition, &client), 0, "add a client");
+        assert_eq!(add(composition, &client), Ok(()), "add a client");
     }
 
-    assert_eq!(enact(composition), 0, "enact");
+    assert_eq!(enact(composition), Ok(()), "enact");
     // None is answered, so all of them keep their channels.
     for reply in replies..replies + CLIENTS {
         let call = endpoint::recv(called, reply, &mut []).expect("a client's call");

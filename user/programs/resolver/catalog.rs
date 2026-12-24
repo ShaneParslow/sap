@@ -6,7 +6,7 @@
 use sap_interfaces::component_capnp::manifest;
 use sap_interfaces::resolver_capnp::catalog_entry;
 
-use crate::{Refused, Status, refused, text};
+use crate::{Refused, refused, text};
 
 /// What `program` declares: its imports, exports, limits and bootstrap
 /// struct.
@@ -30,7 +30,7 @@ pub fn find<'a>(
         .iter()
         .copied()
         .find(|&program| name_of(program) == name)
-        .ok_or_else(|| refused(Status::NoSuchProgram, alloc::format!("no program {name}")))
+        .ok_or_else(|| refused(alloc::format!("no program {name}")))
 }
 
 /// The names of the exports of `program` that serve `interface`.

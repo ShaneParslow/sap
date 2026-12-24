@@ -1,0 +1,140 @@
+//! What the supervisor does with each message on its endpoint, by its badge:
+//!
+//! - what an instance says to its parent, or the kernel about its faults, is a plain
+//!   message (`sap_process::parent`), handled by `crate::instance`;
+//! - a call on one of the interfaces the supervisor serves
+//!   (`interfaces/system/supervisor.capnp`) is a Cap'n Proto RPC message, through the
+//!   kernel or on a channel (`sap_rpc::Listener`).
+//!
+//! The supervisor makes the channels between components (`crate::channels`), and takes
+//! its own ends of those that are to itself from there, rather than from a parent, as
+//! other servers do.
+
+use alloc::rc::Rc;
+use alloc::vec::Vec;
+use core::cell::RefCell;
+
+use sap_interfaces::rpc;
+use sap_rpc::{Answer, Answered, Exception, Message, Request, Serve};
+use sap_rt::endpoint::{self, Give};
+use sap_rt::println;
+use sap_rt::slots::slot;
+
+use crate::api::{Handle, StartsFor};
+use crate::channels::OwnEnds;
+use crate::compose::{Adds, Scope};
+use crate::supervisor::{
+    API_BADGE, BADGE_INDEX, COMPOSED_BADGE, COMPOSITIONS_BADGE, HANDLE_BADGE, INSTANCE_BADGE,
+    Supervisor,
+};
+
+/// The supervisor, as `Listener::run_timed` serves it. Only one of this and its
+/// `OwnEnds` uses it at a time.
+pub struct Service(Rc<RefCell<Supervisor>>);
+
+impl Service {
+    pub fn new(supervisor: Supervisor) -> Self {
+        Service(Rc::new(RefCell::new(supervisor)))
+    }
+
+    /// Where the supervisor's own ends of channels come from.
+    pub fn own_ends(&self) -> OwnEnds {
+        OwnEnds(self.0.clone())
+    }
+}
+
+impl Serve for Service {
+    /// Answer a call on an object of the supervisor's, if it is still there.
+    fn call(&mut self, request: &Request<'_>, answer: Answer<'_>) -> Answered {
+        let supervisor = &mut *self.0.borrow_mut();
+        let index = request.badge & BADGE_INDEX;
+        let composed = supervisor.composed.get(index).and_then(Option::as_ref);
+        match request.badge & !BADGE_INDEX {
+            API_BADGE if supervisor.is_running(index) => {
+                let mut server = StartsFor {
+                    supervisor,
+                    caller: index,
+                };
+                rpc::supervisor::serve(&mut server, request, answer)
+            }
+
+            HANDLE_BADGE if composed.is_some() => {
+                let handle = Handle {
+                    supervisor,
+                    composed: index,
+                };
+                handle.serve(request, answer)
+            }
+
+            COMPOSED_BADGE if composed.is_some_and(|c| c.ended.is_none()) => {
+                let scope = Scope::Composed(index);
+                rpc::compositions::serve(&mut Adds { supervisor, scope }, request, answer)
+            }
+            COMPOSITIONS_BADGE if index == 0 => {
+                let scope = Scope::Root;
+                rpc::compositions::serve(&mut Adds { supervisor, scope }, request, answer)
+            }
+
+            _ => answer.exception(&Exception::failed("not an object of the supervisor's")),
+        }
+    }
+
+    /// Something may be to be started again.
+    fn timer(&mut self) {
+        self.0.borrow_mut().start_paused();
+    }
+
+    /// Handle what an instance says to its parent, or its fault.
+    fn message(&mut self, message: &Message<'_>, reply: usize) -> bool {
+        if message.badge & !BADGE_INDEX != INSTANCE_BADGE {
+            return false;
+        }
+
+        let supervisor = &mut *self.0.borrow_mut();
+        let index = message.badge & BADGE_INDEX;
+        if !supervisor.is_running(index) {
+            println!(
+                "supervisor: ignored a message with label {} from an instance that is gone",
+                message.label
+            );
+            return true;
+        }
+        let answer =
+            supervisor.serve_parent(index, message.label, message.words, message.capabilities);
+        if let Some(answer) = answer {
+            answer.send(reply);
+        }
+        true
+    }
+
+    fn next_reply(&mut self) -> usize {
+        self.0.borrow_mut().fresh_reply()
+    }
+}
+
+/// A plain message that answers an instance.
+pub struct Reply {
+    pub label: usize,
+    pub words: Vec<usize>,
+    pub gives: Vec<Give>,
+}
+
+impl Reply {
+    /// One with only a label.
+    pub fn label(label: usize) -> Self {
+        Reply {
+            label,
+            words: Vec::new(),
+            gives: Vec::new(),
+        }
+    }
+
+    /// Reply with it on the reply object in slot `reply`.
+    fn send(&self, reply: usize) {
+        let _ = endpoint::reply(reply, self.label, &self.words, &self.gives);
+        // Those the caller had no room for go.
+        for give in self.gives.iter().filter(|give| give.moved) {
+            let _ = slot(give.cptr).delete();
+        }
+    }
+}
