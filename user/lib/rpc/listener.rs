@@ -334,7 +334,10 @@ impl Listener {
             serve,
         );
 
-        match self.send(client, answer, answered) {
+        let sent = self.send(client, answer, answered);
+        // Only now, since the answer may give what arrived with the call.
+        client.channel.delete_capabilities();
+        match sent {
             Err(_) if !is_gone => Served::Ended,
             _ => Served::Call,
         }

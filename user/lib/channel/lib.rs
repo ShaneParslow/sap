@@ -447,6 +447,12 @@ impl<'b> Channel<'b> {
         self.inbound.max_records()
     }
 
+    /// Delete what is left of the last message's capabilities now, not when the next one
+    /// arrives. Whoever gave them may be waiting for them not to be in use any more.
+    pub fn delete_capabilities(&mut self) {
+        self.inbox.delete_capabilities();
+    }
+
     /// Receive the next message, waiting for it.
     pub fn receive(&mut self) -> Result<Message<'_>, Error> {
         while !self.inbox.is_ready() {

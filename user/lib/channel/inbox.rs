@@ -160,13 +160,18 @@ impl<'b> Inbox<'b> {
         Ok(true)
     }
 
+    /// Delete what is left of the last message's capabilities.
+    pub fn delete_capabilities(&mut self) {
+        if let Some(landing) = &mut self.landing {
+            landing.clear();
+        }
+    }
+
     /// Take the capabilities that come with a record, and delete what is left
     /// of the last message's. They come with a message's last piece.
     fn take_capabilities(&mut self, header: Header) -> Result<Received, Error> {
         let count = header.capabilities;
-        if let Some(landing) = &mut self.landing {
-            landing.clear();
-        }
+        self.delete_capabilities();
         if count == 0 {
             return Ok(Received::default());
         }
