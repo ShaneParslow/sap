@@ -7,8 +7,9 @@
 //! `collect`, one of which is the first thing a launcher does.
 
 use alloc::string::String;
+use alloc::vec::Vec;
 
-use sap_interfaces::rpc::{ref_, storage_account};
+use sap_interfaces::rpc::{ref_, storage_account, storage_control};
 use sap_interfaces::store_capnp::ref_::write_params;
 use sap_process::process_slot;
 use sap_rpc::{Capabilities, Error, Exception, Give, Gives, Kind, Object, Window};
@@ -50,16 +51,36 @@ pub struct Entry {
     pub account: OwnedSlot,
     /// How much it may store for the time of a run.
     pub temporary: u64,
+    /// Its program's settings; empty for none.
+    pub settings: Vec<u8>,
+    /// Its program is to run until it ends, also after the launcher did.
+    pub is_started: bool,
     /// The ref of the entry before it.
     before: Option<OwnedSlot>,
 }
 
-/// The entry after another one: its ref, what is in it except the capability to
-/// that one, and the hash of its value.
-struct Next {
+/// What a new entry is to be.
+pub struct New<'a> {
+    pub name: &'a str,
+    pub program: &'a str,
+    /// How many bytes its program may store, and for the time of a run.
+    pub storage: u64,
+    pub temporary: u64,
+    pub settings: &'a [u8],
+}
+
+/// An entry where it is stored: its ref, what is in it, and the hash of that value.
+struct Placed {
     holder: OwnedSlot,
     entry: Entry,
     hash: Hash,
+}
+
+/// A temporary account for one run of a program.
+pub struct Temporary {
+    pub account: OwnedSlot,
+    /// What ends it.
+    control: OwnedSlot,
 }
 
 /// The hash of a value; `None` for a ref without one.
@@ -189,44 +210,73 @@ impl Entries {
 
     /// The entry `name`.
     pub fn find(&self, name: &str) -> Result<Entry, Exception> {
-        let found = self.locate(name)?;
-        let (entry, _) = found.ok_or_else(|| Exception::failed("no entry with this name"))?;
-        Ok(entry)
+        Ok(self.locate(name)?.0.entry)
     }
 
-    /// The entry `name`, if there is one, and the one after it, if that isn't the
-    /// root.
-    fn locate(&self, name: &str) -> Result<Option<(Entry, Option<Next>)>, Exception> {
+    /// As `search`, where there has to be one.
+    fn locate(&self, name: &str) -> Result<(Placed, Option<Placed>), Exception> {
+        let found = self.search(name)?;
+        found.ok_or_else(|| Exception::failed("no entry with this name"))
+    }
+
+    /// The entry `name`, if there is one, and the one after it, if that isn't the root,
+    /// without its capability to the first.
+    fn search(&self, name: &str) -> Result<Option<(Placed, Option<Placed>)>, Exception> {
         let mut after = None;
         let (mut next, _) = self.last()?;
         while let Some(holder) = next {
-            let (mut entry, hash) = self.read(&holder)?;
-            if entry.name == name {
-                return Ok(Some((entry, after)));
-            }
-            next = entry.before.take();
-            after = Some(Next {
+            let (entry, hash) = self.read(&holder)?;
+            let mut placed = Placed {
                 holder,
                 entry,
                 hash,
-            });
+            };
+            if placed.entry.name == name {
+                return Ok(Some((placed, after)));
+            }
+            next = placed.entry.before.take();
+            after = Some(placed);
         }
         Ok(None)
     }
 
-    /// Add the entry `name` for `program`, which may store `storage` bytes, and
-    /// `temporary` for the time of a run.
-    pub fn add(
+    /// Give `each` the entries before the one named `after`, or all if that is empty, the
+    /// last first, until it returns false: whether it had them all.
+    pub fn list(
         &self,
-        name: &str,
-        program: &str,
-        storage: u64,
-        temporary: u64,
-    ) -> Result<(), Exception> {
-        if self.locate(name)?.is_some() {
+        after: &str,
+        mut each: impl FnMut(&Entry) -> bool,
+    ) -> Result<bool, Exception> {
+        let mut next = match after {
+            "" => self.last()?.0,
+            after => self.find(after)?.before,
+        };
+        while let Some(holder) = next {
+            let (entry, _) = self.read(&holder)?;
+            if !each(&entry) {
+                return Ok(false);
+            }
+            next = entry.before;
+        }
+        Ok(true)
+    }
+
+    /// Note whether the program of the entry `name` is to run until it ends.
+    pub fn set_started(&self, name: &str, is_started: bool) -> Result<(), Exception> {
+        let (mut placed, _) = self.locate(name)?;
+        if placed.entry.is_started == is_started {
+            return Ok(());
+        }
+        placed.entry.is_started = is_started;
+        self.write_entry(placed.holder.number(), placed.hash, &placed.entry)
+    }
+
+    /// Add an entry. Its program isn't to run yet.
+    pub fn add(&self, new: &New) -> Result<(), Exception> {
+        if self.search(new.name)?.is_some() {
             return Err(Exception::failed("an entry with this name exists"));
         }
-        let added = self.link_new(name, program, storage, temporary);
+        let added = self.link_new(new);
         if added.is_err() {
             // What it made before it failed.
             self.collect_own()?;
@@ -234,13 +284,7 @@ impl Entries {
         added
     }
 
-    fn link_new(
-        &self,
-        name: &str,
-        program: &str,
-        storage: u64,
-        temporary: u64,
-    ) -> Result<(), Exception> {
+    fn link_new(&self, new: &New) -> Result<(), Exception> {
         let mut client = storage_account::Client(self.object(self.account));
         let mut words = words();
         let reply = client.create(&mut words, |_, _| ()).map_err(failed)?;
@@ -248,39 +292,52 @@ impl Entries {
         let holder = keep(results.ref_slot(&reply.capabilities()))?;
         drop(reply);
 
-        let account = self.child(self.account, storage)?;
+        // Without its control: it ends when nothing leads to it and the launcher's own
+        // account is collected.
+        let (account, _) = self.child(self.account, new.storage)?;
         let (before, hash) = self.last()?;
         let entry = Entry {
-            name: name.into(),
-            program: program.into(),
+            name: new.name.into(),
+            program: new.program.into(),
             account,
-            temporary,
+            temporary: new.temporary,
+            settings: new.settings.into(),
+            is_started: false,
             before,
         };
         self.write_entry(holder.number(), None, &entry)?;
         self.set_last(Some(&holder), hash)
     }
 
-    /// A new account under `account`, which may use `limit` bytes. Without its
-    /// control: it ends when nothing leads to it and `account` is collected.
-    fn child(&self, account: usize, limit: u64) -> Result<OwnedSlot, Exception> {
+    /// A new account under `account`, which may use `limit` bytes, and its control.
+    fn child(&self, account: usize, limit: u64) -> Result<(OwnedSlot, OwnedSlot), Exception> {
         let mut client = storage_account::Client(self.object(account));
         let mut words = words();
         let reply = client.child(&mut words, |mut params, _| params.set_limit(limit));
         let reply = reply.map_err(failed)?;
         let results = reply.get().map_err(failed)?;
-        keep(results.account_slot(&reply.capabilities()))
+        let capabilities = reply.capabilities();
+        let account = keep(results.account_slot(&capabilities))?;
+        Ok((account, keep(results.control_slot(&capabilities))?))
     }
 
     /// A temporary account for a run of `entry`'s program.
-    pub fn temporary_for(&self, entry: &Entry) -> Result<OwnedSlot, Exception> {
-        self.child(self.temporary, entry.temporary)
+    pub fn temporary_for(&self, entry: &Entry) -> Result<Temporary, Exception> {
+        let (account, control) = self.child(self.temporary, entry.temporary)?;
+        Ok(Temporary { account, control })
+    }
+
+    /// End the account of a run that is over.
+    pub fn end(&self, temporary: Temporary) -> Result<(), Exception> {
+        let mut control = storage_control::Client(self.object(temporary.control.number()));
+        let mut words = words();
+        control.end(&mut words, |_, _| ()).map(drop).map_err(failed)
     }
 
     /// Remove the entry `name`, with all that its program stored.
     pub fn remove(&self, name: &str) -> Result<(), Exception> {
-        let found = self.locate(name)?;
-        let (removed, after) = found.ok_or_else(|| Exception::failed("no entry with this name"))?;
+        let (removed, after) = self.locate(name)?;
+        let removed = removed.entry;
         match after {
             None => {
                 let (_, hash) = self.last()?;
@@ -300,10 +357,8 @@ impl Entries {
         self.collect_account(self.account)
     }
 
-    /// Free what the program of `entry`, which has ended, made and didn't keep, and
-    /// its temporary account.
+    /// Free what the program of `entry`, which has ended, made and didn't keep.
     pub fn collect(&self, entry: &Entry) -> Result<(), Exception> {
-        self.collect_account(self.temporary)?;
         self.collect_account(entry.account.number())
     }
 
@@ -340,6 +395,8 @@ impl Entry {
             program: entry.get_program()?.to_str()?.into(),
             account: keep(entry.account_slot(arrived))?,
             temporary: entry.get_temporary(),
+            settings: entry.get_settings()?.into(),
+            is_started: entry.get_is_started(),
             before: before.map(|before| keep(Some(before))).transpose()?,
         })
     }
@@ -348,6 +405,10 @@ impl Entry {
         entry.set_name(&self.name);
         entry.set_program(&self.program);
         entry.set_temporary(self.temporary);
+        entry.set_is_started(self.is_started);
+        if !self.settings.is_empty() {
+            entry.set_settings(&self.settings);
+        }
         entry.give_account(gives, Give::copy(self.account.number()));
         if let Some(before) = &self.before {
             entry.give_before(gives, Give::copy(before.number()));

@@ -342,6 +342,8 @@ pub struct Component<'a> {
     pub reservation: u64,
     /// What the program's own schema declares: only the resolver reads that.
     pub stack_pages: u16,
+    /// The highest priority it may give its threads.
+    pub max_priority: u8,
 }
 
 impl<'a> Component<'a> {
@@ -356,6 +358,7 @@ impl<'a> Component<'a> {
             on_end: OnEnd::Forget,
             reservation: 2 << 20,
             stack_pages: 4,
+            max_priority: 0,
         }
     }
 }
@@ -377,6 +380,7 @@ pub fn fill(mut c: component::Builder, component: &Component) {
     terms.set_limit(component.reservation.max(2 << 20));
     terms.set_process_bits(20);
     limits.set_priority(255);
+    limits.set_max_priority(component.max_priority);
     limits.set_cnode_bits(8);
     limits.set_stack_pages(component.stack_pages);
     let mut routes = c.init_imports(component.routes.len() as u32);

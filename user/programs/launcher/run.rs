@@ -3,6 +3,8 @@
 //! account as the program's argument `state`, a temporary one as `temporary` if it
 //! declares that, and the launcher's log as its `log`. The composition ends with the
 //! program, or with the launcher.
+//!
+//! The main thread starts and stops them; others wait for one each (`running`).
 
 use sap_interfaces::resolver_capnp::resolver::resolve_params;
 use sap_interfaces::rpc::{compositions, instance, resolver, supervisor};
@@ -13,14 +15,27 @@ use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::endpoint::Give;
 use sap_rt::slots::{self, OwnedSlot, slot};
 
+use crate::entries::Entry;
+
 /// Memory for the messages of one call.
 const WORDS: [u64; MAX_MESSAGE_LENGTH] = [0; MAX_MESSAGE_LENGTH];
 
 /// How a program ended (`supervisor.capnp`'s `End`).
+#[derive(Clone, Copy)]
 pub enum Ended {
     Exited(u64),
     Faulted(u64),
     Stopped,
+}
+
+impl Ended {
+    pub fn write(self, mut end: end::Builder) {
+        match self {
+            Ended::Exited(code) => end.set_exited(code),
+            Ended::Faulted(label) => end.set_faulted(label),
+            Ended::Stopped => end.set_stopped(()),
+        }
+    }
 }
 
 /// The storage accounts for one run of a program, by their slots, in the order they
@@ -38,7 +53,7 @@ pub struct Runner {
 }
 
 /// A composition of the launcher's, stopped when dropped before its end.
-struct Composition {
+pub struct Composition {
     /// The capability to add to it, and the one to wait for it and stop it.
     compositions: OwnedSlot,
     handle: OwnedSlot,
@@ -59,16 +74,16 @@ impl Runner {
         }
     }
 
-    /// Run `program` as the component `name`, with `accounts`, until it ends.
-    pub fn run(&self, name: &str, program: &str, accounts: Accounts) -> Result<Ended, Exception> {
+    /// Start the program of `entry` as the component of that name, with `accounts`.
+    pub fn start(&self, entry: &Entry, accounts: Accounts) -> Result<Composition, Exception> {
         let composition = self.compose(accounts)?;
-        self.resolve(&composition, name, program)?;
+        self.resolve(&composition, entry)?;
 
         let mut client = compositions::Client(Object::new(composition.compositions.number()));
         let mut words = WORDS;
         let enacted = client.enact(&mut words, |_, _| ());
         enacted.map_err(unanswered)?;
-        composition.wait()
+        Ok(composition)
     }
 
     /// A new composition, whose components may be given `accounts`.
@@ -95,30 +110,29 @@ impl Runner {
         })
     }
 
-    /// Have the resolver fill `composition` with `program`, and what it needs.
-    fn resolve(
-        &self,
-        composition: &Composition,
-        name: &str,
-        program: &str,
-    ) -> Result<(), Exception> {
+    /// Have the resolver fill `composition` with the program of `entry`, and what it
+    /// needs.
+    fn resolve(&self, composition: &Composition, entry: &Entry) -> Result<(), Exception> {
         let mut client = resolver::Client(Object::new(self.resolver));
         let mut words = WORDS;
         let resolved = client.resolve(&mut words, |mut params, gives| {
             let to = composition.compositions.number();
             params.give_compositions(gives, Give::copy(to));
-            describe(params, name, program);
+            describe(params, entry);
         });
         resolved.map(drop).map_err(unanswered)
     }
 }
 
-/// Write a request for `program` as `name` into `params`: its arguments are the accounts
-/// passed for the composition, and the launcher's own log.
-fn describe(params: resolve_params::Builder, name: &str, program: &str) {
+/// Write a request for the program of `entry` into `params`: its arguments are the
+/// accounts passed for the composition, and the launcher's own log.
+fn describe(params: resolve_params::Builder, entry: &Entry) {
     let mut wanted = params.init_request().init_components(1).get(0);
-    wanted.set_name(name);
-    wanted.set_program(program);
+    wanted.set_name(&entry.name);
+    wanted.set_program(&entry.program);
+    if !entry.settings.is_empty() {
+        wanted.set_settings(&entry.settings);
+    }
     wanted.set_on_end(OnEnd::EndComposition);
 
     let mut routes = wanted.init_routes(3);
@@ -139,8 +153,18 @@ fn describe(params: resolve_params::Builder, name: &str, program: &str) {
 }
 
 impl Composition {
+    /// Have it stopped, which whoever waits for it hears.
+    pub fn stop(&self) -> Result<(), Exception> {
+        let mut client = instance::Client(Object::new(self.handle.number()));
+        let mut words = WORDS;
+        client
+            .stop(&mut words, |_, _| ())
+            .map(drop)
+            .map_err(unanswered)
+    }
+
     /// Wait for it to end.
-    fn wait(&self) -> Result<Ended, Exception> {
+    pub fn wait(&self) -> Result<Ended, Exception> {
         let mut words = WORDS;
         let mut client = instance::Client(Object::new(self.handle.number()));
         let reply = client.wait(&mut words, |_, _| ()).map_err(unanswered)?;
@@ -157,10 +181,9 @@ impl Drop for Composition {
     fn drop(&mut self) {
         // Once it has ended and was waited for, the handle is gone, and these
         // calls do nothing.
-        let mut client = instance::Client(Object::new(self.handle.number()));
-        let mut words = WORDS;
-        let _ = client.stop(&mut words, |_, _| ());
-        let _ = client.wait(&mut words, |_, _| ());
+        if self.stop().is_ok() {
+            let _ = self.wait();
+        }
     }
 }
 

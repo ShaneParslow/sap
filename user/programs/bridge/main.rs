@@ -52,11 +52,11 @@ use sap_interfaces::rpc::{devices, serial_port};
 use sap_process::process_slot;
 use sap_rpc::{Error, Listener, NoChannels, Object, Window};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
-use sap_rt::abi::{object, rights};
+use sap_rt::abi::object;
 use sap_rt::objects::Pool;
-use sap_rt::queue::Queue;
+use sap_rt::queue::{Queue, server_signal};
 use sap_rt::runtime::{self, Memory, Resources};
-use sap_rt::slots::{self, OwnedSlot, slot};
+use sap_rt::slots::OwnedSlot;
 use sap_rt::threads::Threads;
 use sap_rt::timers::Timer;
 use sap_rt::{notification, print, println, startup, tcb};
@@ -103,8 +103,9 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let own = notification();
     tcb::bind_notification(process_slot::TCB, own).expect("bridge: bind its notification");
     let (for_channel, for_kernel) = (notification(), notification());
+    let own_signal = server_signal(own).expect("bridge: a signal of its own");
     let shared = Arc::new(Shared {
-        events: Arc::new(Queue::new(signal_of(own), notification())),
+        events: Arc::new(Queue::new(own_signal, notification())),
         on_channel: Jobs {
             queue: Queue::new(for_channel, notification()),
             notification: for_channel,
@@ -157,16 +158,6 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let mut answer = vec![0; MAX_MESSAGE_LENGTH];
     let error = listener.run_with(&mut NoChannels, &mut answer, &mut bridge);
     panic!("receiving failed: {error:?}");
-}
-
-/// A capability that signals `notification` as something of this program's own, as
-/// `sap_rpc::Listener` hears it.
-fn signal_of(notification: usize) -> usize {
-    let signal = slots::alloc().expect("bridge: a slot");
-    let badge = sap_channel::signal::OWN;
-    let minted = slot(signal).mint_from(slot(notification), rights::WRITE, badge);
-    minted.expect("bridge: a signal of its own");
-    signal
 }
 
 /// Read from the serial port `port`, a piece at a time.

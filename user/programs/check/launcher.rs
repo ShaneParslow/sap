@@ -5,6 +5,11 @@
 //! The program is `tally`, which exits with how often it has run on its state, or
 //! with 0 if it couldn't store that.
 
+use alloc::boxed::Box;
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
 use capnp::message::{Builder, SingleSegmentAllocator};
 use sap_interfaces::rpc::launcher;
 use sap_interfaces::store_capnp::ACCOUNT_COST;
@@ -12,10 +17,15 @@ use sap_interfaces::supervisor_capnp::end;
 use sap_ring::as_bytes_mut;
 use sap_rpc::{Error, Kind, Object};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
+use sap_rt::abi::object;
+use sap_rt::objects::Pool;
+use sap_rt::queue::Queue;
+use sap_rt::threads::Threads;
 use sap_rt::{account, println, slots};
 
 use crate::Env;
 use crate::components::launcher_capnp::launcher_bootstrap;
+use crate::components::tally_capnp::tally_bootstrap;
 use crate::processes::{Component, Ended, To, start, stop, wait};
 use crate::store::{Client, is_refused};
 
@@ -29,6 +39,9 @@ const TEMPORARY: u64 = 1024;
 
 /// Memory for the messages of one call.
 const WORDS: [u64; MAX_MESSAGE_LENGTH] = [0; MAX_MESSAGE_LENGTH];
+
+/// Where the stack of the other thread is, used for nothing else.
+const THREAD: usize = 0x11_0000_0000;
 
 /// A launcher that runs.
 struct Launcher {
@@ -63,8 +76,10 @@ impl Launcher {
                 To::Passed(1),
             ],
             exports: &["launcher"],
-            reservation: 6 << 20,
+            // For a few programs at once.
+            reservation: 16 << 20,
             stack_pages: 16,
+            max_priority: 255,
             ..Component::new("launcher", &info.launcher_hash, segments[0])
         };
         let (handle, export) =
@@ -84,12 +99,24 @@ impl Launcher {
     }
 
     fn add(&self, name: &str, program: &str, storage: u64, temporary: u64) -> Result<(), Error> {
+        self.add_with(name, program, storage, temporary, &[])
+    }
+
+    fn add_with(
+        &self,
+        name: &str,
+        program: &str,
+        storage: u64,
+        temporary: u64,
+        settings: &[u8],
+    ) -> Result<(), Error> {
         let mut words = WORDS;
         let added = self.client().add(&mut words, |mut params, _| {
             params.set_name(name);
             params.set_program(program);
             params.set_storage(storage);
             params.set_temporary(temporary);
+            params.set_settings(settings);
         });
         added.map(drop)
     }
@@ -104,6 +131,42 @@ impl Launcher {
             end::Faulted(label) => Ended::Faulted(label),
             end::Stopped(()) => Ended::Stopped,
         })
+    }
+
+    /// Start the program of the entry `name`, to run until it ends.
+    fn start_entry(&self, name: &str) -> Result<(), Error> {
+        let mut words = WORDS;
+        let mut client = self.client();
+        let started = client.start(&mut words, |mut params, _| params.set_name(name));
+        started.map(drop)
+    }
+
+    fn stop_entry(&self, name: &str) -> Result<(), Error> {
+        let mut words = WORDS;
+        let mut client = self.client();
+        let stopped = client.stop(&mut words, |mut params, _| params.set_name(name));
+        stopped.map(drop)
+    }
+
+    /// The names of all entries, the last one added first, and which of them run.
+    fn list(&self) -> Vec<(String, bool)> {
+        let mut listed: Vec<(String, bool)> = Vec::new();
+        loop {
+            let after = listed.last().map_or("", |(name, _)| name).to_string();
+            let mut words = WORDS;
+            let mut client = self.client();
+            let reply = client.list(&mut words, |mut params, _| params.set_after(&after));
+            let reply = reply.expect("list");
+            let results = reply.get().expect("list");
+            for entry in results.get_entries().expect("list: the entries") {
+                let name = entry.get_name().expect("list: a name");
+                let name = name.to_str().expect("list: a name").to_string();
+                listed.push((name, entry.get_is_running()));
+            }
+            if results.get_is_all() {
+                return listed;
+            }
+        }
     }
 
     fn remove(&self, name: &str) -> Result<(), Error> {
@@ -125,6 +188,7 @@ impl Launcher {
 
 pub fn check_launcher(info: &Env) {
     let store = Client::new();
+    let other = OtherThread::start();
     let memory = || account::usage(info.account).expect("check's account").used;
     let (memory_before, slots_before) = (memory(), slots::in_use());
     let stored_before = store.used(info.store).expect("usage");
@@ -165,6 +229,9 @@ pub fn check_launcher(info: &Env) {
 
     check_refusals(&launcher, stored);
 
+    let launcher = check_several(info, launcher, &other, (state.number(), temporary.number()));
+    assert_eq!(in_temporary(), no_temporary, "it goes with each run");
+
     // The launcher ends, and another one goes on from the same state. What one
     // that ends halfway can leave, an account and a ref in no entry, is freed.
     launcher.stop();
@@ -176,7 +243,7 @@ pub fn check_launcher(info: &Env) {
     launcher.used("first").expect("usage");
     assert_eq!(in_temporary(), no_temporary, "what a run left");
     assert_eq!(run(&launcher, "first"), Ended::Exited(4), "a new launcher");
-    assert_eq!(run(&launcher, "second"), Ended::Exited(2));
+    assert_eq!(run(&launcher, "second"), Ended::Exited(4));
 
     // Entries go, from the end and from between others, with their state.
     assert_eq!(stored(), two_entries, "what was in no entry");
@@ -220,8 +287,108 @@ pub fn check_launcher(info: &Env) {
     println!(
         "a program started again from its launch entry finds what it kept, also after the \
          launcher was stopped, and nothing else does, and an empty temporary account each \
-         time; removed entries leave nothing"
+         time; several run at once, and again with the next launcher unless they were \
+         stopped; removed entries leave nothing"
     );
+}
+
+/// A thread that runs an entry's program and waits for its end, while this one goes on.
+struct OtherThread {
+    /// The launcher's export and the entry's name, and what is signalled for them.
+    runs: Arc<Queue<(usize, &'static str)>>,
+    ends: Arc<Queue<Result<Ended, Error>>>,
+    ended: usize,
+}
+
+impl OtherThread {
+    fn start() -> Self {
+        let mut pool = Pool::new(object::NOTIFICATION);
+        let mut notification = || pool.take().expect("a notification");
+        let (asked, ended) = (notification(), notification());
+        let runs = Arc::new(Queue::new(asked, notification()));
+        let ends = Arc::new(Queue::new(ended, notification()));
+
+        let (from, to) = (runs.clone(), ends.clone());
+        let work = move || -> ! {
+            loop {
+                let (export, name) = from.take(asked);
+                // Only for its export.
+                let launcher = Launcher { handle: 0, export };
+                to.add(launcher.run(name));
+            }
+        };
+        let mut threads = Threads::new(THREAD, 8, 255);
+        threads.start(Box::new(work)).expect("a thread");
+        OtherThread { runs, ends, ended }
+    }
+
+    fn run(&self, launcher: &Launcher, name: &'static str) {
+        self.runs.add((launcher.export, name));
+    }
+
+    /// How what it ran ended.
+    fn end(&self) -> Result<Ended, Error> {
+        self.ends.take(self.ended)
+    }
+}
+
+/// Programs that run at the same time, until they are stopped, or the launcher is: the
+/// next one, which this gives back, starts them again. `accounts` are those for its state
+/// and what is temporary. It has the entries "first" and "second".
+fn check_several(
+    info: &Env,
+    launcher: Launcher,
+    other: &OtherThread,
+    accounts: (usize, usize),
+) -> Launcher {
+    let mut scratch = [0u64; 8];
+    let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
+    let mut message = Builder::new(&mut allocator);
+    message
+        .init_root::<tally_bootstrap::Builder>()
+        .set_stays(true);
+    let settings = message.get_segments_for_output()[0];
+    for name in ["third", "fourth"] {
+        let added = launcher.add_with(name, "tally", STORAGE, TEMPORARY, settings);
+        added.expect("add one that stays");
+        launcher.start_entry(name).expect("start it");
+    }
+
+    // Neither keeps the launcher from its other calls, nor another program from running.
+    let listed = |running: &[&str]| {
+        ["fourth", "third", "second", "first"]
+            .map(|name| (name.to_string(), running.contains(&name)))
+    };
+    assert_eq!(launcher.list(), listed(&["third", "fourth"]));
+    assert_eq!(launcher.run("second"), Ok(Ended::Exited(2)));
+    launcher.start_entry("third").expect("it runs already");
+    let refused = launcher.remove("third");
+    assert!(is_refused(refused, Kind::Failed), "one that runs stays");
+
+    // Whoever waits for one hears that it was stopped, whoever started it.
+    other.run(&launcher, "third");
+    launcher.stop_entry("fourth").expect("stop it");
+    launcher.stop_entry("fourth").expect("it doesn't run");
+    assert_eq!(launcher.list(), listed(&["third"]));
+    launcher.stop_entry("third").expect("stop it");
+    assert_eq!(other.end(), Ok(Ended::Stopped));
+    assert_eq!(launcher.list(), listed(&[]));
+
+    // One that was started runs again with the next launcher, one that was stopped or
+    // only run doesn't.
+    launcher.start_entry("fourth").expect("start it again");
+    launcher.start_entry("third").expect("start it again");
+    launcher.stop_entry("third").expect("stop it again");
+    other.run(&launcher, "second");
+    assert_eq!(other.end(), Ok(Ended::Exited(3)));
+    launcher.stop();
+    let launcher = Launcher::start(info, accounts.0, accounts.1);
+    assert_eq!(launcher.list(), listed(&["fourth"]));
+    launcher.stop_entry("fourth").expect("stop it");
+    for name in ["third", "fourth"] {
+        launcher.remove(name).expect("remove it");
+    }
+    launcher
 }
 
 /// What a launcher refuses, which changes nothing: with the entries "first" and

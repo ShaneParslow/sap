@@ -11,5 +11,7 @@ fn main() {
     let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let peer = build_user_program(&dir.join("../.."), "peer");
     println!("cargo:rustc-env=PEER_ELF={}", peer.display());
-    sap_bindings::components(&["check", "counter", "devices", "launcher", "peer", "store"]);
+    sap_bindings::components(&[
+        "check", "counter", "devices", "launcher", "peer", "store", "tally",
+    ]);
 }

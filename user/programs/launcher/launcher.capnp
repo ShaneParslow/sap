@@ -2,8 +2,10 @@
 # The launcher as a component (`interfaces/system/component.capnp`): it serves
 # `Launcher` (`interfaces/system/launcher.capnp`).
 #
-# What it starts, it pays for: its reservation covers one program and what the
-# supervisor needs for it.
+# What it starts, it pays for: the programs that run at the same time, and what the
+# supervisor needs for them, have to fit its reservation.
+# TODO: reserve what they need when they start, out of what whoever started the launcher
+# has.
 #
 # A program it can run takes a storage account as its argument `state`, and
 # writes to a log it imports as `log`.
@@ -15,7 +17,7 @@ using Store = import "/system/store.capnp";
 # Its bootstrap message. A capability is the index of one of its imports.
 struct LauncherBootstrap $Component.program("launcher")
     $Component.exports([(name = "launcher", interface = "system/launcher.capnp:Launcher")])
-    $Component.defaultLimits((memory = (reservation = 6291456, limit = 6291456, processBits = 20),
+    $Component.defaultLimits((memory = (reservation = 25165824, limit = 25165824, processBits = 20),
                               priority = 255, maxPriority = 255, cnodeBits = 8, stackPages = 16)) {
   # Where the calls on its export arrive.
   endpoint @0 :UInt32 $Component.serves;
@@ -45,4 +47,9 @@ struct Entry {
   before @3 :Store.Ref;
   # How much the program may store for the time of a run, in bytes.
   temporary @4 :UInt64;
+  # The program's settings (`interfaces/system/resolver.capnp`), if it has any.
+  settings @5 :Data;
+  # It was started to run until it ends, and hasn't ended: a launcher that finds this
+  # when it starts, starts the program again.
+  isStarted @6 :Bool;
 }

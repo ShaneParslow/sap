@@ -3,9 +3,22 @@
 
 use alloc::collections::VecDeque;
 
+use sap_sys::abi::rights;
 use sap_sys::notification;
 
+use crate::slots::{self, slot};
 use crate::sync::Mutex;
+
+/// A capability that signals `notification`, the one of a server's thread, so that its
+/// `sap_rpc::Listener` hears it as something of the server's own (`Serve::signalled`). None
+/// if there is no slot for it.
+pub fn server_signal(notification: usize) -> Option<usize> {
+    let signal = slots::alloc()?;
+    let own = sap_channel::signal::OWN;
+    let minted = slot(signal).mint_from(slot(notification), rights::WRITE, own);
+    minted.expect("queue: a signal of the server's own");
+    Some(signal)
+}
 
 /// Things from some threads for others, in order.
 pub struct Queue<T> {

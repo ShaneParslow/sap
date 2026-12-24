@@ -1,6 +1,6 @@
 //! A test program that keeps state: it counts how often it has run, writes the
 //! count to the log, and exits with it, or with 0 if the store refuses. (With
-//! `isQuiet`, 0 is success, as usual.)
+//! `isQuiet`, 0 is success, as usual.) With `stays`, it doesn't exit by itself.
 //!
 //! Its state (`tally.capnp`) is in the storage account it gets as an argument.
 //! The count isn't in the account's root but in a ref of its own, so that a
@@ -31,7 +31,7 @@ use sap_process::process_slot;
 use sap_rpc::{Error, Give, Object, Window};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::slots::slot;
-use sap_rt::{print, println, startup};
+use sap_rt::{print, println, startup, tcb};
 
 /// The ids of the types of its values. They only tell whoever looks what a ref
 /// has.
@@ -99,12 +99,22 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     }) {
         Ok(runs) => {
             println!("run {runs}");
+            if bootstrap.get_stays() {
+                stay();
+            }
             sap_rt::exit(if is_quiet { 0 } else { runs as usize })
         }
         Err(error) => {
             println!("can't count this run: {error:?}");
             sap_rt::exit(if is_quiet { 1 } else { 0 })
         }
+    }
+}
+
+/// Do nothing until it is stopped.
+fn stay() -> ! {
+    loop {
+        let _ = tcb::suspend(process_slot::TCB);
     }
 }
 

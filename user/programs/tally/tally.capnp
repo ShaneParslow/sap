@@ -18,6 +18,8 @@ struct TallyBootstrap $Component.program("tally")
   isQuiet @2 :Bool;
   # Has to be empty when it starts.
   temporary @3 :UInt32 $Component.argument("system/store.capnp:StorageAccount");
+  # Once it has counted, stay until it is stopped.
+  stays @4 :Bool;
 }
 
 # What the root of its storage account has: the count is in another ref, which

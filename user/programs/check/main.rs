@@ -60,6 +60,10 @@ mod components {
     pub mod store_capnp {
         include!(concat!(env!("OUT_DIR"), "/store/store_capnp.rs"));
     }
+    #[allow(clippy::all, dead_code)]
+    pub mod tally_capnp {
+        include!(concat!(env!("OUT_DIR"), "/tally/tally_capnp.rs"));
+    }
     include!(concat!(env!("OUT_DIR"), "/rpc.rs"));
 }
 
