@@ -1,7 +1,10 @@
 //! Slots of the supervisor's own capability space, and kernel objects made
 //! into them. The supervisor names every capability it holds by its slot.
-//! Running out of slots refuses what was asked, and never ends the
+//! Running out of slots or memory refuses what was asked, and never ends the
 //! supervisor.
+
+use alloc::vec::Vec;
+use core::hint;
 
 use sap_rt::{slots, untyped};
 
@@ -12,6 +15,28 @@ use crate::supervisor::StartError;
 /// An empty slot, reserved for the caller.
 pub fn new_slot() -> Result<usize, StartError> {
     slots::alloc().ok_or(StartError::Full)
+}
+
+/// Have the supervisor's heap grow until `bytes` more fit, for what it is about to
+/// write down: were it to run out of memory then, it would end.
+pub fn make_room(bytes: usize) -> Result<(), StartError> {
+    /// For what it writes down only while it answers a call.
+    const SPARE: usize = 16 << 10;
+
+    let mut room: Vec<u8> = Vec::new();
+    let made = room.try_reserve_exact(bytes.saturating_add(SPARE));
+    // Or the compiler may leave out an allocation nothing uses.
+    hint::black_box(&room);
+    made.map_err(|_| StartError::Full)
+}
+
+/// The first free place in `table`, after making one if there is none.
+pub fn free_place<T>(table: &mut Vec<Option<T>>) -> usize {
+    let free = table.iter().position(Option::is_none);
+    free.unwrap_or_else(|| {
+        table.push(None);
+        table.len() - 1
+    })
 }
 
 /// Make an object from the untyped memory in slot `memory`, in a new slot.

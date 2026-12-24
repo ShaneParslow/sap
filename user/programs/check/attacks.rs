@@ -22,8 +22,8 @@ use crate::processes::{
 use crate::resolver::resolve_nothing;
 use crate::{Env, slot, untyped_at_least};
 
-/// More than the supervisor keeps of anything.
-const MANY: usize = 100;
+/// More than the supervisor once kept of anything.
+const MANY: usize = 20;
 
 /// Try them all.
 pub fn check_attacks(info: &Env) {
@@ -105,13 +105,11 @@ fn take_back_endpoints(info: &Env) {
     assert_eq!(wait(handle), Ok(Ended::Exited(0)));
 }
 
-/// More instances than the supervisor runs at once: beside those of the boot
-/// request, there is room for `RUNNING`.
+/// Many instances and compositions at once: the supervisor has no number of them at
+/// which it is full.
 fn start_many(info: &Env) {
-    const RUNNING: usize = 10;
     let (bootstrap, length) = peer_bootstrap(Mode::Restartable, 0);
-    let mut handles = Vec::new();
-    let refused = (0..MANY).find_map(|index| {
+    let instances = (0..MANY).map(|index| {
         let name = format!("many{index}");
         let component = Component {
             routes: &[To::Serve],
@@ -120,32 +118,56 @@ fn start_many(info: &Env) {
             reservation: 0,
             ..Component::new(&name, &info.peer_hash, &bootstrap[..length])
         };
-        match start(info, &component, &[]) {
-            Ok((handle, _)) => {
-                handles.push(handle);
-                None
-            }
-            Err(status) => Some(status),
-        }
+        let (handle, _) = start(info, &component, &[]).expect("one more instance");
+        handle
     });
-    assert_eq!(refused, Some(Status::Full as usize), "too many instances");
-    assert_eq!(handles.len(), RUNNING, "as many as it says it runs");
+    let compositions = (0..MANY).map(|_| compose(info, &[]).expect("one more composition").1);
+
+    let handles: Vec<usize> = instances.chain(compositions).collect();
     for handle in handles {
         end(handle);
     }
 }
 
-/// Components added and never started, which the supervisor keeps in its own
-/// memory.
+/// Components added and never started, until the memory of who adds them is used up:
+/// that pays for what the supervisor writes down.
 fn add_many(info: &Env) {
     let (cap, handle) = compose(info, &[]).expect("compose");
-    let refused = (0..MANY).find_map(|index| {
+    let taken = take_most(info);
+    let refused = (0..).find_map(|index| {
         let name = format!("many{index}");
         let component = Component::new(&name, &info.peer_hash, &[0; 512]);
         Some(add(cap, &component)).filter(|&status| status != 0)
     });
-    assert_eq!(refused, Some(Status::Full as usize), "too many members");
+    assert_eq!(refused, Some(Status::OverLimit as usize), "all is used up");
+    let none = compose(info, &[]).map(|_| ());
+    assert_eq!(none, Err(Status::OverLimit as usize), "compose");
+
     end(handle);
+    for (chunk, id) in taken {
+        account::release(info.account, id).expect("release");
+        slot(chunk).delete().expect("delete");
+        slots::free(chunk);
+    }
+}
+
+/// Take chunks of the account, each by its slot and number, until less than a
+/// megabyte is left.
+fn take_most(info: &Env) -> Vec<(usize, u64)> {
+    let mut taken = Vec::new();
+    for bits in (20..=24).rev() {
+        loop {
+            let chunk = slots::alloc().expect("slot");
+            match account::allocate(info.account, bits, slot(chunk)) {
+                Ok(allocated) => taken.push((chunk, allocated.id)),
+                Err(_) => {
+                    slots::free(chunk);
+                    break;
+                }
+            }
+        }
+    }
+    taken
 }
 
 /// A short message that describes a huge component: `lists` lists of pointers in

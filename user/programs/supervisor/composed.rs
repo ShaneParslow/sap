@@ -4,8 +4,9 @@
 //! added and started through `crate::compose`.
 //!
 //! A member is named after the caller ("check/helper"). Its memory is a child
-//! of the caller's account, which also pays for its overhead
-//! (`crate::overhead`), so a caller can spend only its own memory. The
+//! of the caller's account, which also pays for its overhead and for what the
+//! supervisor writes down about the composition (`crate::overhead`), so a caller can
+//! spend only its own memory. The
 //! supervisor uses the account it made for the caller, not one passed to it: it
 //! can't tell what a capability that isn't its own leads to, and a call on it
 //! might never be answered. A composition ends with its caller.
@@ -23,7 +24,8 @@ use sap_rt::endpoint;
 
 use crate::instance::End;
 use crate::message::Kept;
-use crate::objects::{drop_original, drop_slot, new_badged, new_slot, slot};
+use crate::objects::{drop_original, drop_slot, free_place, new_badged, new_slot, slot};
+use crate::overhead::Records;
 use crate::supervisor::{CLIENT_RIGHTS, COMPOSED_BADGE, HANDLE_BADGE, StartError, Supervisor};
 
 /// A composition started at runtime for a caller. Capabilities are named by
@@ -33,6 +35,8 @@ pub struct Composed {
     /// members' names start with.
     pub caller: usize,
     pub caller_name: String,
+    /// What pays for the memory this takes.
+    records: Records,
 
     /// The originals of the caller's handle to it (`HANDLE_BADGE`) and of
     /// the capability to add to it (`COMPOSED_BADGE`; 0 for `start`).
@@ -61,6 +65,12 @@ impl Composed {
     /// The full name of its member `name`.
     pub fn member(&self, name: &str) -> String {
         format!("{}/{name}", self.caller_name)
+    }
+
+    /// Forget it: its handle stops working.
+    pub fn forget(self) {
+        drop_original(self.handle);
+        self.records.end();
     }
 
     /// Give back everything it holds but its handle: what the caller passed and
@@ -119,15 +129,21 @@ impl Supervisor {
         caps: usize,
         compositions: bool,
     ) -> Result<usize, StartError> {
-        let free = self.composed.iter().position(Option::is_none);
-        let c = free.ok_or(StartError::Full)?;
-
+        let records = Records::new(self.instance(caller).memory.control)?;
+        let c = free_place(&mut self.composed);
         let handle_rights = rights::WRITE | rights::GRANT_REPLY;
-        let handle = new_badged(self.endpoint, handle_rights, HANDLE_BADGE + c)?;
+        let handle = match new_badged(self.endpoint, handle_rights, HANDLE_BADGE + c) {
+            Ok(handle) => handle,
+            Err(error) => {
+                records.end();
+                return Err(error);
+            }
+        };
 
         self.composed[c] = Some(Composed {
             caller,
             caller_name: self.instance(caller).name.clone(),
+            records,
             handle,
             compositions: 0,
             passed: Vec::new(),
@@ -182,7 +198,7 @@ impl Supervisor {
             if keep {
                 self.composed[c] = Some(composed);
             } else {
-                drop_original(composed.handle);
+                composed.forget();
             }
             return;
         }
@@ -194,14 +210,14 @@ impl Supervisor {
         if let Some(waiter) = composed.waiter.take() {
             answer_wait(waiter, end);
             self.spare_replies.push(waiter);
-            drop_original(composed.handle);
+            composed.forget();
         } else if keep {
             composed.ended = Some(end);
             composed.pending.clear();
             composed.members.clear();
             self.composed[c] = Some(composed);
         } else {
-            drop_original(composed.handle);
+            composed.forget();
         }
     }
 

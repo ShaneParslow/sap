@@ -28,7 +28,6 @@ use crate::compose::Scope;
 use crate::composed::answer_wait;
 use crate::instance::End;
 use crate::message::text;
-use crate::objects::drop_original;
 use crate::supervisor::{Answer, StartError, Supervisor};
 
 impl Supervisor {
@@ -130,8 +129,9 @@ impl Supervisor {
 
                 // Answered: the handle stops working.
                 answer_wait(reply, end);
-                drop_original(composed.handle);
-                self.composed[c] = None;
+                if let Some(composed) = self.composed[c].take() {
+                    composed.forget();
+                }
                 Answer::Nothing
             }
 

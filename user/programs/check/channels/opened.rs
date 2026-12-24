@@ -341,7 +341,7 @@ fn check_kept_channel(info: &Env) {
     const PAGE: u64 = 4 << 10;
 
     let used = || account::usage(info.account).expect("check's account").used;
-    let before_all @ (before, _) = used_and_unreserved(info);
+    let before_all = used_and_unreserved(info);
     let (keeps, keeps_len) = peer_bootstrap(Mode::KeepChannels, 0);
     let (leaves, leaves_len) = peer_bootstrap(Mode::OpenAndExit, 0);
     let server = Component {
@@ -357,6 +357,8 @@ fn check_kept_channel(info: &Env) {
     };
 
     let (cap, handle) = compose(info, &[]).expect("compose");
+    let before = used();
+    assert!(before > before_all.0, "a composition isn't free");
     assert_eq!((add(cap, &server), add(cap, &client)), (0, 0), "add");
     assert_eq!(used(), before + 2 * FIXED, "what they cost, not started");
     assert_eq!(enact(cap), 0, "enact");

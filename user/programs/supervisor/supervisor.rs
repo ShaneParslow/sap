@@ -27,27 +27,20 @@ use crate::objects::{new_object, slot};
 use crate::overhead::Overhead;
 use crate::programs::Programs;
 
+/// The part of the badge on a capability to the supervisor that is an index; what
+/// is above it says what the capability is for.
+pub const BADGE_INDEX: usize = (1 << 56) - 1;
 /// Badges on an instance's capabilities, each plus the instance's index: its
 /// parent capability, also its fault handler, and its capability to the
 /// Supervisor interface.
-pub const INSTANCE_BADGE: usize = 0x300;
-pub const API_BADGE: usize = 0x400;
+pub const INSTANCE_BADGE: usize = 1 << 56;
+pub const API_BADGE: usize = 2 << 56;
 /// Badges on a runtime composition's capabilities, each plus its index:
 /// its caller's handle, and the capability to add to it.
-pub const HANDLE_BADGE: usize = 0x500;
-pub const COMPOSED_BADGE: usize = 0x700;
+pub const HANDLE_BADGE: usize = 3 << 56;
+pub const COMPOSED_BADGE: usize = 4 << 56;
 /// The badge on the capability to the supervisor's own `Compositions`.
-pub const COMPOSITIONS_BADGE: usize = 0x600;
-/// The part of those badges that is an index.
-pub const BADGE_INDEX: usize = 0xff;
-
-/// How many instances the supervisor runs at once, and how many runtime
-/// compositions it keeps.
-pub const MAX_INSTANCES: usize = 16;
-pub const MAX_COMPOSED: usize = 16;
-/// How many members the runtime compositions have in all, started or not.
-pub const MAX_MEMBERS: usize = 32;
-const _: () = assert!(MAX_INSTANCES <= BADGE_INDEX + 1 && MAX_COMPOSED <= BADGE_INDEX + 1);
+pub const COMPOSITIONS_BADGE: usize = 5 << 56;
 
 /// The rights of a client's capability to an export: call, and pass
 /// capabilities both ways.
@@ -81,8 +74,7 @@ pub enum StartError {
     NoSuchProgram,
     /// Its limits exceed the supervisor's own, or its account's.
     OverLimit,
-    /// The supervisor has as much as it can keep: `MAX_INSTANCES`,
-    /// `MAX_COMPOSED`, `MAX_MEMBERS`, or too few free slots.
+    /// The supervisor has no free slots, nor memory for more.
     Full,
     /// Too little memory, or the loader failed.
     LoadFailed,
@@ -135,12 +127,13 @@ pub struct Supervisor {
     pub channels: Vec<Channel>,
     pub next_channel: usize,
 
-    /// `MAX_INSTANCES` entries, on the heap: the stack is small.
+    /// What runs, by index, and none where nothing does.
     pub instances: Vec<Option<Instance>>,
     /// Components added through its own `Compositions`, kept until
     /// `enact`.
     pub pending: Vec<Kept>,
-    /// Compositions started at runtime, `MAX_COMPOSED` entries.
+    /// Compositions started at runtime, by index, and none in the places of those
+    /// forgotten.
     pub composed: Vec<Option<Composed>>,
 
     /// Reply objects not in use, for when one is kept by a waiter.
@@ -176,9 +169,9 @@ impl Supervisor {
             next_overhead: 1,
             channels: Vec::new(),
             next_channel: 1,
-            instances: (0..MAX_INSTANCES).map(|_| None).collect(),
+            instances: Vec::new(),
             pending: Vec::new(),
-            composed: (0..MAX_COMPOSED).map(|_| None).collect(),
+            composed: Vec::new(),
             spare_replies: Vec::new(),
             alarm: Alarm::new(timer),
         }

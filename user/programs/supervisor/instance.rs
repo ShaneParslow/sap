@@ -18,10 +18,8 @@ use sap_rt::{exit, println};
 
 use crate::memory::Memory;
 use crate::message::{Kept, text};
-use crate::objects::{drop_original, new_badged, slot};
-use crate::supervisor::{
-    API_BADGE, Answer, CLIENT_RIGHTS, INSTANCE_BADGE, MAX_COMPOSED, StartError, Supervisor,
-};
+use crate::objects::{drop_original, free_place, new_badged, slot};
+use crate::supervisor::{API_BADGE, Answer, CLIENT_RIGHTS, INSTANCE_BADGE, StartError, Supervisor};
 
 /// How many times in a row an instance may fail within a second of
 /// starting before the supervisor stops restarting it.
@@ -88,12 +86,6 @@ impl Supervisor {
             .expect("supervisor: no such instance")
     }
 
-    /// An index no instance has.
-    pub fn free_instance(&self) -> Result<usize, StartError> {
-        let free = self.instances.iter().position(Option::is_none);
-        free.ok_or(StartError::Full)
-    }
-
     /// Start `component`, one of the supervisor's own composition, whose
     /// exports exist already.
     pub fn start(&mut self, component: component::Reader) -> Result<(), StartError> {
@@ -109,7 +101,7 @@ impl Supervisor {
             }
         }
 
-        let index = self.free_instance()?;
+        let index = free_place(&mut self.instances);
         let memory = Memory::new(process_slot::ACCOUNT, component.get_limits()?)?;
         self.create(index, name, component, memory, None)
     }
@@ -364,7 +356,7 @@ impl Supervisor {
     /// End every runtime composition instance `index` started, and forget
     /// those that ended: nobody is left to wait for them.
     pub fn stop_started_by(&mut self, index: usize) {
-        for c in 0..MAX_COMPOSED {
+        for c in 0..self.composed.len() {
             let started = self.composed[c]
                 .as_ref()
                 .is_some_and(|composed| composed.caller == index);

@@ -21,10 +21,19 @@ use sap_rt::abi::rights;
 use crate::exports::ExportId;
 use crate::memory::Memory;
 use crate::message::{Kept, text};
-use crate::objects::new_badged;
-use crate::supervisor::{
-    Answer, CLIENT_RIGHTS, COMPOSITIONS_BADGE, MAX_MEMBERS, StartError, Supervisor,
-};
+use crate::objects::{free_place, new_badged};
+use crate::supervisor::{Answer, CLIENT_RIGHTS, COMPOSITIONS_BADGE, StartError, Supervisor};
+
+/// Check that `component` is no longer than the message it came in: one that
+/// measures more is described by pointers that lead to the same place, and would
+/// take more memory to keep than it took to ask.
+fn check_length(component: component::Reader) -> Result<(), StartError> {
+    let words = component.total_size()?.word_count as usize;
+    if words > MAX_MESSAGE_LENGTH {
+        return Err(StartError::BadComponent);
+    }
+    Ok(())
+}
 
 /// Which composition: the supervisor's own, or a runtime one, by index.
 #[derive(Clone, Copy)]
@@ -71,7 +80,7 @@ impl Supervisor {
             return Err(StartError::BadComponent);
         }
 
-        self.check_room(scope, component)?;
+        check_length(component)?;
         self.check_end_and_memory(scope, &name, component)?;
         for route in component.get_imports()? {
             if !self.may_route(scope, &name, component, route)? {
@@ -97,26 +106,6 @@ impl Supervisor {
             }
         }
         Ok(())
-    }
-
-    /// Check that the supervisor has room to keep `component`, to be added to
-    /// `scope`: it pays for that itself.
-    fn check_room(&self, scope: Scope, component: component::Reader) -> Result<(), StartError> {
-        // As the message it came in is no longer than this, one that measures
-        // more is described by pointers that lead to the same place.
-        let words = component.total_size()?.word_count as usize;
-        if words > MAX_MESSAGE_LENGTH {
-            return Err(StartError::BadComponent);
-        }
-
-        let composed = self.composed.iter().flatten();
-        let members: usize = composed.map(|c| c.members.len()).sum();
-        let is_full = matches!(scope, Scope::Composed(_)) && members >= MAX_MEMBERS;
-        if is_full {
-            Err(StartError::Full)
-        } else {
-            Ok(())
-        }
     }
 
     /// The full name of the component `name` of `scope`.
@@ -248,7 +237,7 @@ impl Supervisor {
     /// its caller's account.
     fn start_member(&mut self, c: usize, component: component::Reader) -> Result<(), StartError> {
         let name = self.composed(c).member(text(component.get_name())?);
-        let index = self.free_instance()?;
+        let index = free_place(&mut self.instances);
         let caller = self.instance(self.composed(c).caller);
         let memory = Memory::new(caller.memory.account, component.get_limits()?)?;
         self.create(index, name, component, memory, Some(c))

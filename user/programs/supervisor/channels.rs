@@ -39,14 +39,16 @@ use sap_rt::endpoint::Give;
 use sap_rt::{account, notification, slots, untyped};
 
 use crate::exports::Server;
-use crate::objects::{drop_slot, new_badged, slot};
+use crate::objects::{drop_slot, make_room, new_badged, slot};
 use crate::supervisor::{Answer, CLIENT_RIGHTS, Supervisor};
 
-/// How many channels there are at once, at most: as many as there are slots for.
-const MAX_CHANNELS: usize = 64;
-
-/// log2 of the memory of one: its pages, two CNodes and a notification.
+/// log2 of the memory of one: its pages, two CNodes and a notification. More than a
+/// tenth is left, for what the supervisor writes down (`RECORD`).
 pub const CHUNK_BITS: u8 = 16;
+
+/// How many bytes the supervisor writes down about a channel, at most: its entry,
+/// with two names of up to a thousand bytes, and its slots.
+const RECORD: usize = 4096;
 
 /// What the supervisor keeps of a channel, as places among `Channel::slots`:
 /// the pages of the client's ring to the server, then of the server's to the
@@ -203,7 +205,7 @@ impl Supervisor {
     /// calls, if it takes any and has none with this client yet.
     pub fn open_channel(&mut self, index: usize, caps: usize) -> Answer {
         let asker = self.instance(index).name.clone();
-        if caps != 1 || self.channels.len() == MAX_CHANNELS {
+        if caps != 1 || make_room(RECORD).is_err() {
             return refused();
         }
         let Some(server) = self.server_called(slot(self.window)) else {
