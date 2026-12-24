@@ -39,6 +39,16 @@ struct CheckBootstrap $Component.program("check")
   machine @11 :UInt32 $Component.held("machine");
   devicesHash @12 :Data $Component.programHash("devices");
   virtioBlockHash @13 :Data $Component.programHash("virtio-block");
+  # Which of the checks to run.
+  part @14 :Part;
+}
+
+enum Part {
+  all @0;
+  # The runtime, processes, channels and calls.
+  runtime @1;
+  # What the supervisor and the services do.
+  services @2;
 }
 
 # What the checks of the store keep in it.

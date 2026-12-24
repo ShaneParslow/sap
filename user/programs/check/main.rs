@@ -71,7 +71,7 @@ use channels::{
     measure_calls, measure_methods, measure_transfer,
 };
 use cheri::check_cheri;
-use components::check_capnp::check_bootstrap;
+use components::check_capnp::{Part, check_bootstrap};
 use disk::check_disk;
 use launcher::check_launcher;
 use processes::{check_compose, check_instances, check_log, check_process, check_restart};
@@ -123,6 +123,8 @@ struct Env {
     temporary: usize,
     /// The machine's devices.
     machine: usize,
+    /// Which checks to run.
+    part: Part,
     /// The process's memory account.
     account: usize,
     /// Untyped memory, chunks of the account in consecutive slots,
@@ -205,6 +207,7 @@ fn env(startup: &'static Startup) -> Result<Env, capnp::Error> {
         store: 0,
         temporary: 0,
         machine: import(imports.get_machine()),
+        part: imports.get_part()?,
         account: process_slot::ACCOUNT,
         untyped,
         untyped_list,
@@ -230,17 +233,28 @@ fn untyped_at_least(info: &Env, bits: u8) -> usize {
 fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     // SAFETY: the loader started this process with its startup record.
     let startup = unsafe { startup::record(a0) };
-    let mut env = env(startup).expect("check: bootstrap message");
-    let info = &env;
-    sap_rt::print::set_log(info.log);
+    let env = env(startup).expect("check: bootstrap message");
+    sap_rt::print::set_log(env.log);
     runtime::start(Resources {
         cnode_radix: startup.cnode_radix,
-        slots: info.empty.start + CHECK_SLOTS..info.empty.end,
+        slots: env.empty.start + CHECK_SLOTS..env.empty.end,
         vspace: process_slot::VSPACE,
-        memory: Memory::Account(info.account),
+        memory: Memory::Account(env.account),
         heap: HEAP,
     });
-    // Before anything else allocates: it checks that the heap starts empty.
+    if env.part != Part::Services {
+        check_runtime(&env);
+    }
+    if env.part != Part::Runtime {
+        check_services(env);
+    }
+    println!("all checks passed");
+    sap_rt::exit(0)
+}
+
+/// Check the runtime, processes, channels and calls. This comes before anything that
+/// allocates, as it checks that the heap starts empty.
+fn check_runtime(info: &Env) {
     check_heap(info);
     check_slots(info);
     check_timers(info);
@@ -255,25 +269,27 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     measure_calls(info);
     measure_methods(info);
     check_capnp();
-    check_instances(info);
-    check_opened(info);
-    check_many_clients(info);
-    check_supervisor_channel(info);
-    check_compose(info);
-    check_log(info);
-    check_restart(info);
-    check_arguments(info);
-    (env.store, env.temporary) = start_store(info);
-    let info = &env;
-    check_store(info);
-    check_launcher(info);
-    check_disk(info);
-    check_saved(info);
-    check_accounts(info);
-    check_attacks(info);
-    check_cheri(info);
-    println!("all checks passed");
-    sap_rt::exit(0)
+}
+
+/// Check what the supervisor and the services do.
+fn check_services(mut env: Env) {
+    check_instances(&env);
+    check_opened(&env);
+    check_many_clients(&env);
+    check_supervisor_channel(&env);
+    check_compose(&env);
+    check_log(&env);
+    check_restart(&env);
+    check_arguments(&env);
+
+    (env.store, env.temporary) = start_store(&env);
+    check_store(&env);
+    check_launcher(&env);
+    check_disk(&env);
+    check_saved(&env);
+    check_accounts(&env);
+    check_attacks(&env);
+    check_cheri(&env);
 }
 
 fn expect(what: &str, result: Result<(), Error>, wanted: Result<(), usize>) {
