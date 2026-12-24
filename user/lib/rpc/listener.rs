@@ -12,7 +12,8 @@
 //! (`Serve::message`).
 //!
 //! A server with something to do at some time has a timer signal the same
-//! notification, with `signal::TIMER`, and hears of it between calls (`Serve`).
+//! notification, with `signal::OWN`, and hears of it between calls (`Serve`). A driver
+//! has its device's interrupts do that.
 
 use sap_channel::{Channel, Received, signal};
 use sap_message::as_bytes;
@@ -114,9 +115,9 @@ pub trait Serve {
     /// Answer a call.
     fn call(&mut self, request: &Request<'_>, answer: Answer<'_>) -> Answered;
 
-    /// The server's timer signalled. It may have done so for a deadline that was
-    /// replaced since.
-    fn timer(&mut self);
+    /// Something of the server's own signalled. A timer may have done so for a deadline
+    /// that was replaced since.
+    fn signalled(&mut self);
 
     /// Take a message that arrived through the kernel, if it isn't meant as a call:
     /// whether that is so. The server replies to it itself, on the reply object in
@@ -143,7 +144,7 @@ pub struct Message<'m> {
     pub capabilities: usize,
 }
 
-/// For a server without a timer: what answers its calls.
+/// For a server that only answers calls: what does.
 struct Calls<F>(F);
 
 impl<F: FnMut(&Request<'_>, Answer<'_>) -> Answered> Serve for Calls<F> {
@@ -151,7 +152,7 @@ impl<F: FnMut(&Request<'_>, Answer<'_>) -> Answered> Serve for Calls<F> {
         (self.0)(request, answer)
     }
 
-    fn timer(&mut self) {}
+    fn signalled(&mut self) {}
 }
 
 /// What a client's channel had to offer.
@@ -178,12 +179,12 @@ impl Listener {
         answer: &mut [u64],
         serve: impl FnMut(&Request<'_>, Answer<'_>) -> Answered,
     ) -> Error {
-        self.run_timed(channels, answer, &mut Calls(serve))
+        self.run_with(channels, answer, &mut Calls(serve))
     }
 
-    /// The same for a server with a timer: `serve` also hears when that signals.
-    /// It has to signal the notification bound to this thread.
-    pub fn run_timed<'b>(
+    /// The same for a server that does more: `serve` also hears of signals of its own
+    /// (`signal::OWN`), which have to go to the notification bound to this thread.
+    pub fn run_with<'b>(
         &self,
         channels: &mut impl Channels<'b>,
         answer: &mut [u64],
@@ -263,8 +264,8 @@ impl Listener {
                             client.channel.hang_up();
                         }
                     }
-                    if message.badge & signal::TIMER != 0 {
-                        serve.timer();
+                    if message.badge & signal::OWN != 0 {
+                        serve.signalled();
                     }
                 }
                 _ => {}

@@ -5,37 +5,97 @@
 //! TODO: take a driver's limits and its struct from its manifest, through the
 //! resolver, once a composition's exports can be had by who made it.
 
-use alloc::format;
 use alloc::vec::Vec;
+use alloc::{format, vec};
 
 use capnp::message::{Builder, SingleSegmentAllocator};
+use capnp::traits::Owned;
 use sap_interfaces::component_capnp::limits;
 use sap_interfaces::rpc::supervisor;
 use sap_interfaces::supervisor_capnp::{OnEnd, component};
-use sap_interfaces::{block_capnp, log_capnp};
+use sap_interfaces::{block_capnp, log_capnp, serial_capnp};
 use sap_process::process_slot;
 use sap_ring::as_bytes_mut;
 use sap_rpc::{Object, Window};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::endpoint::Give;
 use sap_rt::slots::{self, slot};
+use sap_virtio::device;
 
 use crate::components::virtio_block_capnp::virtio_block_bootstrap;
+use crate::components::virtio_serial_capnp::virtio_serial_bootstrap;
 use crate::machine::{self, DmaMemory, Machine};
 use crate::virtio::Found;
 
-/// The memory of a disk's driver, in bytes.
+/// The memory of a driver, in bytes.
 const MEMORY: u64 = 2 << 20;
 
-/// How many capabilities a disk's driver is passed.
-const PASSED: u32 = 4;
+/// A program that drives one kind of virtio devices. It is passed, in this order, the
+/// device's registers, its interrupt and `pages` pages of memory for DMA; imports the
+/// log; and serves the device as its one export.
+pub struct Driver<'a> {
+    /// The kind (`sap_virtio::device`), and what it is called.
+    pub kind: u32,
+    pub name: &'static str,
+    /// The program's hash.
+    program: &'a [u8],
+    pages: usize,
+    /// The id of the interface it serves the device with, and whether on channels too.
+    interface: u64,
+    takes_channels: bool,
+    /// Its bootstrap message.
+    bootstrap: Vec<u8>,
+}
 
-/// What drivers are started with.
-pub struct Drivers<'a> {
-    /// The capability to the supervisor.
-    pub supervisor: usize,
-    /// The hash of the driver of virtio block devices.
-    pub virtio_block: &'a [u8],
+/// The driver of virtio block devices, whose hash is `program`.
+pub fn block(program: &[u8]) -> Driver<'_> {
+    Driver {
+        kind: device::BLOCK,
+        name: "disk",
+        program,
+        pages: 2,
+        interface: block_capnp::block_device::TYPE_ID,
+        takes_channels: true,
+        bootstrap: message::<virtio_block_bootstrap::Owned>(|mut root| {
+            root.set_endpoint(0);
+            root.set_registers(1);
+            root.set_interrupt(2);
+            root.set_queue(3);
+            root.set_buffer(4);
+            root.set_log(5);
+        }),
+    }
+}
+
+/// The driver of virtio serial ports, whose hash is `program`.
+pub fn serial(program: &[u8]) -> Driver<'_> {
+    Driver {
+        kind: device::CONSOLE,
+        name: "serial",
+        program,
+        pages: 4,
+        interface: serial_capnp::serial_port::TYPE_ID,
+        takes_channels: false,
+        bootstrap: message::<virtio_serial_bootstrap::Owned>(|mut root| {
+            root.set_endpoint(0);
+            root.set_registers(1);
+            root.set_interrupt(2);
+            root.set_events(3);
+            root.set_requests(4);
+            root.set_input(5);
+            root.set_output(6);
+            root.set_log(7);
+        }),
+    }
+}
+
+/// The message whose root `build` writes.
+fn message<T: Owned>(build: impl FnOnce(T::Builder<'_>)) -> Vec<u8> {
+    let mut scratch = [0u64; 16];
+    let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
+    let mut message = Builder::new(&mut allocator);
+    build(message.init_root());
+    message.get_segments_for_output()[0].to_vec()
 }
 
 /// Why a driver couldn't be started.
@@ -46,7 +106,7 @@ pub enum Error {
     Machine(machine::Error),
     /// The supervisor refused, or didn't answer.
     Refused(sap_rpc::Error),
-    /// It gave no capability to the disk.
+    /// It gave no capability to the device.
     Missing,
 }
 
@@ -56,87 +116,83 @@ impl From<machine::Error> for Error {
     }
 }
 
-/// Start the driver of `disk`, the one with number `number`: the capability to
-/// the disk, a `BlockDevice`.
-pub fn start_disk(
-    drivers: &Drivers,
-    machine: &Machine,
-    memory: &mut DmaMemory,
-    disk: &Found,
-    number: usize,
-) -> Result<usize, Error> {
-    // As its bootstrap message numbers them, after its export.
-    let passed: [usize; PASSED as usize] = [
-        disk.registers.frame,
-        machine.interrupt(disk.line)?,
-        memory.frame()?,
-        memory.frame()?,
-    ];
-
-    // The handle, to stop it or wait for its end, isn't used: it ends with this
-    // program.
-    const COUNT: usize = 2;
-    let first = slots::alloc_range(COUNT).ok_or(machine::Error::Slots)?;
-    let mut supervisor = supervisor::Client(Object {
-        capability: drivers.supervisor,
-        window: Window {
-            space: process_slot::CNODE,
-            first,
-            count: COUNT,
-        },
-    });
-    let mut words = [0; MAX_MESSAGE_LENGTH];
-    let started = supervisor.start(&mut words, |mut params, gives| {
-        describe(
-            params.reborrow().init_component(),
-            drivers.virtio_block,
-            number,
-        );
-        let mut list = params.init_passed(passed.len() as u32);
-        for (i, cap) in passed.into_iter().enumerate() {
-            let mut entry = list.reborrow().get(i as u32);
-            entry.give_capability(gives, Give::copy(cap));
+impl Driver<'_> {
+    /// Start it with the supervisor at `supervisor`, for `device`, number `number` of its
+    /// kind: the capability to the device.
+    pub fn start(
+        &self,
+        supervisor: usize,
+        machine: &Machine,
+        memory: &mut DmaMemory,
+        device: &Found,
+        number: usize,
+    ) -> Result<usize, Error> {
+        let mut passed = vec![device.registers.frame, machine.interrupt(device.line)?];
+        for _ in 0..self.pages {
+            passed.push(memory.frame()?);
         }
-    });
 
-    let device = started.map_err(Error::Refused).and_then(|started| {
-        let exports = started.get().map_err(Error::Refused)?.get_exports();
-        let device = exports.map_err(|_| Error::Missing)?.iter().next();
-        let arrived = device.and_then(|device| device.capability_slot(&started.capabilities()));
+        // The handle, to stop it or wait for its end, isn't used: it ends with this
+        // program.
+        const COUNT: usize = 2;
+        let first = slots::alloc_range(COUNT).ok_or(machine::Error::Slots)?;
+        let mut supervisor = supervisor::Client(Object {
+            capability: supervisor,
+            window: Window {
+                space: process_slot::CNODE,
+                first,
+                count: COUNT,
+            },
+        });
+        let mut words = [0; MAX_MESSAGE_LENGTH];
+        let started = supervisor.start(&mut words, |mut params, gives| {
+            self.describe(params.reborrow().init_component(), number);
+            let mut list = params.init_passed(passed.len() as u32);
+            for (i, &cap) in passed.iter().enumerate() {
+                let mut entry = list.reborrow().get(i as u32);
+                entry.give_capability(gives, Give::copy(cap));
+            }
+        });
 
-        let device = slots::alloc().ok_or(machine::Error::Slots)?;
-        let moved = slot(device).move_from(slot(arrived.ok_or(Error::Missing)?));
-        moved.map_err(|_| Error::Missing)?;
-        Ok(device)
-    });
-    slots::free_range(first, COUNT);
-    device
-}
+        let device = started.map_err(Error::Refused).and_then(|started| {
+            let exports = started.get().map_err(Error::Refused)?.get_exports();
+            let device = exports.map_err(|_| Error::Missing)?.iter().next();
+            let arrived = device.and_then(|device| device.capability_slot(&started.capabilities()));
 
-/// Write into `component` disk `number`'s driver, the program `program`, which is given
-/// its `PASSED` capabilities, and serves the disk.
-fn describe(mut component: component::Builder, program: &[u8], number: usize) {
-    component.set_name(format!("disk{number}"));
-    component.set_program(program);
-    component.set_on_end(OnEnd::Restart);
-    component.set_takes_channels(true);
-    set_limits(component.reborrow().init_limits());
-
-    component.set_bootstrap(&bootstrap_message());
-
-    let mut export = component.reborrow().init_exports(1).get(0);
-    export.set_name("device");
-    export.set_interface(block_capnp::block_device::TYPE_ID);
-
-    let mut imports = component.init_imports(PASSED + 2);
-    imports.reborrow().get(0).set_serve(());
-    for i in 0..PASSED {
-        imports.reborrow().get(1 + i).set_passed(i);
+            let device = slots::alloc().ok_or(machine::Error::Slots)?;
+            let moved = slot(device).move_from(slot(arrived.ok_or(Error::Missing)?));
+            moved.map_err(|_| Error::Missing)?;
+            Ok(device)
+        });
+        slots::free_range(first, COUNT);
+        device
     }
-    let mut log = imports.get(1 + PASSED).init_client();
-    log.set_component("log");
-    log.set_name("log");
-    log.set_interface(log_capnp::log::TYPE_ID);
+
+    /// Write into `component` this driver for device `number` of its kind.
+    fn describe(&self, mut component: component::Builder, number: usize) {
+        component.set_name(format!("{}{number}", self.name));
+        component.set_program(self.program);
+        component.set_on_end(OnEnd::Restart);
+        component.set_takes_channels(self.takes_channels);
+        set_limits(component.reborrow().init_limits());
+        component.set_bootstrap(&self.bootstrap);
+
+        let mut export = component.reborrow().init_exports(1).get(0);
+        export.set_name("device");
+        export.set_interface(self.interface);
+
+        // The registers and the interrupt, and the pages.
+        let passed = 2 + self.pages as u32;
+        let mut imports = component.init_imports(passed + 2);
+        imports.reborrow().get(0).set_serve(());
+        for i in 0..passed {
+            imports.reborrow().get(1 + i).set_passed(i);
+        }
+        let mut log = imports.get(1 + passed).init_client();
+        log.set_component("log");
+        log.set_name("log");
+        log.set_interface(log_capnp::log::TYPE_ID);
+    }
 }
 
 fn set_limits(mut limits: limits::Builder) {
@@ -147,20 +203,4 @@ fn set_limits(mut limits: limits::Builder) {
     memory.set_reservation(MEMORY);
     memory.set_limit(MEMORY);
     memory.set_process_bits(20);
-}
-
-/// The driver's bootstrap message: which of its imports is what, in the order
-/// `start_disk` gives them.
-fn bootstrap_message() -> Vec<u8> {
-    let mut scratch = [0u64; 16];
-    let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
-    let mut message = Builder::new(&mut allocator);
-    let mut root = message.init_root::<virtio_block_bootstrap::Builder>();
-    root.set_endpoint(0);
-    root.set_registers(1);
-    root.set_interrupt(2);
-    root.set_queue(3);
-    root.set_buffer(4);
-    root.set_log(5);
-    message.get_segments_for_output()[0].to_vec()
 }

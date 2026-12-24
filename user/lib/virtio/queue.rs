@@ -5,7 +5,12 @@
 //! where the device says which it is done with. A request is a chain of
 //! descriptors.
 //!
-//! TODO: several requests at once: this has one chain, always from descriptor 0.
+//! `Queue` is for requests that the driver makes one at a time. `Offers` is for a queue
+//! in which the device says something whenever it has something to say, for which it
+//! needs buffers beforehand.
+//!
+//! TODO: several requests at once in a `Queue`: it has one chain, always from descriptor
+//! 0.
 //! TODO: on machines whose devices don't see the processor's caches (the D1),
 //! write them back and drop them around each request.
 
@@ -130,32 +135,43 @@ impl Queue {
     pub unsafe fn submit(&mut self, buffers: &[Buffer]) {
         assert!(self.is_done(), "virtio: a request is under way");
         assert!(!buffers.is_empty() && buffers.len() <= SIZE);
-        let shared = self.shared.as_ptr();
 
         for (i, buffer) in buffers.iter().enumerate() {
-            let is_last = i + 1 == buffers.len();
-            let writes = if buffer.device_writes {
-                DEVICE_WRITES
-            } else {
-                0
-            };
-            let descriptor = Descriptor {
-                address: buffer.address,
-                length: buffer.length,
-                flags: writes | if is_last { 0 } else { NEXT },
-                next: if is_last { 0 } else { i as u16 + 1 },
-            };
-            // SAFETY: in the page (`new`), at an index below `SIZE`. The device
-            // reads the descriptors of requests under way only.
-            unsafe { ptr::write_volatile(&raw mut (*shared).descriptors[i], descriptor) };
+            let next = (i + 1 < buffers.len()).then_some(i + 1);
+            self.describe(i, buffer, next);
         }
+        self.make_available(0);
+    }
 
+    /// Make descriptor `index` that of `buffer`, with descriptor `next` after it in its
+    /// chain. The chain isn't under way.
+    fn describe(&mut self, index: usize, buffer: &Buffer, next: Option<usize>) {
+        let writes = if buffer.device_writes {
+            DEVICE_WRITES
+        } else {
+            0
+        };
+        let descriptor = Descriptor {
+            address: buffer.address,
+            length: buffer.length,
+            flags: writes | if next.is_some() { NEXT } else { 0 },
+            next: next.unwrap_or(0) as u16,
+        };
+        let shared = self.shared.as_ptr();
+        // SAFETY: in the page (`new`), and the index is checked. The device reads the
+        // descriptors of requests under way only.
+        unsafe { ptr::write_volatile(&raw mut (*shared).descriptors[index], descriptor) };
+    }
+
+    /// Put the chain that starts at descriptor `first` in the available ring.
+    fn make_available(&mut self, first: usize) {
+        let shared = self.shared.as_ptr();
         let place = usize::from(self.submitted) % SIZE;
         self.submitted = self.submitted.wrapping_add(1);
         // SAFETY: in the page. The device reads a place of the ring once the
         // index is past it, which it sees only after the rest.
         unsafe {
-            ptr::write_volatile(&raw mut (*shared).available.ring[place], 0);
+            ptr::write_volatile(&raw mut (*shared).available.ring[place], first as u16);
             fence(Ordering::Release);
             ptr::write_volatile(&raw mut (*shared).available.index, self.submitted);
         }
@@ -164,10 +180,66 @@ impl Queue {
     /// Whether the device is done with every request. What it wrote can then be
     /// read.
     pub fn is_done(&self) -> bool {
+        self.used_index() == self.submitted
+    }
+
+    /// How many requests the device is done with, of all there ever were.
+    fn used_index(&self) -> u16 {
         // SAFETY: in the page (`new`); the device may write it meanwhile, which
         // a volatile read allows.
         let used = unsafe { ptr::read_volatile(&raw const (*self.shared.as_ptr()).used.index) };
         fence(Ordering::Acquire);
-        used == self.submitted
+        used
+    }
+}
+
+/// A queue of buffers that the device fills, one after the other, when it has something
+/// to say.
+pub struct Offers {
+    queue: Queue,
+    /// How many buffers the device filled that were taken.
+    taken: u16,
+}
+
+impl Offers {
+    /// Offer nothing yet in `queue`, which is new.
+    pub fn new(queue: Queue) -> Self {
+        Offers { queue, taken: 0 }
+    }
+
+    /// The queue, to give the device.
+    pub fn queue(&self) -> &Queue {
+        &self.queue
+    }
+
+    /// Offer the memory at physical address `address`, of `length` bytes, as buffer
+    /// `number`, below `Queue::SIZE`. The device hears of it by `Registers::notify`.
+    ///
+    /// # Safety
+    /// The device writes there until `take` returns the number, which must not be on
+    /// offer now: the memory must be this driver's, and used by nothing else.
+    pub unsafe fn offer(&mut self, number: usize, address: u64, length: u32) {
+        let buffer = Buffer {
+            address,
+            length,
+            device_writes: true,
+        };
+        self.queue.describe(number, &buffer, None);
+        self.queue.make_available(number);
+    }
+
+    /// The next buffer that the device filled: its number, and how many bytes it wrote,
+    /// as it says.
+    pub fn take(&mut self) -> Option<(usize, usize)> {
+        if self.queue.used_index() == self.taken {
+            return None;
+        }
+        let place = usize::from(self.taken) % SIZE;
+        self.taken = self.taken.wrapping_add(1);
+        let shared = self.queue.shared.as_ptr();
+        // SAFETY: in the page (`Queue::new`). The device is past this place, and
+        // doesn't write it again before as many buffers are offered.
+        let used = unsafe { ptr::read_volatile(&raw const (*shared).used.ring[place]) };
+        Some((used.first as usize, used.written as usize))
     }
 }

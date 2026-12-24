@@ -517,3 +517,17 @@ dependencies = [
  "sap-rt",
  "sap-virtio",
 ]
+
+[[package]]
+name = "virtio-serial"
+version = "0.1.0"
+dependencies = [
+ "capnp 0.27.2",
+ "sap-bindings",
+ "sap-channel",
+ "sap-interfaces",
+ "sap-process",
+ "sap-rpc",
+ "sap-rt",
+ "sap-virtio",
+]

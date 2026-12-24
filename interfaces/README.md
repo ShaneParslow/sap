@@ -3,9 +3,9 @@
 Cap'n Proto schemas shared between programs:
 
 - `system/`: the system's interfaces (the supervisor, the resolver, memory
-  accounts, the log, the store, the launcher), `component.capnp`, how a program
-  defines itself as a component, and `rpc.capnp`, Cap'n Proto's own messages for
-  calls;
+  accounts, the log, the store, the launcher, disks and serial ports),
+  `component.capnp`, how a program defines itself as a component, and
+  `rpc.capnp`, Cap'n Proto's own messages for calls;
 - `test/`: interfaces only the checks use.
 
 A program's own schema, the struct of its bootstrap message with its

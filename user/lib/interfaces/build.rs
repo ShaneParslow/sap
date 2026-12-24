@@ -13,6 +13,7 @@ const SCHEMAS: &[&str] = &[
     "system/machine.capnp",
     "system/memory.capnp",
     "system/resolver.capnp",
+    "system/serial.capnp",
     "system/store.capnp",
     "system/supervisor.capnp",
     "test/calls.capnp",

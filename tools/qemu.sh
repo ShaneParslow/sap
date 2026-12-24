@@ -8,6 +8,8 @@
 #
 # SAP_DISK is the file with the disk's contents, target/disk.img by default. If
 # there is none, it is made: 16 MiB of zeros. Two machines can't share one.
+# SAP_SERIAL gives the machine a virtio serial port, behind the Unix socket at that
+# path, which QEMU makes.
 # SAP_QEMU_MEMORY gives the machine that much memory (QEMU's -m, e.g. 1G);
 # plain QEMU's default is 128 MiB, CHERI-QEMU's here 1 GiB.
 set -euo pipefail
@@ -33,10 +35,17 @@ if [ ! -e "$disk" ]; then
   truncate -s 16M "$disk"
 fi
 
+serial=()
+if [ -n "${SAP_SERIAL:-}" ]; then
+  serial=(-chardev "socket,id=serial,path=$SAP_SERIAL,server=on,wait=off"
+    -device virtio-serial-device -device virtserialport,chardev=serial)
+fi
+
 # By default QEMU's virtio devices have only the interface from before the
 # standard (force-legacy), which sap's drivers don't use.
 exec "${qemu[@]}" -machine virt -nographic \
   -global virtio-mmio.force-legacy=false \
   -drive "if=none,id=disk,format=raw,file=$disk" \
   -device virtio-blk-device,drive=disk \
+  "${serial[@]}" \
   -kernel "$1"

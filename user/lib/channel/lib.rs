@@ -59,8 +59,9 @@ pub mod signal {
     pub const DOORBELL: usize = 1 << 0;
     /// Whoever set the channel up, that the other end's process is gone.
     pub const HANG_UP: usize = 1 << 1;
-    /// A timer of this end's own process, that a deadline has passed.
-    pub const TIMER: usize = 1 << 2;
+    /// Something of this end's own process: a timer, that a deadline has passed, or a
+    /// device that the process drives.
+    pub const OWN: usize = 1 << 2;
 }
 
 /// The bit of a record's kind that says that more of the message follows.
@@ -222,7 +223,7 @@ impl<'b> Channel<'b> {
     }
 
     /// With the timer at `timer`, which signals this end's notification with
-    /// `signal::TIMER`, for deadlines. `release` runs when the channel is dropped,
+    /// `signal::OWN`, for deadlines. `release` runs when the channel is dropped,
     /// for example to delete the timer.
     pub fn timed(mut self, timer: usize, release: Release) -> Self {
         self.alarm = Some((Alarm::new(timer), release));

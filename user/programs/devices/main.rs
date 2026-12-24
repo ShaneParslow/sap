@@ -29,7 +29,7 @@ mod driver;
 mod machine;
 mod virtio;
 
-/// Generated from the component schemas of `devices` and `virtio-block`
+/// Generated from the component schemas of `devices` and of the drivers
 /// (`user/programs/<name>/<name>.capnp`).
 mod components {
     #[allow(clippy::all, dead_code)]
@@ -41,6 +41,13 @@ mod components {
         include!(concat!(
             env!("OUT_DIR"),
             "/virtio-block/virtio_block_capnp.rs"
+        ));
+    }
+    #[allow(clippy::all, dead_code)]
+    pub mod virtio_serial_capnp {
+        include!(concat!(
+            env!("OUT_DIR"),
+            "/virtio-serial/virtio_serial_capnp.rs"
         ));
     }
 }
@@ -58,8 +65,9 @@ use sap_rt::abi::object;
 use sap_rt::runtime::{self, Memory, Resources};
 use sap_rt::slots::{self, slot};
 use sap_rt::{account, print, println, startup, untyped};
+use sap_virtio::device;
 
-use crate::driver::Drivers;
+use crate::driver::Driver;
 use crate::machine::Machine;
 
 /// Where the heap grows.
@@ -86,15 +94,15 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let import = |index| startup::import(startup, index).expect("devices: no such import");
     print::set_log(import(bootstrap.get_log()));
 
-    let drivers = Drivers {
-        supervisor: import(bootstrap.get_supervisor()),
-        virtio_block: bootstrap
-            .get_virtio_block()
-            .expect("devices: the driver's hash"),
-    };
-    let mut service = Service {
-        disks: start_disks(import(bootstrap.get_machine()), &drivers),
-    };
+    let block = bootstrap.get_virtio_block();
+    let serial = bootstrap.get_virtio_serial();
+    let drivers = [
+        driver::block(block.expect("devices: a driver's hash")),
+        driver::serial(serial.expect("devices: a driver's hash")),
+    ];
+    let supervisor = import(bootstrap.get_supervisor());
+    let machine = import(bootstrap.get_machine());
+    let mut service = Service::start(machine, supervisor, &drivers);
 
     let listener = Listener {
         endpoint: import(bootstrap.get_endpoint()),
@@ -112,27 +120,6 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     panic!("devices: receive: {error:?}");
 }
 
-/// Find the disks of the machine at `machine`, and start a driver for each: the
-/// capabilities to them, as `BlockDevice`s. A disk that can't be had is reported
-/// and left out.
-fn start_disks(machine: usize, drivers: &Drivers) -> Vec<usize> {
-    let mut machine = Machine::open(machine).expect("devices: the machine");
-    let found = virtio::disks(&mut machine);
-    // Each was reset, so nothing writes to the memory for DMA any more.
-    let mut memory = machine.dma_memory().expect("devices: memory for DMA");
-
-    let mut disks = Vec::new();
-    for disk in &found {
-        let started = driver::start_disk(drivers, &machine, &mut memory, disk, disks.len());
-        match started {
-            Ok(device) => disks.push(device),
-            Err(error) => println!("the disk at {:#x}: {error:?}", disk.address),
-        }
-    }
-    println!("{} disks", disks.len());
-    disks
-}
-
 /// A new reply object, from a page of the program's account.
 fn new_reply() -> usize {
     let page = slots::alloc().expect("devices: a slot");
@@ -144,9 +131,41 @@ fn new_reply() -> usize {
     reply
 }
 
+/// The capabilities to the devices, by their numbers.
+#[derive(Default)]
 struct Service {
-    /// The capabilities to the block devices, by their numbers.
     disks: Vec<usize>,
+    serial_ports: Vec<usize>,
+}
+
+impl Service {
+    /// Find the devices of the machine at `machine`, and start for each the one of
+    /// `drivers` that is for its kind, with the supervisor at `supervisor`. A device that
+    /// can't be had is reported and left out.
+    fn start(machine: usize, supervisor: usize, drivers: &[Driver]) -> Self {
+        let mut machine = Machine::open(machine).expect("devices: the machine");
+        let kinds: Vec<u32> = drivers.iter().map(|driver| driver.kind).collect();
+        let found = virtio::devices(&mut machine, &kinds);
+        // Each was reset, so nothing writes to the memory for DMA any more.
+        let mut memory = machine.dma_memory().expect("devices: memory for DMA");
+
+        let mut service = Service::default();
+        for place in &found {
+            let driver = drivers.iter().find(|driver| driver.kind == place.kind);
+            let driver = driver.expect("devices: only kinds with a driver are looked for");
+            let devices = match place.kind {
+                device::BLOCK => &mut service.disks,
+                _ => &mut service.serial_ports,
+            };
+            match driver.start(supervisor, &machine, &mut memory, place, devices.len()) {
+                Ok(device) => devices.push(device),
+                Err(error) => println!("the {} at {:#x}: {error:?}", driver.name, place.address),
+            }
+        }
+        let [disks, ports] = [&service.disks, &service.serial_ports].map(Vec::len);
+        println!("{disks} disks, {ports} serial ports");
+        service
+    }
 }
 
 impl devices::Server for Service {
@@ -168,9 +187,38 @@ impl devices::Server for Service {
         mut results: methods::block_device_results::Builder,
         gives: &mut Gives,
     ) -> Result<(), Exception> {
-        let disk = self.disks.get(params.get_number() as usize);
-        let disk = disk.ok_or_else(|| Exception::failed("no such device"))?;
-        results.give_device(gives, Give::copy(*disk));
+        let disk = numbered(&self.disks, params.get_number())?;
+        results.give_device(gives, disk);
         Ok(())
     }
+
+    fn serial_ports(
+        &mut self,
+        _: &Request,
+        _: methods::serial_ports_params::Reader,
+        mut results: methods::serial_ports_results::Builder,
+        _: &mut Gives,
+    ) -> Result<(), Exception> {
+        results.set_count(self.serial_ports.len() as u32);
+        Ok(())
+    }
+
+    fn serial_port(
+        &mut self,
+        _: &Request,
+        params: methods::serial_port_params::Reader,
+        mut results: methods::serial_port_results::Builder,
+        gives: &mut Gives,
+    ) -> Result<(), Exception> {
+        let port = numbered(&self.serial_ports, params.get_number())?;
+        results.give_port(gives, port);
+        Ok(())
+    }
+}
+
+/// The device `number` of `devices`, to give.
+fn numbered(devices: &[usize], number: u32) -> Result<Give, Exception> {
+    let device = devices.get(number as usize);
+    let device = device.ok_or_else(|| Exception::failed("no such device"))?;
+    Ok(Give::copy(*device))
 }

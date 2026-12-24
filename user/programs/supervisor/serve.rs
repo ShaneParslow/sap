@@ -28,7 +28,7 @@ use crate::supervisor::{
     Supervisor,
 };
 
-/// The supervisor, as `Listener::run_timed` serves it. Only one of this and its
+/// The supervisor, as `Listener::run_with` serves it. Only one of this and its
 /// `OwnEnds` uses it at a time.
 pub struct Service(Rc<RefCell<Supervisor>>);
 
@@ -80,7 +80,7 @@ impl Serve for Service {
     }
 
     /// Something may be to be started again.
-    fn timer(&mut self) {
+    fn signalled(&mut self) {
         self.0.borrow_mut().start_paused();
     }
 

@@ -51,6 +51,8 @@ mod status {
 /// The kinds of device used here (the specification, 5).
 pub mod device {
     pub const BLOCK: u32 = 2;
+    /// Serial ports, and consoles.
+    pub const CONSOLE: u32 = 3;
 }
 
 /// Features any device may have, as bits (the specification, 6).

@@ -73,6 +73,11 @@ pub mod block_capnp {
     include!(concat!(env!("OUT_DIR"), "/system/block_capnp.rs"));
 }
 
+#[allow(clippy::all, dead_code)]
+pub mod serial_capnp {
+    include!(concat!(env!("OUT_DIR"), "/system/serial_capnp.rs"));
+}
+
 #[allow(clippy::all)]
 pub mod component_capnp {
     include!(concat!(env!("OUT_DIR"), "/system/component_capnp.rs"));

@@ -125,7 +125,7 @@ impl Acceptor {
             return Err(Error::Refused);
         }
         self.bind(notification.number())?;
-        Timer::new(notification.number(), signal::TIMER).map_err(Error::Timer)
+        Timer::new(notification.number(), signal::OWN).map_err(Error::Timer)
     }
 }
 

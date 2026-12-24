@@ -145,7 +145,7 @@ pub struct Opened<'r> {
 impl<'r> Opened<'r> {
     /// With a timer, for deadlines (`Channel::set_deadline`).
     pub fn timed(self) -> Result<Self, timers::Error> {
-        let timer = Timer::new(self.notification, signal::TIMER)?;
+        let timer = Timer::new(self.notification, signal::OWN)?;
         Ok(Opened {
             channel: timer.time(self.channel),
             ..self

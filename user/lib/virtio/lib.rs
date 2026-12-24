@@ -20,5 +20,5 @@
 mod queue;
 mod registers;
 
-pub use queue::{Buffer, Queue};
+pub use queue::{Buffer, Offers, Queue};
 pub use registers::{Error, Registers, device, feature};

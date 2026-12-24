@@ -167,7 +167,7 @@ impl Objects {
         bound.expect("supervisor: bind its notification");
 
         let timer = new_object(memory, object::TIMER, 0).expect("supervisor: its timer");
-        let signal = new_badged(notification, rights::WRITE, signal::TIMER);
+        let signal = new_badged(notification, rights::WRITE, signal::OWN);
         let signal = signal.expect("supervisor: its timer's signal");
         let set = timer::set_notification(timer, signal);
         set.expect("supervisor: its timer's notification");
@@ -224,6 +224,6 @@ fn serve(mut supervisor: Supervisor) -> ! {
     let mut service = Service::new(supervisor);
     let mut channels = Acceptor::with(service.own_ends(), CHANNELS, OBJECTS, true);
     let mut answer = [0; MAX_MESSAGE_LENGTH];
-    let error = listener.run_timed(&mut channels, &mut answer, &mut service);
+    let error = listener.run_with(&mut channels, &mut answer, &mut service);
     panic!("supervisor: receive: {error:?}");
 }

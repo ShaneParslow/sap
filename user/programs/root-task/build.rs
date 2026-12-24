@@ -13,7 +13,7 @@ include!("../../build_program.rs");
 
 /// The programs the supervisor can start, by crate name under
 /// user/programs/.
-const PROGRAMS: [&str; 12] = [
+const PROGRAMS: [&str; 13] = [
     "check",
     "composer",
     "counter",
@@ -26,6 +26,7 @@ const PROGRAMS: [&str; 12] = [
     "store",
     "tally",
     "virtio-block",
+    "virtio-serial",
 ];
 
 /// The schema files under `dir`, recursively.

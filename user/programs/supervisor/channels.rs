@@ -375,7 +375,7 @@ impl Supervisor {
         let used = self
             .channels
             .iter()
-            .fold(signal::DOORBELL | signal::TIMER, |used, channel| {
+            .fold(signal::DOORBELL | signal::OWN, |used, channel| {
                 let is_its = channel.server == server && channel.server_open;
                 used | if is_its { channel.hang_up } else { 0 }
             });

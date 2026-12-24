@@ -33,7 +33,7 @@ pub struct Limits {
     pub temporary: u64,
 }
 
-/// The store, as `Listener::run_timed` serves it.
+/// The store, as `Listener::run_with` serves it.
 pub struct Service {
     graph: Graph,
     temporary_limit: u64,
@@ -169,7 +169,7 @@ impl Serve for Service {
     }
 
     /// There may be something to save since the last call.
-    fn timer(&mut self) {
+    fn signalled(&mut self) {
         self.keep_reserve();
         self.save_if_due();
     }

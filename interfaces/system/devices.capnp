@@ -9,6 +9,7 @@
 # can name one; tell of devices that come and go.
 
 using BlockDevice = import "block.capnp".BlockDevice;
+using SerialPort = import "serial.capnp".SerialPort;
 
 interface Devices {
   # How many block devices there are.
@@ -17,4 +18,8 @@ interface Devices {
   # The block device with this number, from 0. Which one has which number
   # doesn't change until the machine does.
   blockDevice @1 (number :UInt32) -> (device :BlockDevice);
+
+  # The same for serial ports.
+  serialPorts @2 () -> (count :UInt32);
+  serialPort @3 (number :UInt32) -> (port :SerialPort);
 }

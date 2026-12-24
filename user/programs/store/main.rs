@@ -128,7 +128,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
         }
     }
 
-    let error = listener.run_timed(&mut channels, &mut answer, &mut service);
+    let error = listener.run_with(&mut channels, &mut answer, &mut service);
     panic!("store: receive: {error:?}");
 }
 

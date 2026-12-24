@@ -1,6 +1,6 @@
 //! Generates Rust from the component schemas of this program (`devices.capnp`)
-//! and of the driver it starts (`virtio-block.capnp`).
+//! and of the drivers it starts.
 
 fn main() {
-    sap_bindings::components(&["devices", "virtio-block"]);
+    sap_bindings::components(&["devices", "virtio-block", "virtio-serial"]);
 }

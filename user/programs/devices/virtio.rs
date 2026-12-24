@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use fdt::Fdt;
 use sap_rt::println;
-use sap_virtio::{Registers, device};
+use sap_virtio::Registers;
 
 use crate::machine::{Error, Machine, PAGE, Page};
 
@@ -15,6 +15,8 @@ const COMPATIBLE: &str = "virtio,mmio";
 
 /// A device found, which was reset.
 pub struct Found {
+    /// What kind it is (`sap_virtio::device`).
+    pub kind: u32,
     /// The physical address of its registers, and the page they are in.
     pub address: usize,
     pub registers: Page,
@@ -22,17 +24,18 @@ pub struct Found {
     pub line: usize,
 }
 
-/// Every virtio block device of `machine`, in the order of their addresses.
-pub fn disks(machine: &mut Machine) -> Vec<Found> {
+/// Every virtio device of `machine` that is one of `kinds`, in the order of their
+/// addresses.
+pub fn devices(machine: &mut Machine, kinds: &[u32]) -> Vec<Found> {
     let mut found = Vec::new();
     for (address, line) in places(machine.device_tree()) {
-        match disk(machine, address, line) {
-            Ok(Some(disk)) => found.push(disk),
+        match device(machine, address, line, kinds) {
+            Ok(Some(device)) => found.push(device),
             Ok(None) => {}
             Err(error) => println!("the virtio device at {address:#x}: {error:?}"),
         }
     }
-    found.sort_by_key(|disk| disk.address);
+    found.sort_by_key(|device| device.address);
     found
 }
 
@@ -54,8 +57,13 @@ fn places(tree: &[u8]) -> Vec<(usize, usize)> {
     places.collect()
 }
 
-/// The disk at `address`, if that is what is there.
-fn disk(machine: &mut Machine, address: usize, line: usize) -> Result<Option<Found>, Error> {
+/// The device at `address`, if there is one of `kinds`.
+fn device(
+    machine: &mut Machine,
+    address: usize,
+    line: usize,
+    kinds: &[u32],
+) -> Result<Option<Found>, Error> {
     // A driver gets a whole page: one with several devices is nobody's.
     // TODO: let a driver have those, once there is a machine like that.
     if !address.is_multiple_of(PAGE) {
@@ -66,12 +74,14 @@ fn disk(machine: &mut Machine, address: usize, line: usize) -> Result<Option<Fou
     // SAFETY: the page is mapped until it is put back, below, after the last use
     // of this; and it is a virtio device's, as the device tree says.
     let registers = unsafe { Registers::new(page.mapped) };
-    if registers.device() != Some(device::BLOCK) {
+    let kind = registers.device().filter(|kind| kinds.contains(kind));
+    let Some(kind) = kind else {
         machine.put_back(page)?;
         return Ok(None);
-    }
+    };
     registers.reset();
     Ok(Some(Found {
+        kind,
         address,
         registers: page,
         line,
