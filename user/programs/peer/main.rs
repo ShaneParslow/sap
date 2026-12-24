@@ -31,6 +31,7 @@ mod components {
 
 mod calls;
 mod channels;
+mod others;
 
 use capnp::message::{Builder, Reader, ReaderOptions, SegmentArray, SingleSegmentAllocator};
 use components::peer_capnp::peer_bootstrap;
@@ -117,6 +118,7 @@ fn read<'a>(
         | Mode::OpenAndCrash(())
         | Mode::KeepChannels(())
         | Mode::TellExports(())
+        | Mode::AskOthers(())
         | Mode::OpenAndExit(())
         | Mode::OpenAndStay(())
         | Mode::StartAndExit(_) => Peer {
@@ -182,6 +184,10 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
         Mode::Crash(()) => crash(),
         Mode::Restartable(()) => restartable(peer),
         Mode::TellExports(()) => tell_exports(peer),
+        Mode::AskOthers(()) => {
+            let remote = startup::import(startup, bootstrap.get_remote());
+            others::serve(peer, startup, remote.expect("peer: the remote object"))
+        }
     }
     loop {
         let _ = tcb::suspend(process_slot::TCB);

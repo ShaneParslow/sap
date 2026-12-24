@@ -1,14 +1,22 @@
 //! The bridge between sap and another machine at the end of a serial port, whose programs
-//! call sap's objects as if they were their own (`bridge.capnp`).
+//! call sap's objects as if they were their own, and sap's programs theirs
+//! (`bridge.capnp`).
 //!
 //! `sap_remote` is the protocol between the machines, standard Cap'n Proto RPC, and
 //! `sap_line` tells the bytes of one connection from those of the next. This program
-//! carries them to and from the port (`interfaces/system/serial.capnp`), and does the
-//! calls (`calls`). To sap's servers it is a client like any other, which holds
-//! the capabilities the other machine uses, for as long as that has a use for them.
+//! carries them to and from the port (`interfaces/system/serial.capnp`), and makes the
+//! calls. To sap's servers it is a client like any other, which holds the capabilities
+//! the other machine uses (`held`), for as long as that has a use for them. To sap's
+//! programs it is the server of the other machine's objects (`stubs`).
 //!
-//! What the other machine says is acted on in order, one thing at a time.
+//! The main thread has all that is remembered, and never waits for a server (`bridge`).
+//! The others wait for it: one for what comes from the port, one with a channel
+//! (`on_channel`), and one for each call through the kernel at the same time
+//! (`by_kernel`). `work` is what they say to each other.
+//!
 //! TODO: more than one connection, once there is something with more than one line.
+//! TODO: cut off another machine that has this program remember too much. It may ask
+//! faster than sap's servers answer, and only the memory of this program ends that.
 
 #![no_std]
 #![no_main]
@@ -18,7 +26,12 @@
 
 extern crate alloc;
 
-mod calls;
+mod bridge;
+mod by_kernel;
+mod held;
+mod on_channel;
+mod stubs;
+mod work;
 
 /// Generated from the component schema of `bridge`
 /// (`user/programs/<name>/<name>.capnp`).
@@ -29,33 +42,35 @@ mod components {
     }
 }
 
-use alloc::rc::Rc;
-use alloc::vec::Vec;
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use alloc::vec;
 
 use capnp::message::{Reader, ReaderOptions, SegmentArray};
 use components::bridge_capnp::bridge_bootstrap;
 use sap_interfaces::rpc::{devices, serial_port};
-use sap_line::{Decoder, Frame, Session};
 use sap_process::process_slot;
-use sap_remote::{Capability, Connection, Event};
-use sap_rpc::{CALL_WORDS, Error, Object, Window};
+use sap_rpc::{Error, Listener, NoChannels, Object, Window};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
+use sap_rt::abi::{object, rights};
+use sap_rt::objects::Pool;
+use sap_rt::queue::Queue;
 use sap_rt::runtime::{self, Memory, Resources};
-use sap_rt::slots::OwnedSlot;
-use sap_rt::{print, println, startup};
+use sap_rt::slots::{self, OwnedSlot, slot};
+use sap_rt::threads::Threads;
+use sap_rt::timers::Timer;
+use sap_rt::{notification, print, println, startup, tcb};
 
-use calls::{Held, Machine};
+use bridge::{Bridge, Shared, Start};
+use work::{Event, Jobs};
 
-/// The longest message the other machine may send, in words: more than any call within
-/// sap takes, and little beside this program's memory.
-const LONGEST: usize = 4096;
-
-/// The most bytes sent by one call on the port: what a kernel message has room for,
-/// besides the call's own words, and the params' two.
-const MAX_WRITE: usize = (MAX_MESSAGE_LENGTH - CALL_WORDS - 2) * size_of::<u64>();
-
-/// Where the heap grows.
+/// Where the heap grows, and where the stacks of the threads are.
 const HEAP: core::ops::Range<usize> = 0x08_0000_0000..0x08_4000_0000;
+const STACKS: usize = 0x3c_0000_0000;
+/// How large each of those is.
+const STACK_PAGES: usize = 6;
+/// The priority that all threads have, the component's own (`bridge.capnp`).
+const PRIORITY: usize = 255;
 
 #[unsafe(no_mangle)]
 fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
@@ -78,10 +93,94 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let import = |index| startup::import(startup, index).expect("bridge: no such import");
     print::set_log(import(bootstrap.get_log()));
 
+    let endpoint = import(bootstrap.get_endpoint());
     let port = serial_port(import(bootstrap.get_devices())).expect("bridge: the serial port");
     let object = OwnedSlot::take(import(bootstrap.get_object())).expect("bridge: its object");
+
+    // What the threads wait for, and the locks of what they share.
+    let mut notifications = Pool::new(object::NOTIFICATION);
+    let mut notification = || notifications.take().expect("bridge: a notification");
+    let own = notification();
+    tcb::bind_notification(process_slot::TCB, own).expect("bridge: bind its notification");
+    let (for_channel, for_kernel) = (notification(), notification());
+    let shared = Arc::new(Shared {
+        events: Arc::new(Queue::new(signal_of(own), notification())),
+        on_channel: Jobs {
+            queue: Queue::new(for_channel, notification()),
+            notification: for_channel,
+        },
+        by_kernel: Jobs {
+            queue: Queue::new(for_kernel, notification()),
+            notification: for_kernel,
+        },
+        was_received: notification(),
+    });
+
+    let mut threads = Threads::new(STACKS, STACK_PAGES, PRIORITY);
+    let (to_read, to_call) = (shared.clone(), shared.clone());
+    let from = port.number();
+    let reading = threads.start(Box::new(move || read(from, &to_read)));
+    reading.expect("bridge: a thread that reads");
+    let calling = threads.start(Box::new(move || {
+        on_channel::work(&to_call.on_channel, &to_call.events, endpoint)
+    }));
+    calling.expect("bridge: a thread with a channel");
+    let to_call = shared.clone();
+    let calling = threads.start(Box::new(move || {
+        by_kernel::work(&to_call.by_kernel, &to_call.events, endpoint)
+    }));
+    calling.expect("bridge: a thread that calls");
+
+    let timer = Timer::new(own, sap_channel::signal::OWN).expect("bridge: a timer");
+    let mut replies = Pool::new(object::REPLY);
+    let listener = Listener {
+        endpoint,
+        reply: replies.take().expect("bridge: a reply object"),
+        space: process_slot::CNODE,
+        outgoing: 0,
+        window: by_kernel::window(),
+    };
+    let mut bridge = Bridge::new(Start {
+        object,
+        port: port.number(),
+        endpoint,
+        shared,
+        threads,
+        replies,
+        timer: timer.number(),
+        second: startup.timer_hz,
+    });
     println!("ready for the other end of the serial port");
-    carry(&port, &Rc::new(object))
+
+    // TODO: channels for its clients, for calls longer than the kernel's messages: they
+    // need answers that are postponed on a channel.
+    let mut answer = vec![0; MAX_MESSAGE_LENGTH];
+    let error = listener.run_with(&mut NoChannels, &mut answer, &mut bridge);
+    panic!("receiving failed: {error:?}");
+}
+
+/// A capability that signals `notification` as something of this program's own, as
+/// `sap_rpc::Listener` hears it.
+fn signal_of(notification: usize) -> usize {
+    let signal = slots::alloc().expect("bridge: a slot");
+    let badge = sap_channel::signal::OWN;
+    let minted = slot(signal).mint_from(slot(notification), rights::WRITE, badge);
+    minted.expect("bridge: a signal of its own");
+    signal
+}
+
+/// Read from the serial port `port`, a piece at a time.
+fn read(port: usize, shared: &Shared) -> ! {
+    let mut port = serial_port::Client(Object::new(port));
+    let mut words = vec![0; MAX_MESSAGE_LENGTH];
+    loop {
+        let read = port.read(&mut words, |_, _| ());
+        let read = read.expect("bridge: read from the port");
+        let read = read.get().expect("bridge: what was read");
+        let bytes = read.get_data().expect("bridge: what was read");
+        shared.events.add(Event::Received(bytes.into()));
+        notification::wait(shared.was_received).expect("bridge: wait");
+    }
 }
 
 /// The first serial port of the device manager at `devices`.
@@ -99,126 +198,4 @@ fn serial_port(devices: usize) -> Result<OwnedSlot, Error> {
     let reply = devices.serial_port(&mut words, |_, _| ())?;
     let port = reply.get()?.port_slot(&reply.capabilities());
     port.and_then(OwnedSlot::take).ok_or(Error::Malformed)
-}
-
-/// Serve whoever is at the other end of `port`, one after the other, giving each
-/// `object`.
-fn carry(port: &OwnedSlot, object: &Rc<OwnedSlot>) -> ! {
-    let mut port = serial_port::Client(Object::new(port.number()));
-    let mut decoder = Decoder::new();
-    let machine = Machine::new();
-    let mut current: Option<Client> = None;
-    loop {
-        let mut words = [0; MAX_MESSAGE_LENGTH];
-        let read = port.read(&mut words, |_, _| ());
-        let read = read.expect("bridge: read from the port");
-        let read = read.get().expect("bridge: what was read");
-        let frames = decoder.take(read.get_data().expect("bridge: what was read"));
-
-        for frame in frames {
-            // Who opens a connection has the line now, whatever became of the last one.
-            // TODO: have the port tell when the line is closed: whoever goes without a
-            // goodbye has their capabilities held here until the next one comes.
-            if !current.as_ref().is_some_and(|client| client.has(&frame)) {
-                match Client::accept(&frame, &machine, object) {
-                    Some(client) => current = Some(client),
-                    None => {
-                        send(&mut port, &Session::refuse(&frame));
-                        continue;
-                    }
-                }
-            }
-            let Some(client) = &mut current else {
-                continue;
-            };
-            let (answer, is_over) = client.receive(frame);
-            send(&mut port, &answer);
-            if is_over {
-                current = None;
-            }
-        }
-    }
-}
-
-/// Send `bytes` to `port`. If its driver fails, the other end finds something missing.
-fn send(port: &mut serial_port::Client<Object>, bytes: &[u8]) {
-    for piece in bytes.chunks(MAX_WRITE) {
-        let mut words = [0; MAX_MESSAGE_LENGTH];
-        let sent = port.write(&mut words, |mut params, _| params.set_data(piece));
-        if let Err(error) = sent {
-            println!("write to the port: {error:?}");
-            return;
-        }
-    }
-}
-
-/// Who is at the other end: a connection on the line, and in it one of RPC.
-struct Client {
-    session: Session,
-    connection: Connection<Rc<Held>>,
-    machine: Machine,
-}
-
-impl Client {
-    /// The one whose connection `frame` opens, if it opens one, given `object`.
-    fn accept(frame: &Frame, machine: &Machine, object: &Rc<OwnedSlot>) -> Option<Self> {
-        let session = Session::accept(frame)?;
-        let first = machine.first(object);
-        Some(Client {
-            session,
-            connection: Connection::new(first, LONGEST),
-            machine: machine.clone(),
-        })
-    }
-
-    fn has(&self, frame: &Frame) -> bool {
-        self.session.has(frame)
-    }
-
-    /// Act on `frame`, the next of this connection: what to send for it, and whether the
-    /// connection is over.
-    fn receive(&mut self, frame: Frame) -> (Vec<u8>, bool) {
-        let bytes = match self.session.receive(frame) {
-            Ok(bytes) => bytes,
-            Err(sap_line::Error::Ended) => return (self.session.end(), true),
-            Err(sap_line::Error::Lost) => {
-                println!("something was lost on the line");
-                return (self.session.end(), true);
-            }
-        };
-
-        let received = self.connection.receive(&bytes);
-        self.answer_calls();
-        let mut answer = self.session.send(&self.connection.take_output());
-        match &received {
-            Ok(()) | Err(sap_remote::Error::Ended) => {}
-            Err(error) => println!("the other end is cut off: {error:?}"),
-        }
-        if received.is_err() {
-            answer.extend(self.session.end());
-        }
-        (answer, received.is_err())
-    }
-
-    /// Do the calls that came, one after the other.
-    fn answer_calls(&mut self) {
-        while let Some(event) = self.connection.next_event() {
-            let Event::Called {
-                id,
-                object,
-                method,
-                params,
-            } = event
-            else {
-                unreachable!("this end asks nothing");
-            };
-            for (_, capability) in &params.capabilities {
-                if let Capability::Theirs(import) = capability {
-                    self.connection.release(*import);
-                }
-            }
-            let result = self.machine.call(&object, method, params);
-            self.connection.answer(id, result);
-        }
-    }
 }

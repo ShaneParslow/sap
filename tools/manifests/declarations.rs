@@ -47,8 +47,11 @@ impl<'a> Schemas<'a> {
         }
     }
 
-    /// The type id of the interface named `name`.
+    /// The type id of the interface named `name`; 0, for unchecked, without a name.
     fn interface(&self, name: &str) -> u64 {
+        if name.is_empty() {
+            return 0;
+        }
         let id = self.ids.get(name);
         let id = *id.unwrap_or_else(|| panic!("no interface {name}"));
         let mut nodes = self.nodes.iter();
@@ -224,10 +227,12 @@ fn write_fields(
         );
         out.set_is_optional(*is_optional);
         match *annotation {
-            "interface" => out.set_interface(schemas.interface(value)),
+            "interface" => {
+                assert!(!value.is_empty(), "{display}.{name}: which interface?");
+                out.set_interface(schemas.interface(value));
+            }
             "serves" => out.set_serves(()),
             "held" => out.set_held(value.as_str()),
-            "argument" if value.is_empty() => out.set_argument(0),
             "argument" => out.set_argument(schemas.interface(value)),
             _ => panic!("{display}.{name}: ${annotation} isn't for a field"),
         }

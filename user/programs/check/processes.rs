@@ -135,7 +135,7 @@ pub fn check_process(info: &Env) {
     };
     let mut slots = Slots {
         next: base + 3,
-        end: base + 200,
+        end: base + 600,
     };
     let (bootstrap, len) = peer_bootstrap(Mode::Call, 0);
     let imports = [(badged, Give::Copy(rights::WRITE | rights::GRANT))];

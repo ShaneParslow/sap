@@ -68,6 +68,9 @@ struct PeerBootstrap $Component.program("peer")
     # As a component: answer each call with the number of the export it is for, as
     # the label.
     tellExports @25 :Void;
+    # As a component: serve `Calls` on `endpoint`, its export, and call the objects it
+    # is given, and `remote`, to answer (`others.rs`).
+    askOthers @27 :Void;
   }
 
   # For the channel modes: two rings of `dataPages` data pages each, this
@@ -83,4 +86,7 @@ struct PeerBootstrap $Component.program("peer")
     takeFrom @17 :UInt32;
     putInto @18 :UInt32;
   }
+
+  # For `askOthers`: an object of another machine's, which serves `Calls`.
+  remote @28 :UInt32 $Component.argument("") $Component.optional;
 }

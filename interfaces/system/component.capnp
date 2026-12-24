@@ -84,7 +84,8 @@ struct AccountTerms {
   processBits @2 :UInt8;
 }
 
-# An export, as a program declares it: its interface by name.
+# An export, as a program declares it: its interface by name, or "" for unchecked. The
+# resolver never picks such an export itself: a request has to name it.
 struct DeclaredExport {
   name @0 :Text;
   interface @1 :Text;

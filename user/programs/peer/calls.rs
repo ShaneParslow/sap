@@ -13,8 +13,8 @@ use sap_interfaces::rpc::calls::{self, Server};
 use sap_interfaces::rpc::log;
 use sap_process::{Startup, channel as channel_end, parent, process_slot};
 use sap_rpc::{
-    ClientChannel, Exception, Give, Gives, Listener, MAX_CAPABILITIES, Objects, OneChannel,
-    Request, Sent, Stash, Window, label,
+    Answer, Answered, ClientChannel, Exception, Give, Gives, Listener, MAX_CAPABILITIES, Objects,
+    OneChannel, Request, Sent, Stash, Window, label,
 };
 use sap_rt::channels::{Acceptor, Room};
 use sap_rt::runtime::{self, Memory, Resources};
@@ -85,10 +85,24 @@ pub fn serve(peer: Peer) {
 
 /// As a component, for clients that open channels.
 pub fn serve_opened(peer: Peer, startup: &'static Startup) {
+    start_runtime(startup);
+    let mut service = Service {
+        kept: slots::alloc().expect("peer: a slot"),
+        stopped: false,
+    };
+    serve_clients(peer, |request, answer| {
+        // Whoever asked it to stop has its answer. It fails, to be restarted.
+        if service.stopped {
+            sap_rt::exit(1);
+        }
+        calls::serve(&mut service, request, answer)
+    });
+}
+
+/// Start the runtime of a component, with a heap.
+pub fn start_runtime(startup: &'static Startup) {
     /// Where the heap grows.
     const HEAP: core::ops::Range<usize> = 0x08_0000_0000..0x08_4000_0000;
-    /// How many objects each client uses at once.
-    const OBJECTS: usize = 4;
 
     let free = startup.free;
     runtime::start(Resources {
@@ -98,8 +112,15 @@ pub fn serve_opened(peer: Peer, startup: &'static Startup) {
         vspace: process_slot::VSPACE,
         heap: HEAP,
     });
+}
+
+/// Answer the calls on `peer.endpoint` with what `serve` makes of them, for clients that
+/// may open channels.
+pub fn serve_clients(peer: Peer, serve: impl FnMut(&Request<'_>, Answer<'_>) -> Answered) {
+    /// How many objects each client uses at once.
+    const OBJECTS: usize = 4;
+
     let slots = |count| slots::alloc_range(count).expect("peer: slots");
-    let kept = slots(1);
     let listener = Listener {
         endpoint: peer.endpoint,
         // It takes two.
@@ -112,21 +133,9 @@ pub fn serve_opened(peer: Peer, startup: &'static Startup) {
             count: MAX_CAPABILITIES,
         },
     };
-    let mut service = Service {
-        kept,
-        stopped: false,
-    };
-
     let mut channels = Acceptor::new(CHANNELS, OBJECTS);
     let [_, answer] = long_buffers();
-    let answer = &mut answer[..ANSWER_WORDS];
-    listener.run(&mut channels, answer, |request, answer| {
-        // Whoever asked it to stop has its answer. It fails, to be restarted.
-        if service.stopped {
-            sap_rt::exit(1);
-        }
-        calls::serve(&mut service, request, answer)
-    });
+    listener.run(&mut channels, &mut answer[..ANSWER_WORDS], serve);
 }
 
 /// As a component: accept every channel a client opens, and then ignore it, even

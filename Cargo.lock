@@ -33,9 +33,9 @@ version = "0.1.0"
 dependencies = [
  "capnp 0.27.2",
  "sap-bindings",
+ "sap-channel",
  "sap-interfaces",
  "sap-line",
- "sap-message",
  "sap-process",
  "sap-remote",
  "sap-rpc",

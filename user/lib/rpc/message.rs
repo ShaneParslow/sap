@@ -5,12 +5,14 @@
 use core::marker::PhantomData;
 
 use capnp::ErrorKind;
+use capnp::any_pointer;
 use capnp::message::{Builder, Reader, ReaderSegments};
 use capnp::traits::{IntoInternalStructReader, Owned};
-use sap_channel::Received;
+use sap_channel::{Give, MAX_CAPABILITIES, Received};
 use sap_message::rpc_capnp::{call, message, message_target, payload, return_};
 use sap_message::value::{self, Place};
 use sap_message::{Exception, Method, Segment, as_bytes, reader_options};
+use sap_sys::abi::message::MAX_MESSAGE_LENGTH;
 use sap_sys::endpoint;
 
 use crate::Error;
@@ -235,6 +237,16 @@ impl<'m> Request<'m> {
             capability(capabilities.at(index), word)
         })
     }
+
+    /// The same for all of its params, for a server that passes the call on.
+    pub fn opaque_params(
+        &self,
+        out: &mut [u64],
+        capability: impl FnMut(Option<Field<'_>>, usize) -> Result<(), Exception>,
+    ) -> Result<usize, Exception> {
+        let params = call_in(&self.reader)?.get_params()?;
+        self.opaque(params, CONTENT, out, capability)
+    }
 }
 
 /// The call in a message.
@@ -288,14 +300,50 @@ impl Postponed {
         words: &mut [u64],
         build: impl FnOnce(R::Builder<'_>) -> Result<(), Exception>,
     ) -> usize {
+        self.answer(words, |answer| {
+            answer.results::<R>(|results, _| build(results))
+        })
+    }
+
+    /// Answer it with the value `results`, words as `Reply::opaque` gives them, and
+    /// `capabilities`, each with the word it goes in; otherwise as `results`. A value too
+    /// long for the kernel's messages becomes an exception.
+    pub fn opaque(
+        self,
+        words: &mut [u64],
+        results: &[u64],
+        capabilities: &[(usize, Give)],
+    ) -> usize {
+        let count = capabilities.len();
+        let length = RETURN_WORDS + results.len() + 1 + count * CAPABILITY_WORDS;
+        if length > MAX_MESSAGE_LENGTH || count > MAX_CAPABILITIES {
+            let reason = "results longer than the kernel's messages";
+            return self.exception(words, &Exception::failed(reason));
+        }
+        self.answer(words, |answer| {
+            answer.results::<any_pointer::Owned>(|content, gives| {
+                let start = value::place(content, results);
+                gives.set_opaque_content(start, capabilities.iter().copied());
+                Ok(())
+            })
+        })
+    }
+
+    /// Answer it that the call failed; otherwise as `results`.
+    pub fn exception(self, words: &mut [u64], exception: &Exception) -> usize {
+        self.answer(words, |answer| answer.exception(exception))
+    }
+
+    /// Answer it with what `write` writes, in `words`.
+    fn answer(self, words: &mut [u64], write: impl FnOnce(Answer<'_>) -> Answered) -> usize {
         let mut gives = Gives::new();
         let hosting = Hosting::new(0, 0, 0, None);
         let answer = Answer::new(words, &mut gives, self.question, hosting);
-        let answered = answer.results::<R>(|results, _| build(results));
+        let answered = write(answer);
 
         // Nobody hears it if the caller is gone.
         let message = &as_kernel_words(words)[..answered.len];
-        let _ = endpoint::reply(self.reply, label::MESSAGE, message, &[]);
+        let _ = endpoint::reply(self.reply, label::MESSAGE, message, gives.as_slice());
         self.reply
     }
 }

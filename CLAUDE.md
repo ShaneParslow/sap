@@ -14,7 +14,7 @@ sap ("sap is for sapabilities") is a capability-based operating system built aro
 - `user/lib/volume/` — the format of what the store keeps on a disk. No part of it needs sap: its tests run on the host (`cargo test -p sap-volume --target x86_64-unknown-linux-gnu`).
 - `user/lib/message/`, `user/lib/remote/` — what RPC messages consist of, and the protocol between two machines (standard Cap'n Proto RPC). Tested on the host in the same way; the Linux side, and checks of both against each other (`tools/check-machine.sh`), are in `~/src/sap-linux`.
 - `user/programs/devices/` — the device manager: finds devices and starts their drivers (`virtio-block/`, `virtio-serial/`, over `user/lib/virtio/`).
-- `user/programs/bridge/` — carries calls between sap and another machine over a serial port (`SAP_BOOT=linux`, with `SAP_SERIAL=<socket>`). `user/lib/line/` tells connections on the line apart; Linux programs use it too.
+- `user/programs/bridge/` — carries calls between sap and another machine, both ways, over a serial port (`SAP_BOOT=linux`, or `linux-objects` for the checks, with `SAP_SERIAL=<socket>`). `user/lib/line/` tells connections on the line apart; Linux programs use it too.
 - `tools/qemu.sh` — the machine `cargo run` and `tools/test-run.sh` boot: QEMU's virt board with a disk (`SAP_DISK`, `target/disk.img` by default).
 - `tools/board/` — building and booting on real boards (`d1/`: the MangoPi MQ-Pro over USB).
 - `tools/manifests/` — host-only crate for the root task's build: reads programs' declarations (`interfaces/system/component.capnp` annotations) into manifests, and writes the bootstrap messages of the memory manager and the supervisor (its programs, and the resolver with the boot request). Excluded from the workspace.
