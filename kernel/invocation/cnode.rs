@@ -73,8 +73,8 @@ fn target(root: Cap, m: &Message, index: usize, depth: usize) -> Result<*mut Slo
 }
 
 /// CNODE_IDENTIFY of the capability in `slot`: its object type; whether it
-/// is the only capability to its object, is mapped, or is device memory;
-/// and untyped memory's size and physical address.
+/// is the only capability to its object, is mapped, is device memory, or has
+/// others derived from it; and untyped memory's size and physical address.
 fn identify(slot: *mut Slot, m: &mut Message) -> Result {
     // SAFETY: a lookup returns a slot of a live CNode.
     let cap = unsafe { (*slot).cap };
@@ -88,6 +88,10 @@ fn identify(slot: *mut Slot, m: &mut Message) -> Result {
     }
     if matches!(cap, Cap::Arch(a) if a.is_mapped()) {
         flags |= identify::MAPPED;
+    }
+    // SAFETY: as above, the slot is live.
+    if unsafe { slots::has_children(slot) } {
+        flags |= identify::HAS_CHILDREN;
     }
 
     if matches!(

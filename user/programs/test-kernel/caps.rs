@@ -159,6 +159,47 @@ pub fn put_only(info: &BootInfo) {
     println!("a put-only CNode capability puts, and does nothing else");
 }
 
+/// Whoever badges a capability and gives out copies can tell when the last of those is
+/// gone, wherever they went.
+pub fn copies_in_use(info: &BootInfo) {
+    const RADIX: usize = 2;
+    let base = info.empty.start + 160;
+    let parent = untyped_at_least(info, 14);
+    let [endpoint, badged, other, copy, second, cnode] = core::array::from_fn(|i| base + i);
+    let elsewhere = SlotRef {
+        root: cnode,
+        index: 1,
+        depth: RADIX,
+    };
+    make(parent, object::ENDPOINT, endpoint);
+    let made = try_retype(parent, object::CNODE, RADIX, cnode, 1);
+    ok("make a CNode", made);
+    let is_in_use = |at: usize| ok("identify", slot(at).identify()).has_children();
+
+    let mint = |to: usize, badge| slot(to).mint_from(slot(endpoint), rights::ALL, badge);
+    ok("badge one", mint(badged, 7));
+    ok("badge another", mint(other, 8));
+    assert!(is_in_use(endpoint), "both come from it");
+    assert!(!is_in_use(badged) && !is_in_use(other), "nobody has either");
+
+    let limited = slot(copy).copy_from(slot(badged), rights::WRITE);
+    ok("copy it", limited);
+    ok(
+        "copy the copy",
+        slot(second).copy_from(slot(copy), rights::ALL),
+    );
+    ok("delete the first copy", slot(copy).delete());
+    assert!(is_in_use(badged), "the second is there");
+    ok("put it elsewhere", elsewhere.move_from(slot(second)));
+    assert!(is_in_use(badged), "wherever it is");
+    assert!(!is_in_use(other), "one with another badge isn't in use");
+    ok("delete it with where it is", slot(cnode).delete());
+    assert!(!is_in_use(badged), "the last copy is gone");
+
+    ok("revoke", slot(parent).revoke());
+    println!("the copies of a badged capability can be told to be gone");
+}
+
 /// Retype untyped memory into objects, run it out, and get it back by
 /// revoking.
 pub fn retype(info: &BootInfo) {

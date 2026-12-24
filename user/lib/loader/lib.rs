@@ -38,7 +38,7 @@ const LOAD_BASE: usize = 0x1_0000;
 const USER_END: usize = 1 << 38;
 /// The stack ends a page below the top of user space, leaving a guard; the
 /// IPC buffer and then the startup pages sit below it, each after a guard
-/// page. With the default stack size these are the root task's addresses.
+/// page, as the root task's are.
 const STACK_TOP: usize = USER_END - PAGE;
 const DEFAULT_STACK_PAGES: usize = 4;
 /// Where the process's heap may grow.

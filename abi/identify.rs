@@ -10,6 +10,10 @@ pub const EXCLUSIVE: usize = 1 << 0;
 pub const MAPPED: usize = 1 << 1;
 /// Untyped memory or a frame that is a device's, not RAM.
 pub const DEVICE: usize = 1 << 2;
+/// Capabilities derived from this one are still there: what `CNODE_REVOKE` would
+/// delete. Whoever gives out copies of a capability that it badged learns this way that
+/// nobody has one any more.
+pub const HAS_CHILDREN: usize = 1 << 3;
 
 /// Result word indices. For untyped memory, `SIZE_BITS` and `PADDR` say how
 /// large it is and where; for anything else they are 0.

@@ -33,7 +33,8 @@ static IMAGE: &[u8] = include_bytes!(env!("ROOT_TASK_ELF"));
 /// Where the image is placed. Leaves the low pages unmapped so null pointer
 /// accesses fault.
 const LOAD_BASE: usize = 0x1_0000;
-const STACK_SIZE: usize = 16 * 1024;
+/// Enough for the kernel's tests (`user/programs/test-kernel`), which need the most.
+const STACK_SIZE: usize = 32 * 1024;
 /// The stack ends one page below the top of user space, leaving a guard.
 const STACK_TOP: usize = USER_END - PAGE_SIZE;
 /// The IPC buffer and boot-info pages sit below the stack, each after a

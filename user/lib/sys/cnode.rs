@@ -43,6 +43,11 @@ impl Identity {
     pub fn mapped(&self) -> bool {
         self.flags & identify::MAPPED != 0
     }
+
+    /// Capabilities derived from it are still there.
+    pub fn has_children(&self) -> bool {
+        self.flags & identify::HAS_CHILDREN != 0
+    }
 }
 
 /// A slot: the CNode capability addressed through, the index and depth.

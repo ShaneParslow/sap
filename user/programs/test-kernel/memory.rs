@@ -134,11 +134,13 @@ pub fn mapping(info: &BootInfo) {
 
 /// Identifying capabilities without invoking them: the type, whether the
 /// capability is the only one to its object (copies, including the one a
-/// thread keeps of its IPC buffer, make it shared), and whether it is
-/// mapped. `f1` and `l0` are mapped, `big` isn't, and `copy` is a free slot.
+/// thread keeps of its IPC buffer, make it shared), whether it is mapped, and
+/// whether others were derived from it. `f1` and `l0` are mapped, `big`
+/// isn't, and `copy` is a free slot.
 fn identifying(parent: usize, big: usize, l0: usize, f1: usize, copy: usize) {
     let exclusive = identify::EXCLUSIVE;
     let is_mapped = identify::MAPPED;
+    let has_children = identify::HAS_CHILDREN;
     let frame = object::FRAME_4K;
 
     let only = Ok((frame, exclusive | is_mapped));
@@ -147,7 +149,7 @@ fn identifying(parent: usize, big: usize, l0: usize, f1: usize, copy: usize) {
     ok("copy a frame", slot(copy).copy_from(slot(f1), rights::ALL));
     assert_eq!(
         identified(f1),
-        Ok((frame, is_mapped)),
+        Ok((frame, is_mapped | has_children)),
         "a copied frame isn't exclusive"
     );
     assert_eq!(
@@ -162,7 +164,7 @@ fn identifying(parent: usize, big: usize, l0: usize, f1: usize, copy: usize) {
     let buffer = identified(root_task::slot::IPC_BUFFER);
     assert_eq!(
         buffer,
-        Ok((frame, is_mapped)),
+        Ok((frame, is_mapped | has_children)),
         "the TCB holds a copy of the IPC buffer"
     );
 
@@ -173,7 +175,7 @@ fn identifying(parent: usize, big: usize, l0: usize, f1: usize, copy: usize) {
 
     let pool = identified(root_task::slot::ASID_POOL).map(|i| i.0);
     assert_eq!(pool, Ok(object::ASID_POOL), "the ASID pool");
-    let region = Ok((object::UNTYPED, 0));
+    let region = Ok((object::UNTYPED, has_children));
     assert_eq!(
         identified(parent),
         region,
