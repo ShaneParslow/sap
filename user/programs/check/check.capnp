@@ -7,10 +7,12 @@
 
 using Component = import "/system/component.capnp";
 
-# Its bootstrap message. A capability is the index of one of its imports.
+# Its bootstrap message. A capability is the index of one of its imports. The stack is
+# large because the checks have their messages there, and the compiler puts several of
+# them in one frame.
 struct CheckBootstrap $Component.program("check")
     $Component.defaultLimits((memory = (reservation = 41943040, limit = 58720256, processBits = 21),
-                              priority = 255, maxPriority = 255, cnodeBits = 12, stackPages = 16)) {
+                              priority = 255, maxPriority = 255, cnodeBits = 12, stackPages = 32)) {
   # The ASID pool, for address spaces of the processes the checks start.
   asidPool @0 :UInt32 $Component.held("asidPool");
   # The Supervisor interface, and the hash of `peer`, for starting it
@@ -45,9 +47,9 @@ struct CheckBootstrap $Component.program("check")
 
 enum Part {
   all @0;
-  # The runtime, processes, channels and calls.
+  # The runtime, processes, channels and calls, and the supervisor.
   runtime @1;
-  # What the supervisor and the services do.
+  # The store, the launcher, disks and memory accounts, and attacks on all of it.
   services @2;
 }
 

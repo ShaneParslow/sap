@@ -1,6 +1,7 @@
 @0xe2ce02a1e0f35b7c;
-# `SAP_BOOT=check-services`: of what `boot/check.capnp` checks, only the supervisor and
-# the services. For a board whose watchdog doesn't allow for all of it in one boot.
+# `SAP_BOOT=check-services`: of what `boot/check.capnp` checks, only the store, the
+# launcher, disks and memory accounts, and attacks on all of it.
+# For a board whose watchdog doesn't allow for all of it in one boot.
 
 using Resolver = import "/system/resolver.capnp";
 using Peer = import "/programs/peer/peer.capnp";

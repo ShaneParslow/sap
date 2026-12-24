@@ -1,7 +1,7 @@
 @0xa4a3de6db8a0c1f2;
-# `SAP_BOOT=check-runtime`: of what `boot/check.capnp` checks, only the runtime,
-# processes, channels and calls. For a board whose watchdog doesn't allow for
-# all of it in one boot.
+# `SAP_BOOT=check-runtime`: of what `boot/check.capnp` checks, only the runtime, processes,
+# channels and calls, and the supervisor.
+# For a board whose watchdog doesn't allow for all of it in one boot.
 
 using Resolver = import "/system/resolver.capnp";
 using Peer = import "/programs/peer/peer.capnp";

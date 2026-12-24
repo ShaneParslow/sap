@@ -242,6 +242,10 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
         memory: Memory::Account(env.account),
         heap: HEAP,
     });
+    // Before anything else allocates: it checks that the heap starts empty. It also makes
+    // that as large as any check needs. As a heap doesn't shrink, those that compare the
+    // memory in use would otherwise take its growth for something left behind.
+    check_heap(&env);
     if env.part != Part::Services {
         check_runtime(&env);
     }
@@ -252,10 +256,8 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     sap_rt::exit(0)
 }
 
-/// Check the runtime, processes, channels and calls. This comes before anything that
-/// allocates, as it checks that the heap starts empty.
+/// Check the runtime, processes, channels and calls, and what the supervisor does.
 fn check_runtime(info: &Env) {
-    check_heap(info);
     check_slots(info);
     check_timers(info);
     check_process(info);
@@ -269,19 +271,19 @@ fn check_runtime(info: &Env) {
     measure_calls(info);
     measure_methods(info);
     check_capnp();
+
+    check_instances(info);
+    check_opened(info);
+    check_many_clients(info);
+    check_supervisor_channel(info);
+    check_compose(info);
+    check_log(info);
+    check_restart(info);
+    check_arguments(info);
 }
 
-/// Check what the supervisor and the services do.
+/// Check the store, the launcher, disks and memory accounts, and attacks on all of it.
 fn check_services(mut env: Env) {
-    check_instances(&env);
-    check_opened(&env);
-    check_many_clients(&env);
-    check_supervisor_channel(&env);
-    check_compose(&env);
-    check_log(&env);
-    check_restart(&env);
-    check_arguments(&env);
-
     (env.store, env.temporary) = start_store(&env);
     check_store(&env);
     check_launcher(&env);
