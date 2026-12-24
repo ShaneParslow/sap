@@ -21,6 +21,9 @@
 // Pointers come from `sap_sys::address::mapped`, never from integer casts.
 #![deny(implicit_provenance_casts, integer_to_ptr_transmutes)]
 
+#[cfg(feature = "heap")]
+extern crate alloc;
+
 pub mod account;
 mod arch;
 pub mod channels;

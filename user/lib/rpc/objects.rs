@@ -133,6 +133,11 @@ impl<'b> Objects<'b> {
         }
     }
 
+    /// What `Objects::new` got its entries in.
+    pub fn into_entries(self) -> &'b mut [Option<Entry>] {
+        self.entries
+    }
+
     /// The client is gone: all numbers are unused again.
     pub fn clear(&mut self) {
         for number in 1..=self.entries.len() as u32 {

@@ -172,6 +172,7 @@ impl Supervisor {
             parent::OPEN_CHANNEL => return self.open_channel(index, caps),
             parent::TAKE_END => return self.take_end(index, first),
             parent::ACCEPT_CHANNEL => return self.accept_channel(index, first),
+            parent::TAKE_BUFFER => return self.take_buffer(index, first),
             parent::CLOSE_CHANNEL => return self.close_channel(index, first),
             parent::INTERFACE => return self.own_interface(caps),
             parent::NOTIFICATION => return self.give_notification(index),

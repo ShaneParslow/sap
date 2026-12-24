@@ -58,6 +58,10 @@ struct PeerBootstrap $Component.program("peer")
     # As a component: open a channel to the server `endpoint` calls, and exit
     # with it open. Exits with 1 if it gets none.
     openAndExit @23 :Void;
+    # As a component whose `endpoint` calls `Calls`: open a channel to it and call it
+    # on that, then call the next import, which never answers. Without a channel it
+    # exits instead.
+    openAndStay @26 :Void;
     # As a component whose `endpoint` is the Supervisor interface: start what
     # this describes, the words of a call to `Supervisor.start`, wait for it to
     # end, and exit.

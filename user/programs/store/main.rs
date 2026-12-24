@@ -52,7 +52,7 @@ use components::store_capnp::store_bootstrap;
 use sap_process::process_slot;
 use sap_rpc::{Listener, MAX_CAPABILITIES, Window};
 use sap_rt::abi::object::REPLY;
-use sap_rt::channels::{Acceptor, MAX_ANSWER, Place, Room};
+use sap_rt::channels::{Acceptor, MAX_ANSWER};
 use sap_rt::runtime::{self, Memory, Resources};
 use sap_rt::slots::{self, slot};
 use sap_rt::{account, print, println, startup, untyped};
@@ -60,14 +60,9 @@ use sap_rt::{account, print, println, startup, untyped};
 use crate::saved::Saved;
 use crate::serve::{Limits, Service};
 
-/// How many clients have a channel at once, and how many of the store's objects
-/// each uses on it. The others call through the kernel.
-const MAX_CHANNELS: usize = 8;
+/// How many of the store's objects a client uses by number on its channel. It has
+/// capabilities to the others.
 const MAX_OBJECTS: usize = 32;
-
-/// The longest call on a channel, in words: a write of the longest value that an
-/// answer can have, with what a call has more around it.
-const CALL_WORDS: usize = MAX_ANSWER + 32;
 
 /// Where the channels are mapped: addresses nothing else here uses.
 const CHANNELS: usize = 0x3c_0000_0000;
@@ -110,16 +105,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     if let Some(log) = startup::import(startup, bootstrap.get_log()) {
         print::set_log(log);
     }
-    let first = slots::alloc_range(Room::slots(MAX_CHANNELS)).expect("store: slots");
-    let room = Room::new(first, CHANNELS, MAX_CHANNELS).expect("store: room for channels");
-    let mut buffers = vec![[0; CALL_WORDS]; MAX_CHANNELS];
-    let buffers = buffers.first_chunk_mut::<MAX_CHANNELS>().expect("as many");
-    let mut objects = [[None; MAX_OBJECTS]; MAX_CHANNELS];
-    let adopted = slots::alloc_range(Place::slots(MAX_CHANNELS, MAX_OBJECTS));
-    let places = Place::each(buffers, &mut objects, adopted.expect("store: slots"));
-    let mut acceptor = Acceptor::new(&room, places);
-    let mut channels = [const { None }; MAX_CHANNELS];
-
+    let mut channels = Acceptor::new(CHANNELS, MAX_OBJECTS);
     let mut answer = vec![0; MAX_ANSWER];
 
     // Last, when the store has all else that it needs: what it saved may take
@@ -132,7 +118,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let mut service = Service::new(limits);
     if let Some(devices) = devices {
         let may_make = bootstrap.get_make_volume();
-        let timer = acceptor.timer().expect("store: a timer");
+        let timer = channels.timer().expect("store: a timer");
         // Its own as long as the store runs.
         let timer = ManuallyDrop::new(timer).number();
         let find = || Saved::open(devices, may_make, limits.lasting, timer, startup.timer_hz);
@@ -142,7 +128,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
         }
     }
 
-    let error = listener.run_timed(&mut channels, &mut acceptor, &mut answer, &mut service);
+    let error = listener.run_timed(&mut channels, &mut answer, &mut service);
     panic!("store: receive: {error:?}");
 }
 

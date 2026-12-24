@@ -11,7 +11,8 @@
 //! - `restartable`: serve an export until asked to fault, for checking that
 //!   its supervisor restarts it.
 //!
-//! It runs without a heap: Cap'n Proto messages are built in a fixed buffer.
+//! It has a heap only to serve clients that open channels: Cap'n Proto messages are built
+//! in a fixed buffer.
 
 #![no_std]
 #![no_main]
@@ -114,6 +115,7 @@ fn read<'a>(
         | Mode::KeepChannels(())
         | Mode::TellExports(())
         | Mode::OpenAndExit(())
+        | Mode::OpenAndStay(())
         | Mode::StartAndExit(_) => Peer {
             endpoint: import(bootstrap.get_endpoint())?,
             free: startup.free.start,
@@ -164,13 +166,14 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
         }
         Mode::AnswerCalls(()) => channels::answer_calls(peer),
         Mode::ServeCalls(()) => calls::serve(peer),
-        Mode::ServeOpened(()) => calls::serve_opened(peer),
+        Mode::ServeOpened(()) => calls::serve_opened(peer, startup),
         Mode::OpenAndCrash(()) => {
             calls::write_to_log(peer);
             crash();
         }
         Mode::KeepChannels(()) => calls::keep_channels(peer),
         Mode::OpenAndExit(()) => calls::open_and_exit(peer),
+        Mode::OpenAndStay(()) => calls::open_and_stay(peer),
         Mode::StartAndExit(call) => start_and_exit(peer, call.expect("peer: a call")),
         Mode::Exit(code) => sap_rt::exit(code as usize),
         Mode::Crash(()) => crash(),

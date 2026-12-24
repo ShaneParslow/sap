@@ -8,7 +8,6 @@
 //! Clients that open a channel to it (`sap_rt::channels`) can send longer
 //! texts, and go on before they are written.
 //!
-//! It runs without a heap.
 //! TODO: own the console (the UART, from the device supervisor) instead of
 //! the debug syscall; levels, a ring of recent lines, readers (I6).
 
@@ -37,25 +36,25 @@ use sap_process::{Startup, parent, process_slot};
 use sap_rpc::{Exception, Gives, Listener, MAX_CAPABILITIES, Request, Window};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::object;
-use sap_rt::channels::{Acceptor, Place, Room};
+use sap_rt::channels::Acceptor;
 use sap_rt::print::Console;
-use sap_rt::slots::slot;
+use sap_rt::runtime::{self, Memory, Resources};
+use sap_rt::slots::{self, slot};
 use sap_rt::{account, endpoint, startup, untyped};
 
 /// How many clients the service remembers the names of. One more takes the
 /// place of the one that came first.
 const MAX_CLIENTS: usize = 16;
 
-/// How many clients have a channel at once, and the longest call they make
-/// through one, in words.
-const MAX_CHANNELS: usize = 4;
-const CALL_WORDS: usize = 512;
 /// How many capabilities to the log a client uses on its channel: it is one log,
 /// whichever it writes through.
 const MAX_OBJECTS: usize = 4;
 
 /// Where the channels are mapped: addresses nothing else here uses.
 const CHANNELS: usize = 0x3c_0000_0000;
+
+/// Where the heap grows.
+const HEAP: core::ops::Range<usize> = 0x08_0000_0000..0x08_4000_0000;
 
 struct Client {
     badge: usize,
@@ -124,21 +123,21 @@ fn endpoint(startup: &'static Startup) -> Result<usize, capnp::Error> {
 fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     // SAFETY: the loader started this process with its startup record.
     let startup = unsafe { startup::record(a0) };
+    let free = startup.free;
+    runtime::start(Resources {
+        cnode_radix: startup.cnode_radix,
+        slots: free.start..free.end,
+        memory: Memory::Account(process_slot::ACCOUNT),
+        vspace: process_slot::VSPACE,
+        heap: HEAP,
+    });
+
     let endpoint = endpoint(startup).expect("log: bootstrap message");
     // A reply object, from a page of the service's account.
-    let (page, reply) = (startup.free.start, startup.free.start + 1);
+    let page = slots::alloc().expect("log: a slot");
+    let reply = slots::alloc().expect("log: a slot");
     account::allocate(process_slot::ACCOUNT, 12, slot(page)).expect("log: a page of its account");
     untyped::retype(page, object::REPLY, 0, slot(reply), 1).expect("log: reply object");
-
-    // The slots after it: for the capabilities that a call brings, those that
-    // stay as objects of a channel's, and the channels' own.
-    let window = reply + 1;
-    let adopted = window + MAX_CAPABILITIES;
-    let channels = adopted + Place::slots(MAX_CHANNELS, MAX_OBJECTS);
-    assert!(
-        channels + Room::slots(MAX_CHANNELS) <= startup.free.end,
-        "log: slots"
-    );
 
     let listener = Listener {
         endpoint,
@@ -148,28 +147,19 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
         outgoing: 0,
         window: Window {
             space: process_slot::CNODE,
-            first: window,
+            first: slots::alloc_range(MAX_CAPABILITIES).expect("log: slots"),
             count: MAX_CAPABILITIES,
         },
     };
-    let room = Room::new(channels, CHANNELS, MAX_CHANNELS).expect("log: room for channels");
-    let mut objects = [[None; MAX_OBJECTS]; MAX_CHANNELS];
-    let mut buffers = [[0; CALL_WORDS]; MAX_CHANNELS];
-    let places = Place::each(&mut buffers, &mut objects, adopted);
-    let mut acceptor = Acceptor::new(&room, places);
-    let mut channels = [const { None }; MAX_CHANNELS];
-
+    let mut channels = Acceptor::new(CHANNELS, MAX_OBJECTS);
     let mut service = Service {
         clients: [const { None }; MAX_CLIENTS],
         next: 0,
     };
     let mut answer = [0; MAX_MESSAGE_LENGTH];
-    let error = listener.run(
-        &mut channels,
-        &mut acceptor,
-        &mut answer,
-        |request, answer| log::serve(&mut service, request, answer),
-    );
+    let error = listener.run(&mut channels, &mut answer, |request, answer| {
+        log::serve(&mut service, request, answer)
+    });
     panic!("log: receive: {error:?}");
 }
 

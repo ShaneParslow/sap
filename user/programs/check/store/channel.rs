@@ -8,10 +8,10 @@ use alloc::vec::Vec;
 
 use sap_interfaces::rpc::{ref_, storage_account, storage_control};
 use sap_rpc::{
-    Caller, Connection, Error, Give, Import, Kind, MAX_CAPABILITIES, Object, RETURN_WORDS, Sent,
-    Stash, Window,
+    CALL_WORDS, Caller, Connection, Error, Give, Import, Kind, MAX_CAPABILITIES, Object,
+    RETURN_WORDS, Sent, Stash, Window,
 };
-use sap_rt::channels::{MAX_ANSWER, Room};
+use sap_rt::channels::{MAX_ANSWER, MAX_CALL, Room};
 use sap_rt::{println, slots};
 
 use super::{Client, LIMIT, SAMPLE, is_refused};
@@ -29,6 +29,10 @@ const WORDS: usize = MAX_ANSWER + 32;
 /// the answer's own words, its results with a hash, and the sample leave,
 /// without the byte that ends the text.
 const LONGEST: usize = (MAX_ANSWER - RETURN_WORDS - 7 - 2) * 8 - 1;
+
+/// The longest that can be written over another: what the call's own words, its params
+/// with a hash, and the sample leave.
+const LONGEST_AGAIN: usize = (MAX_CALL - CALL_WORDS - 3 - 4 - 3) * 8 - 1;
 
 /// What a ref had, read on a connection.
 #[derive(Default)]
@@ -274,7 +278,7 @@ fn check_started(
 /// the longest. As `super::measure`, which does it by the kernel.
 fn measure(info: &Env, connection: &mut Connection, on_root: &Import, on_other: &Import) {
     let mut words = vec![0; WORDS];
-    let text: String = ('a'..='z').cycle().take(LONGEST).collect();
+    let text: String = ('a'..='z').cycle().take(LONGEST_AGAIN).collect();
     let mut last = read(connection, on_root, &mut words).expect("read").hash;
     let link = [Sent::from(on_other)];
     let kinds: [(&str, &[Sent]); 3] = [("", &[]), ("", &link), (&text, &[])];
@@ -298,7 +302,7 @@ fn measure(info: &Env, connection: &mut Connection, on_root: &Import, on_other: 
     let [plain, linked, long] = times;
     println!(
         "store calls on a channel: read {}, write {}; with a capability in the value {} and {}; \
-         {LONGEST} bytes {} and {}",
+         {LONGEST_AGAIN} bytes {} and {}",
         plain.0, plain.1, linked.0, linked.1, long.0, long.1
     );
 }

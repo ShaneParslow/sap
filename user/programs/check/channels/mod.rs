@@ -9,6 +9,7 @@
 mod calls;
 mod capabilities;
 mod capnp;
+mod clients;
 mod echo;
 mod hostile;
 mod measure;
@@ -18,6 +19,7 @@ mod opened;
 pub use calls::{check_calls, measure_methods};
 pub use capabilities::check_capabilities;
 pub use capnp::check_capnp;
+pub use clients::check_many_clients;
 pub use echo::{check_echo_service, check_word_echo};
 pub use hostile::{Random, check_hostile};
 pub use measure::{measure_calls, measure_transfer, microseconds, time};

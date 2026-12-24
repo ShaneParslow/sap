@@ -38,21 +38,19 @@ use sap_interfaces::rpc::block_device;
 use sap_process::process_slot;
 use sap_rpc::{Exception, Gives, Listener, MAX_CAPABILITIES, RETURN_WORDS, Request, Window};
 use sap_rt::abi::object;
-use sap_rt::channels::{Acceptor, MAX_ANSWER, Place, Room};
+use sap_rt::channels::{Acceptor, MAX_ANSWER, MAX_CALL};
 use sap_rt::runtime::{self, Memory, Resources};
 use sap_rt::slots::{self, slot};
 use sap_rt::{account, print, println, startup, untyped};
 
 use disk::{BLOCK_SIZE, Disk, MAX_COUNT, Parts};
 
-/// How many clients have a channel at once, and how many capabilities to the
-/// disk each uses on its own: it is one disk, whichever it calls through.
-const MAX_CHANNELS: usize = 4;
+/// How many capabilities to the disk a client uses on its channel: it is one disk,
+/// whichever it calls through.
 const MAX_OBJECTS: usize = 4;
 
-/// The longest call on a channel, in words: a write of `MAX_COUNT` blocks, with
-/// what a call has more around it.
-const CALL_WORDS: usize = MAX_COUNT * BLOCK_SIZE / 8 + 32;
+// A write of `MAX_COUNT` blocks fits a call, with what that has more around it.
+const _: () = assert!(MAX_COUNT * BLOCK_SIZE / 8 + 32 <= MAX_CALL);
 
 /// Where the channels are mapped: addresses nothing else here uses.
 const CHANNELS: usize = 0x3c_0000_0000;
@@ -129,23 +127,11 @@ fn new_objects() -> (usize, usize) {
 
 /// Answer the calls that `listener` receives, by the kernel and on channels.
 fn serve(mut service: Service, listener: &Listener) -> ! {
-    let first = slots::alloc_range(Room::slots(MAX_CHANNELS)).expect("virtio-block: slots");
-    let room = Room::new(first, CHANNELS, MAX_CHANNELS).expect("virtio-block: room for channels");
-    let mut buffers = vec![[0; CALL_WORDS]; MAX_CHANNELS];
-    let buffers = buffers.first_chunk_mut::<MAX_CHANNELS>().expect("as many");
-    let mut objects = [[None; MAX_OBJECTS]; MAX_CHANNELS];
-    let adopted = slots::alloc_range(Place::slots(MAX_CHANNELS, MAX_OBJECTS));
-    let places = Place::each(buffers, &mut objects, adopted.expect("virtio-block: slots"));
-    let mut acceptor = Acceptor::new(&room, places);
-    let mut channels = [const { None }; MAX_CHANNELS];
-
+    let mut channels = Acceptor::new(CHANNELS, MAX_OBJECTS);
     let mut answer = vec![0; MAX_ANSWER];
-    let error = listener.run(
-        &mut channels,
-        &mut acceptor,
-        &mut answer,
-        |request, answer| block_device::serve(&mut service, request, answer),
-    );
+    let error = listener.run(&mut channels, &mut answer, |request, answer| {
+        block_device::serve(&mut service, request, answer)
+    });
     panic!("virtio-block: receive: {error:?}");
 }
 

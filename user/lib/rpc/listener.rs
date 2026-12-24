@@ -63,26 +63,49 @@ pub struct ClientChannel<'b> {
     pub hang_up: usize,
 }
 
-/// Where a server's channels come from and go to.
+/// A server's channels, and where they come from and go to.
 pub trait Channels<'b> {
-    /// The channel that the client with `badge` says it opened, if there is
-    /// one and it can be taken. The notification it signals is bound to the
-    /// listening thread.
-    fn accept(&mut self, badge: usize) -> Option<ClientChannel<'b>>;
+    /// Those there are, each in a place of its own. The notification they signal is
+    /// bound to the listening thread.
+    fn clients(&mut self) -> &mut [Option<ClientChannel<'b>>];
 
-    /// A channel whose client is gone, or broke its rules.
-    fn ended(&mut self, client: ClientChannel<'b>);
+    /// Add the channel that the client with `badge` says it opened: whether there is
+    /// one and it could be taken.
+    fn accept(&mut self, badge: usize) -> bool;
+
+    /// The channel `client`, which was in place `place`, ended: its client is gone, or
+    /// broke its rules.
+    fn ended(&mut self, place: usize, client: ClientChannel<'b>);
 }
 
 /// For a server whose clients open none.
 pub struct NoChannels;
 
-impl Channels<'_> for NoChannels {
-    fn accept(&mut self, _: usize) -> Option<ClientChannel<'static>> {
-        None
+impl Channels<'static> for NoChannels {
+    fn clients(&mut self) -> &mut [Option<ClientChannel<'static>>] {
+        &mut []
     }
 
-    fn ended(&mut self, _: ClientChannel<'_>) {}
+    fn accept(&mut self, _: usize) -> bool {
+        false
+    }
+
+    fn ended(&mut self, _: usize, _: ClientChannel<'static>) {}
+}
+
+/// For a server with one client whose channel is there from the start, and no others.
+pub struct OneChannel<'b>(pub Option<ClientChannel<'b>>);
+
+impl<'b> Channels<'b> for OneChannel<'b> {
+    fn clients(&mut self) -> &mut [Option<ClientChannel<'b>>] {
+        core::slice::from_mut(&mut self.0)
+    }
+
+    fn accept(&mut self, _: usize) -> bool {
+        false
+    }
+
+    fn ended(&mut self, _: usize, _: ClientChannel<'b>) {}
 }
 
 /// What a server does between receives.
@@ -147,25 +170,20 @@ impl Listener {
     /// least `MAX_MESSAGE_LENGTH` words, and at most half of what a client's
     /// ring holds.
     ///
-    /// `clients` has a place for each channel. `channels` provides those that
-    /// clients open, while there is a place, and takes back those that end.
-    /// The notification that any there from the start signal has to be bound
-    /// to this thread.
+    /// `channels` has the channels of clients, and provides those they open.
     pub fn run<'b>(
         &self,
-        clients: &mut [Option<ClientChannel<'b>>],
         channels: &mut impl Channels<'b>,
         answer: &mut [u64],
         serve: impl FnMut(&Request<'_>, Answer<'_>) -> Answered,
     ) -> Error {
-        self.run_timed(clients, channels, answer, &mut Calls(serve))
+        self.run_timed(channels, answer, &mut Calls(serve))
     }
 
     /// The same for a server with a timer: `serve` also hears when that signals.
     /// It has to signal the notification bound to this thread.
     pub fn run_timed<'b>(
         &self,
-        clients: &mut [Option<ClientChannel<'b>>],
         channels: &mut impl Channels<'b>,
         answer: &mut [u64],
         serve: &mut impl Serve,
@@ -184,9 +202,10 @@ impl Listener {
         let mut reply_object = self.reply;
         loop {
             let len = answer.size();
-            let is_idle = clients.iter_mut().flatten().fold(true, |idle, client| {
-                client.channel.prepare_to_sleep(len) && idle
-            });
+            let mut is_idle = true;
+            for client in channels.clients().iter_mut().flatten() {
+                is_idle &= client.channel.prepare_to_sleep(len);
+            }
             let received = match (is_idle, waiting.take()) {
                 (true, Some(reply)) => {
                     self.reply_and_receive(reply, reply_object, answer, &mut words)
@@ -198,13 +217,13 @@ impl Listener {
                     if let Some(reply) = reply {
                         self.reply(reply, reply_object, answer);
                     }
-                    for client in clients.iter_mut() {
-                        self.serve_channel(client, channels, answer, serve);
+                    for place in 0..channels.clients().len() {
+                        self.serve_channel(place, channels, answer, serve);
                     }
                     endpoint::nb_recv(self.endpoint, reply_object, as_kernel_words(&mut words))
                 }
             };
-            for client in clients.iter_mut().flatten() {
+            for client in channels.clients().iter_mut().flatten() {
                 client.channel.woke();
             }
 
@@ -232,13 +251,13 @@ impl Listener {
                         arrived,
                         reply: reply_object,
                     };
-                    waiting = self.serve_call(call, clients, channels, answer, serve);
+                    waiting = self.serve_call(call, channels, answer, serve);
                     if waiting.is_none() {
                         reply_object = serve.next_reply();
                     }
                 }
                 recv_source::NOTIFICATION => {
-                    for client in clients.iter_mut().flatten() {
+                    for client in channels.clients().iter_mut().flatten() {
                         if message.badge & client.hang_up != 0 {
                             client.channel.hang_up();
                         }
@@ -252,23 +271,23 @@ impl Listener {
         }
     }
 
-    /// Serve the next call in a client's ring, if there is room to answer it.
-    /// A client that is done with leaves its place.
+    /// Serve the next call in the ring of the client in place `place`, if there is one
+    /// and room to answer it. A client that is done with leaves its place.
     fn serve_channel<'b>(
         &self,
-        place: &mut Option<ClientChannel<'b>>,
+        place: usize,
         channels: &mut impl Channels<'b>,
         answer: &mut Memory<'_>,
         serve: &mut impl Serve,
     ) -> Served {
-        let Some(client) = place else {
+        let Some(client) = &mut channels.clients()[place] else {
             return Served::Nothing;
         };
         let served = self.serve_next(client, answer, serve);
         if served == Served::Ended
-            && let Some(client) = place.take()
+            && let Some(client) = channels.clients()[place].take()
         {
-            channels.ended(client);
+            channels.ended(place, client);
         }
         served
     }
@@ -341,38 +360,35 @@ impl Listener {
     fn serve_call<'b>(
         &self,
         call: Call<'_>,
-        clients: &mut [Option<ClientChannel<'b>>],
         channels: &mut impl Channels<'b>,
         answer: &mut Memory<'_>,
         serve: &mut impl Serve,
     ) -> Option<ToReply> {
         // What the client sent through its channel comes first, but no more
         // than was there: it may go on sending.
-        let mut badges = clients.iter().map(|place| place.as_ref().map(|c| c.badge));
-        let place = badges.position(|badge| badge == Some(call.badge));
+        let has_badge = |client: &ClientChannel| client.badge == call.badge;
+        let mut places = channels.clients().iter().map(Option::as_ref);
+        let place = places.position(|client| client.is_some_and(has_badge));
         let mut is_drained = true;
         let mut has_channel = false;
         if let Some(place) = place {
-            let client = &mut clients[place];
+            let client = &channels.clients()[place];
             let most = client.as_ref().map_or(0, |c| c.channel.max_messages());
             // Once more, to hear that a client that is gone has no more.
             for _ in 0..=most {
-                if self.serve_channel(client, channels, answer, serve) != Served::Call {
+                if self.serve_channel(place, channels, answer, serve) != Served::Call {
                     break;
                 }
             }
             let len = answer.size();
+            let client = &channels.clients()[place];
             is_drained = client.as_ref().is_none_or(|c| c.channel.has_room(len));
             has_channel = client.is_some();
         }
 
         // A client's first call after it opened a channel says so.
-        if call.label == label::IN_RING
-            && !has_channel
-            && let Some(free) = clients.iter_mut().find(|place| place.is_none())
-        {
-            *free = channels.accept(call.badge);
-            has_channel = free.is_some();
+        if call.label == label::IN_RING && !has_channel {
+            has_channel = channels.accept(call.badge);
         }
 
         Some(match call.label {
@@ -385,7 +401,7 @@ impl Listener {
             }
             label::MESSAGE if !is_drained => ToReply::empty(label::BUSY),
             other => {
-                let mut client = place.and_then(|place| clients[place].as_mut());
+                let mut client = place.and_then(|place| channels.clients()[place].as_mut());
                 let incoming = Incoming {
                     words: call.words,
                     received: call.arrived.received(),
@@ -486,7 +502,6 @@ impl Listener {
             objects: objects.as_deref(),
         });
         let answered = serve.call(&request, answer);
-        drop(request);
 
         if let Some(objects) = objects {
             for (number, badge) in memory.gives.numbered() {

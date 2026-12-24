@@ -48,6 +48,7 @@ pub enum Mode {
     OpenAndCrash,
     KeepChannels,
     OpenAndExit,
+    OpenAndStay,
     TellExports,
 }
 
@@ -79,6 +80,7 @@ pub fn peer_bootstrap(mode: Mode, data_pages: usize) -> ([u8; 256], usize) {
         Mode::OpenAndCrash => m.set_open_and_crash(()),
         Mode::KeepChannels => m.set_keep_channels(()),
         Mode::OpenAndExit => m.set_open_and_exit(()),
+        Mode::OpenAndStay => m.set_open_and_stay(()),
         Mode::TellExports => m.set_tell_exports(()),
     }
     let mut channel = bootstrap.init_channel();

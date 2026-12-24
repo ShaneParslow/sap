@@ -10,8 +10,7 @@ test = false
 bench = false
 
 [dependencies]
-# No heap: the log service doesn't allocate.
-sap-rt = { path = "../../lib/rt", default-features = false }
+sap-rt = { path = "../../lib/rt" }
 sap-process = { path = "../../lib/process" }
 capnp = { version = "0.27.2", default-features = false }
 sap-interfaces = { path = "../../lib/interfaces" }

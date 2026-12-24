@@ -94,7 +94,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
         window: Window::NONE,
     };
     let mut answer = [0; MAX_MESSAGE_LENGTH];
-    let error = listener.run(&mut [], &mut NoChannels, &mut answer, |request, answer| {
+    let error = listener.run(&mut NoChannels, &mut answer, |request, answer| {
         launcher::serve(&mut service, request, answer)
     });
     panic!("launcher: receive: {error:?}");

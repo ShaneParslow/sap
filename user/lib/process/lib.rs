@@ -85,6 +85,12 @@ pub mod parent {
     /// the bit of the server's notification that says that the client is
     /// gone. All the server's channels signal the same notification.
     pub const ACCEPT_CHANNEL: usize = 0x103;
+    /// A call by the server, after that, for what it receives the client's calls
+    /// into: word 0 is the channel's number. The reply's label is 0, and with it come
+    /// `channel::BUFFER_PAGES` frames, which nobody else has, or its label is
+    /// `NO_CHANNEL`. They are the client's to pay for, as all of the channel is, and
+    /// there until this end is closed.
+    pub const TAKE_BUFFER: usize = 0x108;
     pub const NO_CHANNEL: usize = 1;
     /// A call that says that the process doesn't use its end of a channel
     /// any more, once nothing of it is mapped: word 0 is its number. The
@@ -156,6 +162,10 @@ pub mod channel {
     pub const TAKE_FROM: usize = NOTIFICATION + 2;
     pub const PUT_INTO: usize = NOTIFICATION + 3;
     pub const CAPABILITIES: usize = NOTIFICATION + 4;
+
+    /// The pages a server receives a client's calls into (`parent::TAKE_BUFFER`): as
+    /// long as its longest call.
+    pub const BUFFER_PAGES: usize = 2;
 }
 
 /// `Startup::flags`.

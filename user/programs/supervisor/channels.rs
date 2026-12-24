@@ -42,21 +42,31 @@ use crate::exports::Server;
 use crate::objects::{drop_slot, make_room, new_badged, slot};
 use crate::supervisor::{Answer, CLIENT_RIGHTS, Supervisor};
 
-/// log2 of the memory of one: its pages, two CNodes and a notification. More than a
-/// tenth is left, for what the supervisor writes down (`RECORD`).
+/// log2 of the memory of one: its pages, two CNodes, a notification, and as much as the
+/// supervisor writes down about it (`RECORD`).
 pub const CHUNK_BITS: u8 = 16;
 
 /// How many bytes the supervisor writes down about a channel, at most: its entry,
 /// with two names of up to a thousand bytes, and its slots.
-const RECORD: usize = 4096;
+const RECORD: usize = 4000;
+
+/// The memory for the objects of one is what is left.
+const _: () = {
+    const CNODE: usize = 64 << SLOT_BITS;
+    const NOTIFICATION: usize = 64;
+    let objects = PAGES * 4096 + 2 * CNODE + NOTIFICATION;
+    assert!(objects + RECORD <= 1 << CHUNK_BITS);
+};
 
 /// What the supervisor keeps of a channel, as places among `Channel::slots`:
 /// the pages of the client's ring to the server, then of the server's to the
-/// client; the client's notification; the CNodes that capabilities to the
-/// client and to the server travel through; and the signals that tell each
-/// that the other is gone.
+/// client, then what the server receives into; the client's notification; the
+/// CNodes that capabilities to the client and to the server travel through; and
+/// the signals that tell each that the other is gone.
 const FRAMES: usize = 0;
-const NOTIFICATION: usize = 2 * channel::RING_PAGES;
+const BUFFER: usize = 2 * channel::RING_PAGES;
+const PAGES: usize = BUFFER + channel::BUFFER_PAGES;
+const NOTIFICATION: usize = PAGES;
 const TO_CLIENT: usize = NOTIFICATION + 1;
 const TO_SERVER: usize = NOTIFICATION + 2;
 const CLIENT_HANG_UP: usize = NOTIFICATION + 3;
@@ -185,7 +195,7 @@ fn make_objects(
     let make = |object_type, size_bits, place, count| {
         untyped::retype(chunk, object_type, size_bits, slot(first + place), count)
     };
-    make(object::FRAME_4K, 0, FRAMES, 2 * channel::RING_PAGES)?;
+    make(object::FRAME_4K, 0, FRAMES, PAGES)?;
     make(object::CNODE, SLOT_BITS, TO_CLIENT, 2)?;
     make(object::NOTIFICATION, 0, NOTIFICATION, 1)?;
 
@@ -335,6 +345,23 @@ impl Supervisor {
         channel.accepted = true;
         let words = vec![channel.id, channel.hang_up];
         self.give_end(opened, Side::Server, words)
+    }
+
+    /// Answer instance `index`'s `parent::TAKE_BUFFER`: what it receives into on channel
+    /// `id`, which it accepted.
+    pub fn take_buffer(&mut self, index: usize, id: usize) -> Answer {
+        let asker = &self.instance(index).name;
+        let mut channels = self.channels.iter();
+        let accepted = channels.find(|channel| {
+            channel.id == id && channel.server == *asker && channel.accepted && channel.server_open
+        });
+        let Some(channel) = accepted else {
+            return refused();
+        };
+
+        let frames = channel.slots + BUFFER;
+        let frames = frames..frames + channel::BUFFER_PAGES;
+        Answer::Reply(0, vec![], frames.map(Give::copy).collect())
     }
 
     /// The answer that gives `side` its end of channel `index`. If it can't be

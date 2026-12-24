@@ -11,13 +11,14 @@ use sap_interfaces::calls_capnp::calls::{
 };
 use sap_interfaces::rpc::calls::{self, Server};
 use sap_interfaces::rpc::log;
-use sap_process::{channel as channel_end, parent, process_slot};
+use sap_process::{Startup, channel as channel_end, parent, process_slot};
 use sap_rpc::{
-    ClientChannel, Exception, Give, Gives, Listener, MAX_CAPABILITIES, NoChannels, Objects,
+    ClientChannel, Exception, Give, Gives, Listener, MAX_CAPABILITIES, Objects, OneChannel,
     Request, Sent, Stash, Window, label,
 };
-use sap_rt::channels::{Acceptor, Place, Room};
-use sap_rt::slots::slot;
+use sap_rt::channels::{Acceptor, Room};
+use sap_rt::runtime::{self, Memory, Resources};
+use sap_rt::slots::{self, slot};
 use sap_rt::{endpoint, tcb};
 
 use crate::channels::{LANDING, channel, long_buffers};
@@ -64,16 +65,16 @@ pub fn serve(peer: Peer) {
     let bound = tcb::bind_notification(process_slot::TCB, peer.notification);
     bound.expect("peer: bind the notification");
     let [buffer, answer] = long_buffers();
-    let mut clients = [Some(ClientChannel {
+    let mut client = OneChannel(Some(ClientChannel {
         badge: calls_capnp::BADGE as usize,
         channel: channel(peer, &mut buffer[..CALL_WORDS]),
         object: Some(calls_capnp::BADGE as usize),
         objects: Objects::none(),
         hang_up: signal::HANG_UP,
-    })];
+    }));
 
     let answer = &mut answer[..ANSWER_WORDS];
-    listener.run(&mut clients, &mut NoChannels, answer, |request, answer| {
+    listener.run(&mut client, answer, |request, answer| {
         // Whoever asked it to stop has its answer.
         if service.stopped {
             sap_rt::exit(0);
@@ -82,44 +83,44 @@ pub fn serve(peer: Peer) {
     });
 }
 
-/// As a component, for clients that open channels, `PLACES` of them at once.
-pub fn serve_opened(peer: Peer) {
-    const PLACES: usize = 2;
+/// As a component, for clients that open channels.
+pub fn serve_opened(peer: Peer, startup: &'static Startup) {
+    /// Where the heap grows.
+    const HEAP: core::ops::Range<usize> = 0x08_0000_0000..0x08_4000_0000;
     /// How many objects each client uses at once.
     const OBJECTS: usize = 4;
-    let kept = peer.free;
-    let reply = reply_object(kept + 1);
-    let window = Window {
-        space: process_slot::CNODE,
-        first: reply + 1,
-        count: MAX_CAPABILITIES,
-    };
-    let outgoing = window.first + window.count;
-    let adopted = outgoing + MAX_CAPABILITIES;
-    let channels = adopted + Place::slots(PLACES, OBJECTS);
+
+    let free = startup.free;
+    runtime::start(Resources {
+        cnode_radix: startup.cnode_radix,
+        slots: free.start..free.end,
+        memory: Memory::Account(process_slot::ACCOUNT),
+        vspace: process_slot::VSPACE,
+        heap: HEAP,
+    });
+    let slots = |count| slots::alloc_range(count).expect("peer: slots");
+    let kept = slots(1);
     let listener = Listener {
         endpoint: peer.endpoint,
-        reply,
+        // It takes two.
+        reply: reply_object(slots(2)),
         space: process_slot::CNODE,
-        outgoing,
-        window,
+        outgoing: slots(MAX_CAPABILITIES),
+        window: Window {
+            space: process_slot::CNODE,
+            first: slots(MAX_CAPABILITIES),
+            count: MAX_CAPABILITIES,
+        },
     };
     let mut service = Service {
         kept,
         stopped: false,
     };
 
-    let room = Room::new(channels, CHANNELS, PLACES).expect("peer: room for channels");
-    let [buffer, answer] = long_buffers();
-    let (buffers, _) = buffer.as_chunks_mut::<CALL_WORDS>();
-    let buffers = buffers.first_chunk_mut::<PLACES>().expect("one each");
-    let mut objects = [[None; OBJECTS]; PLACES];
-    let places = Place::each(buffers, &mut objects, adopted);
-    let mut acceptor = Acceptor::new(&room, places);
-    let mut clients = [const { None }; PLACES];
-
+    let mut channels = Acceptor::new(CHANNELS, OBJECTS);
+    let [_, answer] = long_buffers();
     let answer = &mut answer[..ANSWER_WORDS];
-    listener.run(&mut clients, &mut acceptor, answer, |request, answer| {
+    listener.run(&mut channels, answer, |request, answer| {
         // Whoever asked it to stop has its answer. It fails, to be restarted.
         if service.stopped {
             sap_rt::exit(1);
@@ -163,6 +164,28 @@ pub fn open_and_exit(peer: Peer) {
     let mut buffer = [0; 8];
     let opened = room.open(0, peer.endpoint, &mut buffer);
     sap_rt::exit(opened.is_err() as usize)
+}
+
+/// Open a channel to the server `peer.endpoint` calls, one of `Calls`, and call it on
+/// that. Then call the next import with the sum it answered, which is 5, and stay there.
+pub fn open_and_stay(peer: Peer) {
+    let room = Room::new(peer.free, CHANNELS, 1).expect("peer: room for a channel");
+    let [buffer, words] = long_buffers();
+    let Ok(opened) = room.open(0, peer.endpoint, buffer) else {
+        sap_rt::exit(1);
+    };
+    let mut connection = opened.connect(Window::NONE, Stash::none());
+    let object = connection.adopt(Give::copy(peer.endpoint), words);
+    let object = object.expect("peer: its capability to the server");
+
+    let mut server = calls::Client(connection.object(&object));
+    let added = server.add(words, |mut params, _| {
+        params.set_a(2);
+        params.set_b(3);
+    });
+    let added = added.expect("peer: add");
+    let sum = added.get().expect("peer: its results").get_sum();
+    let _ = endpoint::call(peer.endpoint + 1, sum as usize, &[], &[], &mut []);
 }
 
 /// Open a channel to the log, write a line and wait, so that the log knows
