@@ -37,14 +37,14 @@ use components::bridge_capnp::bridge_bootstrap;
 use sap_interfaces::rpc::{devices, serial_port};
 use sap_line::{Decoder, Frame, Session};
 use sap_process::process_slot;
-use sap_remote::Connection;
+use sap_remote::{Capability, Connection, Event};
 use sap_rpc::{CALL_WORDS, Error, Object, Window};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::runtime::{self, Memory, Resources};
 use sap_rt::slots::OwnedSlot;
 use sap_rt::{print, println, startup};
 
-use calls::Machine;
+use calls::{Held, Machine};
 
 /// The longest message the other machine may send, in words: more than any call within
 /// sap takes, and little beside this program's memory.
@@ -155,7 +155,8 @@ fn send(port: &mut serial_port::Client<Object>, bytes: &[u8]) {
 /// Who is at the other end: a connection on the line, and in it one of RPC.
 struct Client {
     session: Session,
-    connection: Connection<Machine>,
+    connection: Connection<Rc<Held>>,
+    machine: Machine,
 }
 
 impl Client {
@@ -165,7 +166,8 @@ impl Client {
         let first = machine.first(object);
         Some(Client {
             session,
-            connection: Connection::new(machine.clone(), first, LONGEST),
+            connection: Connection::new(first, LONGEST),
+            machine: machine.clone(),
         })
     }
 
@@ -186,6 +188,7 @@ impl Client {
         };
 
         let received = self.connection.receive(&bytes);
+        self.answer_calls();
         let mut answer = self.session.send(&self.connection.take_output());
         match &received {
             Ok(()) | Err(sap_remote::Error::Ended) => {}
@@ -195,5 +198,27 @@ impl Client {
             answer.extend(self.session.end());
         }
         (answer, received.is_err())
+    }
+
+    /// Do the calls that came, one after the other.
+    fn answer_calls(&mut self) {
+        while let Some(event) = self.connection.next_event() {
+            let Event::Called {
+                id,
+                object,
+                method,
+                params,
+            } = event
+            else {
+                unreachable!("this end asks nothing");
+            };
+            for (_, capability) in &params.capabilities {
+                if let Capability::Theirs(import) = capability {
+                    self.connection.release(*import);
+                }
+            }
+            let result = self.machine.call(&object, method, params);
+            self.connection.answer(id, result);
+        }
     }
 }

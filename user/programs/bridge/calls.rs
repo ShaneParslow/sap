@@ -15,7 +15,7 @@ use core::cell::RefCell;
 use capnp::any_pointer;
 use sap_message::Method;
 use sap_process::process_slot;
-use sap_remote::{Objects, Value};
+use sap_remote::{Capability, Value};
 use sap_rpc::{
     CALL_WORDS, CAPABILITY_WORDS, Caller, Error, Exception, Give, Import, Kind, MAX_CAPABILITIES,
     Object, Sent, Window, place_opaque,
@@ -34,6 +34,9 @@ const WORDS: usize = if MAX_CALL > MAX_ANSWER {
 } else {
     MAX_ANSWER
 };
+
+/// Params or results: a struct, and the objects in it, each with the word it goes in.
+type Struct = (Vec<u64>, Vec<(usize, Rc<Held>)>);
 
 /// This machine, as the other calls it. Its objects are what this program holds for it.
 #[derive(Clone)]
@@ -157,7 +160,7 @@ impl Ways {
         &mut self,
         object: &Held,
         method: Method,
-        params: &Value<Rc<Held>>,
+        params: &Struct,
     ) -> (Result<Vec<u64>, Exception>, Vec<(usize, Arrived)>) {
         let mut arrived = Vec::new();
         let results = match (self.number(object), &object.capability) {
@@ -174,12 +177,13 @@ impl Ways {
         &mut self,
         object: &Import,
         method: Method,
-        params: &Value<Rc<Held>>,
+        params: &Struct,
         arrived: &mut Vec<(usize, Arrived)>,
     ) -> Result<Vec<u64>, Exception> {
         check_length(params, MAX_CALL)?;
-        let mut gives = Vec::with_capacity(params.capabilities.len());
-        for (word, held) in &params.capabilities {
+        let (params, capabilities) = params;
+        let mut gives = Vec::with_capacity(capabilities.len());
+        for (word, held) in capabilities {
             let sent = match (self.number(held), &held.capability) {
                 (Some(import), _) => Sent::from(import),
                 (None, Some(capability)) => Give::copy(capability.number()).into(),
@@ -191,7 +195,7 @@ impl Ways {
         let words = &mut self.words;
         let called = self.channel.with(|connection| {
             let mut object = connection.object(object);
-            call(&mut object, method, words, &params.words, gives, arrived)
+            call(&mut object, method, words, params, gives, arrived)
         });
         let results = called.ok_or_else(gone)?;
         if let Err(Failed::Call(error)) = &results
@@ -206,14 +210,15 @@ impl Ways {
         &mut self,
         object: &OwnedSlot,
         method: Method,
-        params: &Value<Rc<Held>>,
+        params: &Struct,
         arrived: &mut Vec<(usize, Arrived)>,
     ) -> Result<Vec<u64>, Exception> {
         check_length(params, MAX_MESSAGE_LENGTH)?;
+        let (params, capabilities) = params;
         // Capabilities made for the ones that have only numbers, until the call is done.
         let mut made = Vec::new();
-        let mut gives = Vec::with_capacity(params.capabilities.len());
-        for (word, held) in &params.capabilities {
+        let mut gives = Vec::with_capacity(capabilities.len());
+        for (word, held) in capabilities {
             let slot = match &held.capability {
                 Some(capability) => capability.number(),
                 None => {
@@ -229,7 +234,7 @@ impl Ways {
             window: self.window,
         };
         let words = &mut self.words[..MAX_MESSAGE_LENGTH];
-        let results = call(&mut object, method, words, &params.words, gives, arrived);
+        let results = call(&mut object, method, words, params, gives, arrived);
         results.map_err(Exception::from)
     }
 
@@ -246,20 +251,32 @@ impl Ways {
     }
 }
 
-impl Objects for Machine {
-    type Object = Rc<Held>;
-
-    fn call(
-        &mut self,
+impl Machine {
+    /// Call `method` of `object` with `params`: the results.
+    pub fn call(
+        &self,
         object: &Rc<Held>,
         method: Method,
-        params: &Value<Rc<Held>>,
+        params: Value<Rc<Held>>,
     ) -> Result<Value<Rc<Held>>, Exception> {
-        let (results, arrived) = self.0.borrow_mut().call(object, method, params);
+        let mut capabilities = Vec::with_capacity(params.capabilities.len());
+        for (word, capability) in params.capabilities {
+            match capability {
+                Capability::Ours(held) => capabilities.push((word, held)),
+                // TODO: capabilities of the bridge's that stand for them.
+                Capability::Theirs(_) => {
+                    let reason = "sap can't call objects of the other machine's yet";
+                    return Err(Exception::failed(reason));
+                }
+            }
+        }
+
+        let params = (params.words, capabilities);
+        let (results, arrived) = self.0.borrow_mut().call(object, method, &params);
         // Held before anything else, so that they are given back if there are no results.
         let arrived = arrived.into_iter();
         let capabilities = arrived
-            .map(|(word, arrived)| (word, self.hold(arrived)))
+            .map(|(word, arrived)| (word, Capability::Ours(self.hold(arrived))))
             .collect();
         Ok(Value {
             words: results?,
@@ -292,9 +309,10 @@ fn gone() -> Exception {
 }
 
 /// Whether a call with `params` fits a message of `longest` words.
-fn check_length(params: &Value<Rc<Held>>, longest: usize) -> Result<(), Exception> {
-    let count = params.capabilities.len();
-    let length = CALL_WORDS + params.words.len() + 1 + count * CAPABILITY_WORDS;
+fn check_length(params: &Struct, longest: usize) -> Result<(), Exception> {
+    let (words, capabilities) = params;
+    let count = capabilities.len();
+    let length = CALL_WORDS + words.len() + 1 + count * CAPABILITY_WORDS;
     match length <= longest && count <= MAX_CAPABILITIES {
         true => Ok(()),
         false => Err(Exception::failed("params longer than the object takes")),
