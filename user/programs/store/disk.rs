@@ -4,16 +4,14 @@
 //! If the driver is started again, calls on the channel fail, and what the store was
 //! doing starts over, with a new channel.
 
-use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::ptr::NonNull;
 
 use sap_interfaces::rpc::{block_device, devices};
 use sap_ring::{as_bytes, as_bytes_mut};
-use sap_rpc::{Connection, Error, Give, Import, Object, Stash, Window};
-use sap_rt::channels::{MAX_ANSWER, Room};
-use sap_rt::slots::{self, OwnedSlot};
+use sap_rpc::{Connection, Error, Give, Import, Object, Window};
+use sap_rt::channels::{MAX_ANSWER, ToServer};
+use sap_rt::slots::OwnedSlot;
 use sap_volume::{BLOCK_WORDS, Block, DiskError};
 
 /// Where the channel is mapped: addresses nothing else here uses.
@@ -92,24 +90,19 @@ impl Device {
 /// the first time something fails: the driver may have been started again, and a
 /// new channel is to that one.
 pub struct Channel {
-    /// Both are there for as long as the program runs.
-    room: &'static Room,
-    buffer: NonNull<[u64]>,
-    /// The connection over it, which has the only reference to `buffer`, and the
-    /// disk on it.
-    opened: Option<(Connection<'static>, Import)>,
+    driver: ToServer,
+    /// The disk on it, if it is open.
+    disk: Option<Import>,
     /// For the messages of a call.
     words: Vec<u64>,
 }
 
 impl Channel {
     pub fn new() -> Self {
-        let first = slots::alloc_range(Room::slots(1)).expect("store: slots");
-        let room = Room::new(first, CHANNEL, 1).expect("store: room for a channel");
+        let driver = ToServer::new(CHANNEL, Window::NONE);
         Channel {
-            room: Box::leak(Box::new(room)),
-            buffer: NonNull::from(Box::leak(vec![0; WORDS].into_boxed_slice())),
-            opened: None,
+            driver: driver.expect("store: room for a channel"),
+            disk: None,
             words: vec![0; WORDS],
         }
     }
@@ -118,19 +111,23 @@ impl Channel {
     pub fn with<R>(
         &mut self,
         device: &Device,
-        run: impl FnOnce(&mut Disk<'_>) -> Result<R, sap_volume::Error>,
+        run: impl FnOnce(&mut Disk<'_, '_>) -> Result<R, sap_volume::Error>,
     ) -> Result<R, sap_volume::Error> {
-        if self.opened.is_none() {
+        if self.disk.is_none() {
             self.open(device.capability.number())
                 .map_err(|_| sap_volume::Error::Disk)?;
         }
-        let (connection, object) = self.opened.as_mut().ok_or(sap_volume::Error::Disk)?;
-        let done = run(&mut Disk {
-            device,
-            connection,
-            object,
-            words: &mut self.words,
+        let object = self.disk.as_ref().ok_or(sap_volume::Error::Disk)?;
+        let words = &mut self.words;
+        let done = self.driver.with(|connection| {
+            run(&mut Disk {
+                device,
+                connection,
+                object,
+                words,
+            })
         });
+        let done = done.ok_or(sap_volume::Error::Disk)?;
         if done.is_err() {
             self.close();
         }
@@ -140,33 +137,32 @@ impl Channel {
     /// Open it, to the disk whose capability is in slot `disk`.
     fn open(&mut self, disk: usize) -> Result<(), Error> {
         self.close();
-        // SAFETY: memory that is there for good, and the last reference made here
-        // went with the connection that had it.
-        let buffer = unsafe { self.buffer.as_mut() };
-        let opened = self.room.open(0, disk, buffer);
-        let opened = opened.map_err(|_| Error::Closed)?;
-        let mut connection = opened.connect(Window::NONE, Stash::none());
-        let object = connection.adopt(Give::copy(disk), &mut self.words)?;
-        self.opened = Some((connection, object));
+        self.driver.open(disk).map_err(|_| Error::Closed)?;
+        let words = &mut self.words;
+        let adopted = self
+            .driver
+            .with(|connection| connection.adopt(Give::copy(disk), words));
+        self.disk = Some(adopted.ok_or(Error::Closed)??);
         Ok(())
     }
 
     /// Give the channel back.
     pub fn close(&mut self) {
-        self.opened = None;
+        self.disk = None;
+        self.driver.close();
     }
 }
 
 /// A disk with a channel to its driver.
-pub struct Disk<'a> {
+pub struct Disk<'a, 'c> {
     device: &'a Device,
-    connection: &'a mut Connection<'static>,
+    connection: &'a mut Connection<'c>,
     /// The disk, on the connection.
     object: &'a Import,
     words: &'a mut [u64],
 }
 
-impl Disk<'_> {
+impl Disk<'_, '_> {
     /// The parts that a volume's block at `place` is read or written in: the bytes
     /// of each, and the number of its first block on the device.
     fn parts(&self, place: u64) -> impl Iterator<Item = (core::ops::Range<usize>, u64)> + use<> {
@@ -184,7 +180,7 @@ impl Disk<'_> {
     }
 }
 
-impl sap_volume::Disk for Disk<'_> {
+impl sap_volume::Disk for Disk<'_, '_> {
     fn count(&self) -> u64 {
         self.device.count
     }

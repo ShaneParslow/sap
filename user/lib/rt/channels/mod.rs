@@ -11,9 +11,13 @@
 
 #[cfg(feature = "heap")]
 mod acceptor;
+#[cfg(feature = "heap")]
+mod to_server;
 
 #[cfg(feature = "heap")]
 pub use acceptor::{Acceptor, Ends, MAX_CALL, Taken};
+#[cfg(feature = "heap")]
+pub use to_server::ToServer;
 
 use sap_channel::{Capabilities, Channel, End, MAX_CAPABILITIES, Release, signal};
 use sap_process::channel::{

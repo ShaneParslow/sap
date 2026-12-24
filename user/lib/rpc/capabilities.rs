@@ -130,6 +130,15 @@ impl Field<'_> {
         self.received.get(place)
     }
 
+    /// In results, the object it is, if it came as a number of the connection's
+    /// (`Capabilities::import`).
+    pub fn import(&self) -> Option<Import> {
+        match self.descriptor.which() {
+            Ok(cap_descriptor::SenderHosted(number)) => Some(Import(number)),
+            _ => None,
+        }
+    }
+
     /// The badge of the object it is to, one of the server's that got the call,
     /// whether a capability arrived or a number of the connection's. None if it
     /// is anything else, or was revoked.
@@ -187,10 +196,7 @@ impl<'a> Capabilities<'a> {
         of: impl IntoInternalStructReader<'s>,
         field: usize,
     ) -> Option<Import> {
-        match self.field(of, field)?.descriptor.which() {
-            Ok(cap_descriptor::SenderHosted(number)) => Some(Import(number)),
-            _ => None,
-        }
+        self.field(of, field)?.import()
     }
 
     /// The number the caller passed in pointer field `field` of `of`, whatever

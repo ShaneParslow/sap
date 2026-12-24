@@ -106,6 +106,7 @@ fn serial_port(devices: usize) -> Result<OwnedSlot, Error> {
 fn carry(port: &OwnedSlot, object: &Rc<OwnedSlot>) -> ! {
     let mut port = serial_port::Client(Object::new(port.number()));
     let mut decoder = Decoder::new();
+    let machine = Machine::new();
     let mut current: Option<Client> = None;
     loop {
         let mut words = [0; MAX_MESSAGE_LENGTH];
@@ -119,7 +120,7 @@ fn carry(port: &OwnedSlot, object: &Rc<OwnedSlot>) -> ! {
             // TODO: have the port tell when the line is closed: whoever goes without a
             // goodbye has their capabilities held here until the next one comes.
             if !current.as_ref().is_some_and(|client| client.has(&frame)) {
-                match Client::accept(&frame, object) {
+                match Client::accept(&frame, &machine, object) {
                     Some(client) => current = Some(client),
                     None => {
                         send(&mut port, &Session::refuse(&frame));
@@ -159,10 +160,12 @@ struct Client {
 
 impl Client {
     /// The one whose connection `frame` opens, if it opens one, given `object`.
-    fn accept(frame: &Frame, object: &Rc<OwnedSlot>) -> Option<Self> {
+    fn accept(frame: &Frame, machine: &Machine, object: &Rc<OwnedSlot>) -> Option<Self> {
+        let session = Session::accept(frame)?;
+        let first = machine.first(object);
         Some(Client {
-            session: Session::accept(frame)?,
-            connection: Connection::new(Machine::new(), object.clone(), LONGEST),
+            session,
+            connection: Connection::new(machine.clone(), first, LONGEST),
         })
     }
 
