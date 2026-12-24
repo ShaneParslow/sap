@@ -30,6 +30,7 @@ mod resolver;
 mod rt;
 mod slots;
 mod store;
+mod threads;
 mod timers;
 
 /// Generated from the component schemas of `check` and programs it starts
@@ -86,6 +87,7 @@ use sap_rt::sys::Error;
 use sap_rt::{account, println, startup};
 use slots::check_slots;
 use store::{check_saved, check_store, start_store};
+use threads::check_threads;
 use timers::check_timers;
 
 /// What the checks work with: the startup record, the bootstrap message,
@@ -259,6 +261,7 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
 /// Check the runtime, processes, channels and calls, and what the supervisor does.
 fn check_runtime(info: &Env) {
     check_slots(info);
+    check_threads();
     check_timers(info);
     check_process(info);
     check_word_echo(info);

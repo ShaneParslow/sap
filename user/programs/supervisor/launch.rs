@@ -109,6 +109,9 @@ impl Supervisor {
         // way, and the clients' capabilities from the supervisor's slots.
         self.held.retain(|(_, cap)| !imports.moved.contains(cap));
         imports.drop_clients();
+        if let Err(error) = &started {
+            println!("{} couldn't be loaded: {error:?}", instance.name);
+        }
         if started.is_err() || kept.is_err() {
             return Err(StartError::LoadFailed);
         }
