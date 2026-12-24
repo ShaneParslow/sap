@@ -12,6 +12,7 @@ sap ("sap is for sapabilities") is a capability-based operating system built aro
 - `boot/` — boot requests: what the resolver runs, chosen with `SAP_BOOT=<name>` (a file here, or a program's name; `check` by default).
 - `user/programs/test-kernel/` — the kernel's tests, run in place of `root-task`: `SAP_ROOT=test-kernel cargo run`. `check` tests the runtime and services.
 - `user/lib/volume/` — the format of what the store keeps on a disk. No part of it needs sap: its tests run on the host (`cargo test -p sap-volume --target x86_64-unknown-linux-gnu`).
+- `user/lib/message/`, `user/lib/remote/` — what RPC messages consist of, and the protocol between two machines (standard Cap'n Proto RPC). Tested on the host in the same way; the Linux side, and checks of both against each other, are in `~/src/sap-linux`.
 - `user/programs/devices/` — the device manager: finds devices and starts their drivers (`virtio-block/`, over `user/lib/virtio/`).
 - `tools/qemu.sh` — the machine `cargo run` and `tools/test-run.sh` boot: QEMU's virt board with a disk (`SAP_DISK`, `target/disk.img` by default).
 - `tools/board/` — building and booting on real boards (`d1/`: the MangoPi MQ-Pro over USB).

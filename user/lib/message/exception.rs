@@ -4,6 +4,7 @@
 use core::fmt;
 
 use crate::rpc_capnp::exception::{self, Type};
+use crate::value;
 
 /// The longest reason kept, in bytes; what is longer is cut off.
 const REASON: usize = 80;
@@ -56,7 +57,7 @@ impl Exception {
     }
 
     /// The exception a message holds.
-    pub(crate) fn read(exception: exception::Reader) -> Self {
+    pub fn read(exception: exception::Reader) -> Self {
         let kind = match exception.get_type() {
             Ok(Type::Overloaded) => Kind::Overloaded,
             Ok(Type::Disconnected) => Kind::Disconnected,
@@ -68,7 +69,8 @@ impl Exception {
         Self::new(kind, reason.unwrap_or(""))
     }
 
-    pub(crate) fn write(&self, mut exception: exception::Builder) {
+    /// Write it into a message.
+    pub fn write(&self, mut exception: exception::Builder) {
         exception.set_reason(self.reason());
         exception.set_type(match self.kind {
             Kind::Failed => Type::Failed,
@@ -82,6 +84,12 @@ impl Exception {
 impl fmt::Debug for Exception {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{:?}({:?})", self.kind, self.reason())
+    }
+}
+
+impl From<value::Error> for Exception {
+    fn from(error: value::Error) -> Self {
+        Self::failed(error.reason())
     }
 }
 

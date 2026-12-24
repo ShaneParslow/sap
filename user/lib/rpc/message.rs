@@ -3,21 +3,20 @@
 //! without a segment table, in memory given by whoever writes it.
 
 use core::marker::PhantomData;
-use core::ptr::NonNull;
 
 use capnp::ErrorKind;
-use capnp::message::{Allocator, Builder, Reader, ReaderOptions, ReaderSegments};
+use capnp::message::{Builder, Reader, ReaderSegments};
 use capnp::traits::{IntoInternalStructReader, Owned};
 use sap_channel::Received;
+use sap_message::rpc_capnp::{call, message, message_target, payload, return_};
+use sap_message::value::{self, Place};
+use sap_message::{Exception, Method, Segment, as_bytes, reader_options};
 use sap_sys::endpoint;
 
+use crate::Error;
 use crate::capabilities::{Arrived, Capabilities, Field, Gives, Host, word_of};
 use crate::direct::{as_kernel_words, label};
-use crate::exception::Exception;
 use crate::objects::Hosting;
-use crate::opaque;
-use crate::rpc_capnp::{call, message, message_target, payload, return_};
-use crate::{Error, rpc_capnp};
 
 /// Words a call takes besides its params.
 pub const CALL_WORDS: usize = 13;
@@ -26,52 +25,8 @@ pub const RETURN_WORDS: usize = 8;
 /// Words each capability takes besides its field, and one more for the first.
 pub const CAPABILITY_WORDS: usize = 2;
 
-/// How many times over a message may be read, at most.
-const READS: usize = 64;
-
-/// How to read a message of `words` words from someone who isn't trusted.
-///
-/// Pointers in a message may lead to the same place, so a short message can
-/// describe a huge one: a list of lists, all the same list. What is read, or
-/// measured to be copied, is counted, and no more than `READS` times the
-/// message's own length is.
-pub fn reader_options(words: usize) -> ReaderOptions {
-    let mut options = ReaderOptions::new();
-    options.traversal_limit_in_words(Some(READS * words));
-    options
-}
-
-/// A method of an interface.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Method {
-    /// The interface's id in its schema.
-    pub interface: u64,
-    /// The method's ordinal.
-    pub ordinal: u16,
-}
-
-/// The memory a message is written into, which it must fit: one segment.
-struct Segment<'m> {
-    words: &'m mut [u64],
-}
-
-// SAFETY: the one segment is the memory borrowed, whole words, zeroed, and
-// given out once: a second request panics, as the first leaves nothing.
-unsafe impl Allocator for Segment<'_> {
-    fn allocate_segment(&mut self, minimum_size: u32) -> (NonNull<u8>, u32) {
-        let words = core::mem::take(&mut self.words);
-        assert!(
-            minimum_size as usize <= words.len() && !words.is_empty(),
-            "rpc: a message too long for its memory"
-        );
-        words.fill(0);
-        (NonNull::from(&mut *words).cast(), words.len() as u32)
-    }
-
-    unsafe fn deallocate_segment(&mut self, _: NonNull<u8>, _: u32, _: u32) {
-        // The message stays where it was written.
-    }
-}
+/// Which pointer field of a `Payload` its content is.
+const CONTENT: usize = 0;
 
 /// Write a message into `words` with `write`: its length in words. The
 /// capabilities to send with it are in `gives` afterwards. An answer has its
@@ -83,7 +38,7 @@ fn write(
     write: impl FnOnce(message::Builder<'_>, &mut Gives) -> Result<(), Exception>,
 ) -> Result<usize, Exception> {
     gives.begin(words.as_ptr().addr(), hosting);
-    let mut builder = Builder::new(Segment { words: &mut *words });
+    let mut builder = Builder::new(Segment::new(&mut *words));
     write(builder.init_root(), gives)?;
     let len = builder.get_segments_for_output()[0].len() / size_of::<u64>();
     drop(builder);
@@ -98,6 +53,7 @@ fn write_payload<T: Owned>(
     gives: &mut Gives,
     build: impl FnOnce(T::Builder<'_>, &mut Gives) -> Result<(), Exception>,
 ) -> Result<(), Exception> {
+    gives.begin_content(payload.reborrow_as_reader(), CONTENT);
     let content = payload.reborrow().init_content();
     build(content.init_as::<T::Builder<'_>>(), gives)?;
     gives.describe(&mut payload)
@@ -153,13 +109,6 @@ pub(crate) fn released(words: &[u64]) -> Option<u32> {
         message::Release(release) => Some(release.ok()?.get_id()),
         _ => None,
     }
-}
-
-/// A message's words as bytes, for a channel.
-pub(crate) fn as_bytes(words: &[u64]) -> &[u8] {
-    // SAFETY: any bytes are valid `u8`s, and the slice covers exactly the
-    // words' memory, which it borrows.
-    unsafe { core::slice::from_raw_parts(words.as_ptr().cast(), size_of_val(words)) }
 }
 
 /// The words of a message a channel delivered, which start on a word
@@ -265,7 +214,7 @@ impl<'m> Request<'m> {
     }
 
     /// Copy the value in pointer field `field` of `of`, a struct of the params,
-    /// into `out`, whatever its type (`opaque`): how many words it takes. It has
+    /// into `out`, whatever its type (`sap_message::value`): how many words it takes. It has
     /// to be a struct. For each capability in it, `capability` gets what the field
     /// has, and the word of the value it goes in.
     pub fn opaque<'a>(
@@ -278,7 +227,11 @@ impl<'m> Request<'m> {
         let field = word_of(self.words.as_ptr().addr(), of, field)
             .ok_or_else(|| Exception::failed("a value left out"))?;
         let capabilities = self.capabilities();
-        opaque::copy(self.words, field, out, |index, word| {
+        let place = Place {
+            segment: 0,
+            word: field,
+        };
+        value::copy(&[self.words], place, out, |index, word| {
             capability(capabilities.at(index), word)
         })
     }
@@ -422,6 +375,7 @@ fn begin(message: message::Builder<'_>, question: u32) -> return_::Builder<'_> {
 /// The results of a call. The capabilities in them are deleted with it, so
 /// whoever keeps one moves it out first.
 pub struct Reply<'m, R> {
+    words: &'m [u64],
     reader: Reader<Words<'m>>,
     arrived: Arrived,
     results: PhantomData<R>,
@@ -445,6 +399,7 @@ impl<'m, R: Owned> Reply<'m, R> {
             _ => return Err(Error::Malformed),
         }
         Ok(Reply {
+            words,
             reader,
             arrived,
             results: PhantomData,
@@ -459,12 +414,30 @@ impl<'m, R: Owned> Reply<'m, R> {
             .map_err(|_| Error::Malformed)
     }
 
+    /// Copy them into `out`, whatever their type, as `Request::opaque` does a field.
+    pub fn opaque(
+        &self,
+        out: &mut [u64],
+        mut capability: impl FnMut(Option<Field<'_>>, usize) -> Result<(), Exception>,
+    ) -> Result<usize, Exception> {
+        let field = word_of(self.words.as_ptr().addr(), self.payload()?, CONTENT)
+            .ok_or_else(|| Exception::failed("a value left out"))?;
+        let place = Place {
+            segment: 0,
+            word: field,
+        };
+        let capabilities = self.capabilities();
+        value::copy(&[self.words], place, out, |index, word| {
+            capability(capabilities.at(index), word)
+        })
+    }
+
     /// The capabilities in them.
     pub fn capabilities(&self) -> Capabilities<'_> {
         Capabilities::new(self.payload().ok(), self.arrived.received(), None)
     }
 
-    fn payload(&self) -> Result<rpc_capnp::payload::Reader<'_>, capnp::Error> {
+    fn payload(&self) -> Result<payload::Reader<'_>, capnp::Error> {
         match return_in(&self.reader)?.which()? {
             return_::Results(payload) => payload,
             _ => Err(capnp::Error::from_kind(ErrorKind::Failed)),

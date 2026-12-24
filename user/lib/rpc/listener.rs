@@ -15,6 +15,7 @@
 //! notification, with `signal::TIMER`, and hears of it between calls (`Serve`).
 
 use sap_channel::{Channel, Received, signal};
+use sap_message::as_bytes;
 use sap_process::parent;
 use sap_sys::abi::message::MAX_MESSAGE_LENGTH;
 use sap_sys::abi::syscall::recv_source;
@@ -26,7 +27,7 @@ use crate::Exception;
 use crate::capabilities::{Arrived, Gives, Host, Window};
 use crate::connection::KIND;
 use crate::direct::{TARGET, as_kernel_words, label};
-use crate::message::{Answer, Answered, RETURN_WORDS, Request, as_bytes, as_words, released};
+use crate::message::{Answer, Answered, RETURN_WORDS, Request, as_words, released};
 use crate::objects::{Hosting, INTERFACE, Objects};
 
 /// A server's endpoint, and what serving it takes.

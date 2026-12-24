@@ -8,13 +8,13 @@
 //! gone from here too. One that the server gave in an answer is only a badge,
 //! as nobody has a capability to revoke.
 
+use sap_message::{Exception, Kind};
 use sap_process::parent;
 use sap_sys::abi::rights;
 use sap_sys::cnode::SlotRef;
 
 use crate::capabilities::Sent;
 use crate::connection_capnp::connection as methods;
-use crate::exception::{Exception, Kind};
 use crate::message::{Answer, Answered, Request};
 
 /// The id of the interface `Connection`.

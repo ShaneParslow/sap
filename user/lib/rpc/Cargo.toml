@@ -11,6 +11,7 @@ bench = false
 [dependencies]
 capnp = { version = "0.27.2", default-features = false }
 sap-channel = { path = "../channel" }
+sap-message = { path = "../message" }
 sap-process = { path = "../process" }
 sap-sys = { path = "../sys" }
 

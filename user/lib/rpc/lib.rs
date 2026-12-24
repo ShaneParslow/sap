@@ -11,8 +11,8 @@
 //! - `capabilities` is what a message's capability fields hold: the kernel
 //!   moves the capabilities beside the message, and the message's table says
 //!   which is which.
-//! - `opaque` copies values of a type that the program doesn't know, from one
-//!   message into another.
+//! - Values of a type that the program doesn't know are copied from one message into
+//!   another by `sap_message::value`.
 //! - `direct` carries a call in the kernel's CALL and its answer in the
 //!   REPLY, on a capability to the object: `Object` for the caller, `Listener`
 //!   for the server.
@@ -41,18 +41,10 @@
 mod capabilities;
 mod connection;
 mod direct;
-mod exception;
 mod few;
 mod listener;
 mod message;
 mod objects;
-mod opaque;
-
-/// Generated from `interfaces/system/rpc.capnp`.
-#[allow(clippy::all, dead_code)]
-mod rpc_capnp {
-    include!(concat!(env!("OUT_DIR"), "/rpc_capnp.rs"));
-}
 
 /// Generated from `interfaces/system/connection.capnp`.
 #[allow(clippy::all, dead_code)]
@@ -63,15 +55,14 @@ mod connection_capnp {
 pub use capabilities::{Capabilities, Field, Gives, Sent, Window};
 pub use connection::{Connection, Import, OPEN_CALLS, OnConnection, Question, Stash};
 pub use direct::{Object, label};
-pub use exception::{Exception, Kind};
 pub use listener::{Channels, ClientChannel, Listener, Message, NoChannels, OneChannel, Serve};
-pub use message::reader_options;
 pub use message::{
-    Answer, Answered, CALL_WORDS, CAPABILITY_WORDS, Method, Postponed, RETURN_WORDS, Reply, Request,
+    Answer, Answered, CALL_WORDS, CAPABILITY_WORDS, Postponed, RETURN_WORDS, Reply, Request,
 };
 pub use objects::{Entry, MAX_OBJECTS, Objects};
-pub use opaque::place as place_opaque;
 pub use sap_channel::{Give, MAX_CAPABILITIES};
+pub use sap_message::value::place as place_opaque;
+pub use sap_message::{Exception, Kind, Method, reader_options};
 
 use capnp::traits::Owned;
 

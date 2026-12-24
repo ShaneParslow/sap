@@ -355,10 +355,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "sap-message"
+version = "0.1.0"
+dependencies = [
+ "capnp 0.27.2",
+ "capnpc",
+]
+
+[[package]]
 name = "sap-process"
 version = "0.1.0"
 dependencies = [
  "sap-abi",
+]
+
+[[package]]
+name = "sap-remote"
+version = "0.1.0"
+dependencies = [
+ "capnp 0.27.2",
+ "sap-message",
 ]
 
 [[package]]
@@ -375,6 +391,7 @@ dependencies = [
  "capnp 0.27.2",
  "capnpc",
  "sap-channel",
+ "sap-message",
  "sap-process",
  "sap-sys",
 ]

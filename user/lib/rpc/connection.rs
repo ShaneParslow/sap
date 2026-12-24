@@ -16,13 +16,14 @@ use core::marker::PhantomData;
 
 use capnp::traits::Owned;
 use sap_channel::{Channel, Give, Message, Received};
+use sap_message::{Method, as_bytes};
 use sap_sys::abi::message::MAX_MESSAGE_LENGTH;
 use sap_sys::cnode::SlotRef;
 
 use crate::capabilities::{Arrived, Window};
 use crate::connection_capnp::connection as methods;
 use crate::direct::{self, Object, TARGET, label};
-use crate::message::{self, Method, Reply, as_bytes, as_words};
+use crate::message::{self, Reply, as_words};
 use crate::objects::{ADOPT, CAPABILITY, INTERFACE};
 use crate::{Caller, Error, Gives, Sent, Start};
 

@@ -13,26 +13,17 @@
 use capnp::struct_list;
 use capnp::traits::IntoInternalStructReader;
 use sap_channel::{Give, MAX_CAPABILITIES, Received};
+use sap_message::Exception;
+use sap_message::rpc_capnp::{cap_descriptor, payload};
+use sap_message::value::{self, moved_root, pointers};
 use sap_sys::cnode::SlotRef;
 
 use crate::connection::Import;
-use crate::exception::Exception;
 use crate::few::Few;
 use crate::objects::{Hosting, Objects};
-use crate::opaque;
-use crate::rpc_capnp::{cap_descriptor, payload};
 
 /// The size of a word of a message, in bytes.
 const WORD: usize = size_of::<u64>();
-
-/// The low half of a pointer that is a capability; the high half is its index
-/// in the message's table.
-const CAPABILITY: u64 = 3;
-
-/// The words of `of`'s pointer section, one per pointer field, as bytes.
-fn pointers<'a>(of: impl IntoInternalStructReader<'a>) -> &'a [u8] {
-    capnp::raw::get_list_bytes(capnp::raw::get_struct_pointer_section(of))
-}
 
 /// Slots that capabilities arrive in with the kernel's messages: `count` empty
 /// ones from `first`, of the process's root CNode `space`.
@@ -220,7 +211,7 @@ impl<'a> Capabilities<'a> {
         // A sender with an older version of the struct has no such field.
         let (words, _) = pointers(of).as_chunks::<WORD>();
         let word = u64::from_le_bytes(*words.get(field)?);
-        if word & 0xffff_ffff != CAPABILITY {
+        if word & 0xffff_ffff != value::CAPABILITY {
             return None;
         }
 
@@ -312,6 +303,8 @@ pub struct Gives {
     gives: Few<Give, MAX_CAPABILITIES>,
     /// For an answer: where the server's own objects come from.
     hosting: Option<Hosting>,
+    /// The word of the message that points to the params or results.
+    content: usize,
     /// The value of unknown type in the message, if it has one: the word of its
     /// field, and the first of its own.
     opaque: Option<(usize, usize)>,
@@ -324,6 +317,7 @@ impl Gives {
             fields: Few::new(),
             gives: Few::new(),
             hosting: None,
+            content: 0,
             opaque: None,
         }
     }
@@ -364,6 +358,15 @@ impl Gives {
         self.fields.push((word, sent));
     }
 
+    /// The params or results are what pointer field `field` of `of` leads to.
+    pub(crate) fn begin_content<'a>(
+        &mut self,
+        of: impl IntoInternalStructReader<'a>,
+        field: usize,
+    ) {
+        self.content = word_of(self.start, of, field).expect("rpc: no such field");
+    }
+
     /// Make pointer field `field` of `of`, a struct of the message being written,
     /// the value whose words, as `Request::opaque` gave them, are at address
     /// `value` in the message, with `capabilities`: each with the word of the
@@ -376,8 +379,27 @@ impl Gives {
         value: usize,
         capabilities: impl IntoIterator<Item = (usize, S)>,
     ) {
-        assert!(self.opaque.is_none(), "rpc: a second value of unknown type");
         let field = word_of(self.start, of, field).expect("rpc: no such field");
+        self.set_opaque_word(field, value, capabilities);
+    }
+
+    /// Make the whole params or results such a value.
+    pub fn set_opaque_content<S: Into<Sent>>(
+        &mut self,
+        value: usize,
+        capabilities: impl IntoIterator<Item = (usize, S)>,
+    ) {
+        self.set_opaque_word(self.content, value, capabilities);
+    }
+
+    /// Make word `field` of the message lead to the value at address `value`.
+    fn set_opaque_word<S: Into<Sent>>(
+        &mut self,
+        field: usize,
+        value: usize,
+        capabilities: impl IntoIterator<Item = (usize, S)>,
+    ) {
+        assert!(self.opaque.is_none(), "rpc: a second value of unknown type");
         let start = (value - self.start) / WORD;
         self.opaque = Some((field, start));
         for (word, sent) in capabilities {
@@ -449,10 +471,10 @@ impl Gives {
     /// way to.
     pub(crate) fn write_fields(&self, words: &mut [u64]) {
         for (i, &(field, _)) in self.fields.as_slice().iter().enumerate() {
-            words[field] = (CAPABILITY | (i as u64) << 32).to_le();
+            words[field] = value::capability(i as u32);
         }
         if let Some((field, start)) = self.opaque {
-            words[field] = opaque::moved_root(words[start], start, field);
+            words[field] = moved_root(words[start], start, field);
         }
     }
 }

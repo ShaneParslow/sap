@@ -4,11 +4,12 @@
 //! `MAX_MESSAGE_LENGTH` words; the caller waits meanwhile.
 
 use capnp::traits::Owned;
+use sap_message::Method;
 use sap_sys::cnode::SlotRef;
 use sap_sys::endpoint::{self, Give};
 
 use crate::capabilities::{Arrived, Window};
-use crate::message::{self, Method, Reply};
+use crate::message::{self, Reply};
 use crate::{Caller, Error, Gives};
 
 /// The labels of the kernel's messages that carry calls. The kernel's own
