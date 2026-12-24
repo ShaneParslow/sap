@@ -1,0 +1,10 @@
+[package]
+name = "sap-line"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "lib.rs"
+bench = false
+
+[dependencies]

@@ -9,7 +9,8 @@
 # SAP_DISK is the file with the disk's contents, target/disk.img by default. If
 # there is none, it is made: 16 MiB of zeros. Two machines can't share one.
 # SAP_SERIAL gives the machine a virtio serial port, behind the Unix socket at that
-# path, which QEMU makes.
+# path, which QEMU makes: what programs on this computer talk to sap through
+# (boot/linux.capnp).
 # SAP_QEMU_MEMORY gives the machine that much memory (QEMU's -m, e.g. 1G);
 # plain QEMU's default is 128 MiB, CHERI-QEMU's here 1 GiB.
 set -euo pipefail

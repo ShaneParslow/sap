@@ -28,6 +28,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "bridge"
+version = "0.1.0"
+dependencies = [
+ "capnp 0.27.2",
+ "sap-bindings",
+ "sap-interfaces",
+ "sap-line",
+ "sap-message",
+ "sap-process",
+ "sap-remote",
+ "sap-rpc",
+ "sap-rt",
+]
+
+[[package]]
 name = "capnp"
 version = "0.27.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -335,6 +350,10 @@ dependencies = [
  "sap-abi",
  "sbi-rt",
 ]
+
+[[package]]
+name = "sap-line"
+version = "0.1.0"
 
 [[package]]
 name = "sap-loader"

@@ -13,7 +13,8 @@ include!("../../build_program.rs");
 
 /// The programs the supervisor can start, by crate name under
 /// user/programs/.
-const PROGRAMS: [&str; 13] = [
+const PROGRAMS: [&str; 14] = [
+    "bridge",
     "check",
     "composer",
     "counter",
