@@ -64,10 +64,10 @@ pub use capabilities::{Capabilities, Field, Gives, Sent, Window};
 pub use connection::{Connection, Import, OPEN_CALLS, OnConnection, Question, Stash};
 pub use direct::{Object, label};
 pub use exception::{Exception, Kind};
-pub use listener::{Channels, ClientChannel, Listener, NoChannels, Serve};
+pub use listener::{Channels, ClientChannel, Listener, Message, NoChannels, Serve};
 pub use message::reader_options;
 pub use message::{
-    Answer, Answered, CALL_WORDS, CAPABILITY_WORDS, Method, RETURN_WORDS, Reply, Request,
+    Answer, Answered, CALL_WORDS, CAPABILITY_WORDS, Method, Postponed, RETURN_WORDS, Reply, Request,
 };
 pub use objects::{Entry, MAX_OBJECTS, Objects};
 pub use opaque::place as place_opaque;

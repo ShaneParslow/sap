@@ -9,8 +9,10 @@ use capnp::ErrorKind;
 use capnp::message::{Allocator, Builder, Reader, ReaderOptions, ReaderSegments};
 use capnp::traits::{IntoInternalStructReader, Owned};
 use sap_channel::Received;
+use sap_sys::endpoint;
 
 use crate::capabilities::{Arrived, Capabilities, Field, Gives, Host, word_of};
+use crate::direct::{as_kernel_words, label};
 use crate::exception::Exception;
 use crate::objects::Hosting;
 use crate::opaque;
@@ -193,6 +195,8 @@ pub struct Request<'m> {
     pub(crate) target: u32,
     /// The server's, once it is known what the call is on.
     pub(crate) host: Option<Host<'m>>,
+    /// The reply object that the kernel answers it with, if it came that way.
+    pub(crate) reply: Option<usize>,
     question: u32,
     words: &'m [u64],
     reader: Reader<Words<'m>>,
@@ -219,10 +223,27 @@ impl<'m> Request<'m> {
             room: 0,
             target,
             host: None,
+            reply: None,
             question: call.get_question_id(),
             words,
             reader,
             received,
+        })
+    }
+
+    /// How many words the call's message has.
+    pub fn length(&self) -> usize {
+        self.words.len()
+    }
+
+    /// What answers the call later. The server then ends this one with
+    /// `Answer::postponed`. None if the caller didn't wait for its answer
+    /// (`Start`), and the call has to be answered now.
+    /// TODO: those too, once somebody starts a call that takes long.
+    pub fn postpone(&self) -> Option<Postponed> {
+        Some(Postponed {
+            reply: self.reply?,
+            question: self.question,
         })
     }
 
@@ -285,6 +306,45 @@ pub struct Answered {
     /// Its length in words.
     pub(crate) len: usize,
     pub(crate) question: u32,
+    /// There is none yet (`Postponed`).
+    pub(crate) is_postponed: bool,
+}
+
+impl Answered {
+    fn new(len: usize, question: u32) -> Self {
+        Answered {
+            len,
+            question,
+            is_postponed: false,
+        }
+    }
+}
+
+/// A call to be answered later, whose caller waits.
+pub struct Postponed {
+    reply: usize,
+    question: u32,
+}
+
+impl Postponed {
+    /// Answer it with the results `build` writes, without capabilities, or the
+    /// exception it returns, in `words`. Returns the slot of the reply object it had,
+    /// which can be used again.
+    pub fn results<R: Owned>(
+        self,
+        words: &mut [u64],
+        build: impl FnOnce(R::Builder<'_>) -> Result<(), Exception>,
+    ) -> usize {
+        let mut gives = Gives::new();
+        let hosting = Hosting::new(0, 0, 0, None);
+        let answer = Answer::new(words, &mut gives, self.question, hosting);
+        let answered = answer.results::<R>(|results, _| build(results));
+
+        // Nobody hears it if the caller is gone.
+        let message = &as_kernel_words(words)[..answered.len];
+        let _ = endpoint::reply(self.reply, label::MESSAGE, message, &[]);
+        self.reply
+    }
 }
 
 impl<'m> Answer<'m> {
@@ -323,8 +383,16 @@ impl<'m> Answer<'m> {
             write_payload::<R>(answer.init_results(), gives, build)
         });
         match written {
-            Ok(len) => Answered { len, question },
+            Ok(len) => Answered::new(len, question),
             Err(exception) => Answer::new(words, gives, question, hosting).exception(&exception),
+        }
+    }
+
+    /// There is no answer yet: the server gives it later (`Request::postpone`).
+    pub fn postponed(self) -> Answered {
+        Answered {
+            is_postponed: true,
+            ..Answered::new(0, self.question)
         }
     }
 
@@ -336,7 +404,7 @@ impl<'m> Answer<'m> {
             Ok(())
         });
         match written {
-            Ok(len) => Answered { len, question },
+            Ok(len) => Answered::new(len, question),
             Err(_) => unreachable!("nothing above fails"),
         }
     }
