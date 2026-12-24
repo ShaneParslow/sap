@@ -105,17 +105,17 @@ pub fn alloc() -> Option<usize> {
 /// `count` consecutive free slots of one CNode, by the number of the first.
 pub fn alloc_range(count: usize) -> Option<usize> {
     let mut slots = SLOTS.lock();
-    let mut first = slots.take(count);
-    if first.is_none() && slots.add_cnode(count) {
-        first = slots.take(count);
-    }
-
-    // For the next one, while there still are slots to do it with. If it
+    // While there still are slots to do it with: these may be the last. If it
     // fails, it is tried again as long as there are.
-    if slots.free() < RESERVE + 1 {
-        slots.add_cnode(1);
+    let is_added = slots.free() < count + RESERVE && slots.add_cnode(count);
+
+    let first = slots.take(count);
+    if first.is_some() || is_added {
+        return first;
     }
-    first
+    // There may be as many, but not in a row.
+    slots.add_cnode(count);
+    slots.take(count)
 }
 
 /// Return `count` slots from `first` on. They should be empty (the caller

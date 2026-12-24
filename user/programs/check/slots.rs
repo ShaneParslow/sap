@@ -89,9 +89,30 @@ pub fn check_slots(info: &Env) {
     assert_eq!(used(), before, "nothing is left");
     assert_eq!(slots::in_use(), in_use, "no slot is lost");
 
+    take_nearly_all();
+    assert_eq!(slots::count(), slots_before, "what it added is gone");
+
     expect("revoke", slot(region).revoke(), Ok(()));
     slots::free(event);
     println!("a program gets more slots as it needs them, and gives them back ({MANY} at once)");
+}
+
+/// Take a range that leaves one slot free, too few to add a CNode with, and more after it.
+fn take_nearly_all() {
+    /// How many are free before, enough that none is added yet.
+    const FREE: usize = 20;
+
+    let mut taken: Vec<usize> = Vec::with_capacity(slots::count());
+    while slots::count() - slots::in_use() > FREE {
+        taken.push(slots::alloc().expect("slot"));
+    }
+    let range = slots::alloc_range(FREE - 1).expect("a range");
+    for _ in 0..FREE {
+        taken.push(slots::alloc().expect("there are more after it"));
+    }
+
+    taken.into_iter().for_each(slots::free);
+    slots::free_range(range, FREE - 1);
 }
 
 /// Use `number`, a slot in an added CNode that has a capability to the
