@@ -15,6 +15,7 @@ use sap_rt::slots::slot;
 use sap_rt::{mapping, println, vspace};
 
 use crate::new_object;
+use header::Header;
 
 const PAGE: usize = 4096;
 
@@ -51,13 +52,34 @@ pub fn make(info: &BootInfo, from: usize) -> usize {
     machine
 }
 
+/// Of a device tree's header, 32-bit big-endian numbers, those that say how long the
+/// tree is, as indices (Devicetree Specification, 5.2).
+mod header {
+    /// The bytes of the whole tree, with any that nothing uses.
+    pub const TOTAL_SIZE: usize = 1;
+    pub const STRUCTURE_OFFSET: usize = 2;
+    pub const STRINGS_OFFSET: usize = 3;
+    pub const STRINGS_SIZE: usize = 8;
+    pub const STRUCTURE_SIZE: usize = 9;
+    /// All of it.
+    pub type Header = [[u8; 4]; 10];
+}
+
+/// How many bytes of the device tree with header `words` something is in: up to the end
+/// of its structure or its strings, one of which comes last.
+fn used_size(words: &Header) -> usize {
+    let number = |index: usize| u32::from_be_bytes(words[index]) as usize;
+    let structure = number(header::STRUCTURE_OFFSET) + number(header::STRUCTURE_SIZE);
+    let strings = number(header::STRINGS_OFFSET) + number(header::STRINGS_SIZE);
+    structure.max(strings)
+}
+
 /// Put read-only frames, made from the untyped memory `from`, with a copy of the
 /// device tree into `places`. The kernel's own don't have it at the start of a
-/// page, and hold what is around it too.
+/// page, and hold what is around it too. The copy ends where the tree's contents do, as
+/// there may be much more: QEMU's Arm machine makes it 1 MiB for 8 KiB of them.
 fn copy_device_tree(info: &BootInfo, from: usize, places: impl ExactSizeIterator<Item = SlotRef>) {
-    let pages = info.device_tree_size.div_ceil(PAGE);
-    if pages > places.len() {
-        println!("root task: a device tree of {pages} pages is too long");
+    if info.device_tree_size == 0 {
         return;
     }
 
@@ -70,19 +92,35 @@ fn copy_device_tree(info: &BootInfo, from: usize, places: impl ExactSizeIterator
     for (i, frame) in originals.clone().enumerate() {
         map(frame, tree.page(i), rights::READ);
     }
+
+    let start_of_tree = tree.start() + info.device_tree_offset;
+    // SAFETY: the tree is mapped, which the kernel has read, so its header is there.
+    let mut words = unsafe { mapped::<Header>(start_of_tree).read() };
+    let size = used_size(&words).min(info.device_tree_size);
+    words[header::TOTAL_SIZE] = (size as u32).to_be_bytes();
+
+    let mut pages = size.div_ceil(PAGE);
+    if pages > places.len() {
+        println!("root task: a device tree of {pages} pages is too long");
+        pages = 0;
+    }
     let copy = Addresses::new(1).expect("root task: an address");
     for (i, place) in (0..pages).zip(places) {
         let frame = new_object(from, object::FRAME_4K, 0);
         map(frame, copy.start(), rights::READ | rights::WRITE);
 
         let start = i * PAGE;
-        let len = PAGE.min(info.device_tree_size - start);
+        let len = PAGE.min(size - start);
         // SAFETY: both are mapped, `len` bytes from there on are the tree's in
         // one and a page of its own in the other, and nothing else uses them.
         unsafe {
-            let source = mapped::<u8>(tree.start() + info.device_tree_offset + start);
+            let source = mapped::<u8>(start_of_tree + start);
             let destination = mapped::<u8>(copy.start());
             source.copy_to_nonoverlapping(destination, len);
+        }
+        if i == 0 {
+            // SAFETY: the copy is still mapped, and longer than a header.
+            unsafe { mapped::<Header>(copy.start()).write(words) };
         }
 
         let copied = place.copy_from(slot(frame), rights::READ);
