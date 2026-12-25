@@ -42,7 +42,8 @@ pub const COMPOSITIONS_BADGE: u64 = 5 << 56;
 /// to the `Running` of each load, plus its number.
 pub const LOADING_BADGE: u64 = 6 << 56;
 pub const RUNNING_BADGE: u64 = 7 << 56;
-/// The badges on the capabilities to turn the machine off, each plus `crate::power::How`.
+/// The badges on the capabilities to turn the machine off or start it again, each plus
+/// `crate::power::How`.
 pub const POWER_BADGE: u64 = 8 << 56;
 
 /// Whoever started the loader gave it the first, and one as instance 0 has.
@@ -145,6 +146,9 @@ pub struct Supervisor {
     /// Whether its own composition is ending in good order (`crate::finish`), and how the
     /// first of its components ended whose end would have ended it.
     pub is_finishing: bool,
+    /// Whether the machine is to start again when the supervisor exits, rather than be
+    /// turned off.
+    pub restarts: bool,
     pub main_end: Option<End>,
     /// Compositions started at runtime, by index, and none in the places of those
     /// forgotten.
@@ -188,6 +192,7 @@ impl Supervisor {
             loader: objects.loader,
             pending: Vec::new(),
             is_finishing: false,
+            restarts: false,
             main_end: None,
             composed: Vec::new(),
             spare_replies: Vec::new(),

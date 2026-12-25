@@ -12,8 +12,8 @@
 # - run.sh winds it while it loads. If that is interrupted, which leaves the
 #   boot ROM waiting for the rest of a transfer, the board comes back by itself.
 # - Then sap has 16 s, unless a program asks its driver for more
-#   (user/programs/watchdog), as check does. The D1 has no
-#   power-off, so this also ends a run that is over.
+#   (user/programs/watchdog), as check does. When a run is over, the kernel
+#   restarts the board itself, as mq-pro.dts has it.
 #
 # So runs can follow each other unattended.
 #
@@ -44,7 +44,7 @@ xfel=${XFEL:-$root/toolchain/out/xfel/bin/xfel}
 }
 
 # Wait up to 20 s for the boot ROM's FEL device, which comes back a few
-# seconds after the previous run's watchdog reset.
+# seconds after the previous run's end.
 wait_for_fel() {
   local i=0
   until timeout 3 "$xfel" version >/dev/null 2>&1; do

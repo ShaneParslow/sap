@@ -33,6 +33,7 @@ mod timers;
 mod transfer;
 
 use sap_rt::abi::root_task::BootInfo;
+use sap_rt::abi::syscall::halt;
 use sap_rt::address::mapped;
 use sap_rt::println;
 
@@ -74,5 +75,5 @@ fn sap_main(boot_info: usize, _: usize, _: usize) -> ! {
     cycles::reclaimed(info);
 
     println!("all kernel tests passed");
-    sap_rt::print::halt(false)
+    sap_rt::print::halt(halt::SUCCESS)
 }

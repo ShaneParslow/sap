@@ -9,9 +9,13 @@ gets power. Everything goes into RAM; nothing is ever written to the board's fla
 in U-Boot's environment.
 
 U-Boot can't load files over this port, so it is made to write a small program into RAM
-(receiver.rs), which receives the rest. That has the board's watchdog reset it after
---seconds (60 by default, 350 at most) however the run ends; this script then holds Enter,
-so the board is at U-Boot's prompt again, for the next run.
+(receiver.rs), which receives the rest.
+
+The kernel restarts the board when a run is over, as dongshanpi.dts has it. If it hangs, the
+board's watchdog does: after --seconds (60 by default, 350 at most), or once the time is over
+that a program has asked the watchdog's driver for (user/programs/watchdog), as check does.
+This script holds Enter all the while, so the board is at U-Boot's prompt again, for the next
+run.
 
 SERIAL is the port, /dev/ttyACM0 by default. Exits with 0 if the kernel says that the run
 was a success.
@@ -159,13 +163,15 @@ def main():
 
     # The console, until U-Boot is back. Enter has to come all the time, as U-Boot looks for
     # it only for a moment; sap doesn't read the port.
-    said, stop = b"", time.time() + asked.seconds + 20
+    said, last = b"", time.time()
     with open(asked.log, "wb") as log:
         while PROMPT not in said[-200:]:
-            if time.time() > stop:
+            if time.time() > last + asked.seconds + 20:
                 sys.exit("run.py: the board didn't come back; it may need its power cycled")
             port.write(b"\r")
             new = port.read(0.004)
+            if new:
+                last = time.time()
             said += new
             log.write(new)
             log.flush()

@@ -45,6 +45,23 @@
 		interrupt-controller;
 	};
 
+	// The board can't be turned off, and a run that is over shouldn't keep the next waiting.
+	chosen {
+		sap,restart-instead-of-off;
+	};
+
+	pmsleep: syscon@1f001c00 {
+		compatible = "mstar,msc313-pmsleep", "syscon";
+		reg = <0x1f001c00 0x100>;
+	};
+
+	reboot {
+		compatible = "syscon-reboot";
+		regmap = <&pmsleep>;
+		offset = <0xb8>;
+		mask = <0x79>;
+	};
+
 	watchdog@1f006000 {
 		compatible = "mstar,msc313e-wdt";
 		reg = <0x1f006000 0x1f>;

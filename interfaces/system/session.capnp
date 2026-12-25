@@ -12,8 +12,8 @@ interface Session {
   # What starts, stops and installs programs.
   launcher @0 () -> (launcher :Launcher);
 
-  # To turn the machine off, in good order, or at once. Fails if that isn't this
-  # session's to do.
+  # To turn the machine off or start it again, in good order, or at once. Fails if that
+  # isn't this session's to do.
   power @1 () -> (power :Power);
   powerAtOnce @2 () -> (power :Power);
 }

@@ -34,6 +34,7 @@ use sap_interfaces::memory_capnp::{MEMORY_STATUS, ROOT_ACCOUNT};
 use sap_loader::{self as loader, Give, LAUNCH, Launch, Parent, Slots};
 use sap_process::{parent, startup_flags};
 use sap_rt::abi::root_task::{BootInfo, UntypedDesc, slot as root_slot};
+use sap_rt::abi::syscall::halt;
 use sap_rt::abi::{fault, object, rights};
 use sap_rt::address::mapped;
 use sap_rt::addresses::Addresses;
@@ -342,8 +343,8 @@ fn start(name: &str, image: &[u8], parent: &Parent, launch: Launch, end: usize) 
     );
 }
 
-/// Wait on `ends` for the memory manager or the supervisor to end, and stop
-/// the machine: with success if the supervisor exited with 0.
+/// Wait on `ends` for the memory manager or the supervisor to end, and then end what the
+/// machine does: as the supervisor's exit code says (`halt`), or else as a failure.
 fn wait(ends: usize, reply: usize) -> ! {
     let mut words = [0; fault::LENGTH];
     let message = endpoint::recv(ends, reply, &mut words).expect("root task: receive");
@@ -354,7 +355,11 @@ fn wait(ends: usize, reply: usize) -> ! {
 
     if message.info.label() == parent::EXIT {
         println!("root task: {name} exited with code {}", words[0]);
-        print::halt(message.badge != SUPERVISOR_BADGE || words[0] != 0);
+        let how = match message.badge {
+            SUPERVISOR_BADGE => words[0] as usize,
+            _ => halt::FAILURE,
+        };
+        print::halt(how);
     }
     println!(
         "root task: {name} faulted at pc {:#x}, address {:#x}, cause {}",
@@ -362,5 +367,5 @@ fn wait(ends: usize, reply: usize) -> ! {
         words[fault::ADDRESS],
         words[fault::CAUSE]
     );
-    print::halt(true)
+    print::halt(halt::FAILURE)
 }

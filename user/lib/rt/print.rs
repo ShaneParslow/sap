@@ -78,9 +78,9 @@ impl Write for Log {
     }
 }
 
-/// Stop the machine, reporting success or failure.
-pub fn halt(failure: bool) -> ! {
-    syscall1(DEBUG_HALT, failure as usize);
+/// End what the machine does, in one of the ways that `sap_abi::syscall::halt` has.
+pub fn halt(how: usize) -> ! {
+    syscall1(DEBUG_HALT, how);
     loop {}
 }
 

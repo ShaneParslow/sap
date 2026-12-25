@@ -58,8 +58,19 @@ pub const POLL: usize = 10;
 /// TODO: debug-only calls, like seL4's; compile them out of release kernels
 /// once the log service owns the console (I6).
 pub const DEBUG_PUTCHAR: usize = 0x100;
-/// Stop the machine; a nonzero first argument reports failure.
+/// End what the machine does, as the first argument says (`halt`).
 pub const DEBUG_HALT: usize = 0x101;
+
+/// How to end what the machine does (`DEBUG_HALT`). It is also what the supervisor exits
+/// with, for the root task to do.
+pub mod halt {
+    /// Turn it off, as everything went well.
+    pub const SUCCESS: usize = 0;
+    /// Turn it off, as something failed. So does any other number.
+    pub const FAILURE: usize = 1;
+    /// Start it again.
+    pub const RESTART: usize = 2;
+}
 
 /// Which argument register (`a0` = 0 .. `a7` = 7 on RISC-V) holds what,
 /// per kind of call.

@@ -5,6 +5,7 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use sap_process::{BOOTSTRAP_OFFSET, Startup, parent, process_slot};
+use sap_sys::abi::syscall::halt;
 use sap_sys::address::mapped;
 
 /// Whether a parent started this process: all but the root task's do, whose slots
@@ -49,7 +50,7 @@ pub(crate) fn end_after_panic() -> ! {
     if HAS_PARENT.load(Ordering::Relaxed) {
         exit(parent::PANICKED);
     }
-    crate::print::halt(true)
+    crate::print::halt(halt::FAILURE)
 }
 
 /// Report exit with `code` (0 for success) to the parent, then stop. The

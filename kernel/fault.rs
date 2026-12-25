@@ -90,7 +90,7 @@ pub unsafe fn deliver(tcb: *mut Tcb, f: Fault) {
             );
             if tcb as usize == ROOT.load(Ordering::Relaxed) {
                 crate::error!("fault: the root task faulted");
-                crate::arch::shutdown(true);
+                crate::power::turn_off(true);
             }
             // SAFETY: `tcb` is the live, running thread.
             unsafe { sched::make_inactive(tcb) };

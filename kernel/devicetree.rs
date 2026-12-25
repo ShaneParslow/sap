@@ -61,6 +61,13 @@ pub fn parse(dtb: usize, boot_cpu: usize) -> BootInfo {
     }
     reserve(blob);
 
+    // Of sap's own making (tools/board).
+    let chosen = fdt.find_node("/chosen");
+    let restarts_instead = chosen.is_some_and(|node| {
+        let property = node.property("sap,restart-instead-of-off");
+        property.is_some()
+    });
+
     BootInfo {
         boot_cpu,
         cpus: fdt.cpus().count(),
@@ -68,6 +75,7 @@ pub fn parse(dtb: usize, boot_cpu: usize) -> BootInfo {
         reserved,
         kernel_devices: Regions::new(),
         devicetree: Some(blob),
+        restarts_instead,
     }
 }
 

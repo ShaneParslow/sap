@@ -84,6 +84,9 @@ pub struct BootInfo {
     /// The device tree blob, kept intact: userspace gets it, to find the
     /// other devices.
     pub devicetree: Option<Region>,
+    /// Whether the machine is to start again where it would be turned off: whoever boots it
+    /// for tests wants that of a board that can't be turned off, or not on again.
+    pub restarts_instead: bool,
 }
 
 impl BootInfo {

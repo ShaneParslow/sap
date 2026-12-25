@@ -3,7 +3,7 @@
 //! This module only adapts `sbi-rt` to what the kernel needs, so the rest of
 //! the arch code doesn't depend on its types.
 
-use sbi_rt::{NoReason, Physical, Shutdown, SystemFailure};
+use sbi_rt::{ColdReboot, NoReason, Physical, Shutdown, SystemFailure};
 
 pub fn has_debug_console() -> bool {
     sbi_rt::probe_extension(sbi_rt::Console).is_available()
@@ -38,6 +38,11 @@ pub fn shutdown(failure: bool) {
     } else {
         sbi_rt::system_reset(Shutdown, NoReason);
     }
+}
+
+/// Start the machine again. Returns if the firmware can't.
+pub fn restart() {
+    sbi_rt::system_reset(ColdReboot, NoReason);
 }
 
 /// Request a supervisor timer interrupt when `time` reaches `deadline`;

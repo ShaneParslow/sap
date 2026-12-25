@@ -16,6 +16,7 @@ use sap_interfaces::loader_capnp::StartFailure;
 use sap_interfaces::supervisor_capnp::{OnEnd, component, end, route};
 use sap_process::{parent, process_slot};
 use sap_rt::abi::fault;
+use sap_rt::abi::syscall::halt;
 use sap_rt::sys::time;
 use sap_rt::{exit, println};
 
@@ -302,11 +303,16 @@ impl Supervisor {
         self.ask_next(scope);
     }
 
-    /// Exit, as the supervisor's own composition has ended: with 0 unless one of those
-    /// whose end ends it failed.
+    /// Exit, as the supervisor's own composition has ended, with what the root task is to do
+    /// with the machine (`halt`): start it again if somebody asked for that; or else turn it
+    /// off, and say whether one of those whose end ends the composition failed.
     pub fn exit(&self) -> ! {
         let is_good = matches!(self.main_end, None | Some(End::Exited(0) | End::Stopped));
-        exit(!is_good as usize)
+        exit(match is_good {
+            _ if self.restarts => halt::RESTART,
+            true => halt::SUCCESS,
+            false => halt::FAILURE,
+        })
     }
 
     /// Start instance `index` again after it failed, as `end`: at once the first

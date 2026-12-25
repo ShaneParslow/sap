@@ -1,5 +1,5 @@
 // The device tree sap boots with on the MangoPi MQ-Pro: Linux's, plus the
-// two nodes the kernel needs that Linux gets elsewhere. OpenSBI builds it
+// two nodes the kernel needs that Linux gets elsewhere, and how a run ends. OpenSBI builds it
 // into its firmware (build.sh) and passes it on to the kernel.
 
 /include/ "sun20i-d1-mangopi-mq-pro.dts"
@@ -19,5 +19,12 @@
 		compatible = "allwinner,sun20i-d1-clint", "thead,c900-clint";
 		reg = <0x14000000 0xc000>;
 		interrupts-extended = <&cpu0_intc 3>, <&cpu0_intc 7>;
+	};
+};
+
+// The board can't be turned off, and a run that is over shouldn't keep the next waiting.
+/ {
+	chosen {
+		sap,restart-instead-of-off;
 	};
 };

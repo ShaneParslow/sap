@@ -19,6 +19,7 @@ mod log;
 mod mm;
 mod notification;
 mod paging;
+mod power;
 mod preempt;
 mod root_task;
 mod sched;
@@ -40,6 +41,9 @@ use mm::BootAllocator;
 pub fn kmain(boot: BootInfo, mut alloc: BootAllocator) -> ! {
     info!("sap: sapabilities online");
     boot.log();
+    if boot.restarts_instead {
+        power::restart_instead();
+    }
     mm::log_free(alloc.free());
     clock::start(TICK_HZ);
     boot_checks();
@@ -76,5 +80,5 @@ fn boot_checks() {
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     error!("panic: {info}");
-    arch::shutdown(true)
+    power::turn_off(true)
 }

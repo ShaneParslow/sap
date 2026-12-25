@@ -113,11 +113,15 @@ pub fn console_write(bytes: &[u8]) {
     bytes.iter().copied().for_each(sbi::legacy_putchar);
 }
 
-/// Power off the machine; under QEMU this exits the emulator.
-pub fn shutdown(failure: bool) -> ! {
+/// Turn the machine off; under QEMU this exits the emulator. Returns if nothing can.
+pub fn power_off(failure: bool) {
     test_device::exit(failure, 1);
     sbi::shutdown(failure);
-    halt()
+}
+
+/// Start the machine again. Returns if nothing can.
+pub fn restart() {
+    sbi::restart();
 }
 
 /// Let interrupts be taken in supervisor mode (`sstatus.SIE`): only in the
@@ -148,6 +152,7 @@ pub fn wait_for_interrupt() {
     riscv::asm::wfi();
 }
 
+/// Sleep for good. No interrupt is taken.
 pub fn halt() -> ! {
     loop {
         riscv::asm::wfi();

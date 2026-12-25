@@ -8,6 +8,7 @@ pub mod interrupts;
 pub mod paging;
 pub mod program;
 mod psci;
+mod reboot_register;
 pub mod timer;
 pub mod trap;
 
@@ -49,7 +50,8 @@ extern "C" fn arm_start(dtb: usize, image_pa: usize) -> ! {
     let reserved = boot.reserved.push(crate::paging::kernel_image());
     assert!(reserved, "boot: no room to reserve the kernel image");
     let controller = interrupts::find(&tree).into_iter().flatten();
-    for registers in console.into_iter().chain(controller) {
+    let reboot = reboot_register::find(&tree);
+    for registers in console.into_iter().chain(controller).chain(reboot) {
         let kept = boot.kernel_devices.push(registers);
         assert!(kept, "boot: no room for a device of the kernel's");
     }
@@ -106,10 +108,20 @@ pub fn interrupt_pending() -> bool {
     pending & INTERRUPT != 0
 }
 
-/// Power off the machine; under QEMU this ends the emulator. Its exit status is 0 even
-/// after a failure, which only the log tells.
-pub fn shutdown(_failure: bool) -> ! {
+/// Turn the machine off; under QEMU this ends the emulator. Its exit status is 0 even
+/// after a failure, which only the log tells. Returns if nothing can.
+pub fn power_off(_failure: bool) {
     psci::power_off();
+}
+
+/// Start the machine again. Returns if nothing can.
+pub fn restart() {
+    psci::restart();
+    reboot_register::restart();
+}
+
+/// Sleep for good. No interrupt is taken.
+pub fn halt() -> ! {
     loop {
         // SAFETY: only sleeps, with interrupts disabled.
         unsafe { asm!("wfi", options(nomem, nostack)) };

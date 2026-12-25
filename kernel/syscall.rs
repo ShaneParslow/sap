@@ -16,12 +16,12 @@
 
 use sap_abi::error;
 use sap_abi::rights::{GRANT, GRANT_REPLY, READ, WRITE};
-use sap_abi::syscall::recv_source;
 use sap_abi::syscall::register::{ipc, notification as ntfn_reg, simple};
 use sap_abi::syscall::{
     CALL, DEBUG_HALT, DEBUG_PUTCHAR, NB_RECV, NB_SEND, POLL, RECV, REPLY, REPLY_RECV, SEND, SIGNAL,
     WAIT, YIELD,
 };
+use sap_abi::syscall::{halt, recv_source};
 
 use crate::cap::Cap;
 use crate::endpoint::{self, Endpoint, Reply};
@@ -99,11 +99,16 @@ pub unsafe fn handle(tcb: *mut Tcb) {
     match number {
         DEBUG_PUTCHAR => crate::arch::console_write(&[argument as u8]),
 
+        DEBUG_HALT if argument == halt::RESTART => {
+            crate::info!("restarted by user");
+            crate::power::restart()
+        }
+
         DEBUG_HALT => {
-            let failure = argument != 0;
+            let failure = argument != halt::SUCCESS;
             let outcome = if failure { "failure" } else { "success" };
             crate::info!("halted by user ({outcome})");
-            crate::arch::shutdown(failure)
+            crate::power::turn_off(failure)
         }
 
         YIELD => sched::yield_current(),

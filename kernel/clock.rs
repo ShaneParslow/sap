@@ -48,6 +48,15 @@ pub fn start(hz: u64) {
     timer::enable();
 }
 
+/// Do nothing for so many microseconds; or for none, if the clock can't be used yet.
+pub fn spin(micros: u64) {
+    let time = FREQUENCY.load(Ordering::Relaxed) * micros / 1_000_000;
+    let start = now();
+    while now().wrapping_sub(start) < time {
+        core::hint::spin_loop();
+    }
+}
+
 pub fn to_micros(time: u64) -> u64 {
     time * 1_000_000 / frequency()
 }
