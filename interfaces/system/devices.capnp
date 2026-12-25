@@ -12,6 +12,7 @@ using BlockDevice = import "block.capnp".BlockDevice;
 using EthernetDevice = import "ethernet.capnp".EthernetDevice;
 using Random = import "random.capnp".Random;
 using SerialPort = import "serial.capnp".SerialPort;
+using Watchdog = import "watchdog.capnp".Watchdog;
 
 interface Devices {
   # How many block devices there are.
@@ -34,4 +35,8 @@ interface Devices {
   # program `network` (`network.capnp`).
   ethernetDevices @6 () -> (count :UInt32);
   ethernetDevice @7 (number :UInt32) -> (device :EthernetDevice);
+
+  # The same for watchdogs.
+  watchdogs @8 () -> (count :UInt32);
+  watchdog @9 (number :UInt32) -> (device :Watchdog);
 }

@@ -10,29 +10,16 @@ use fdt::node::FdtNode;
 use sap_rt::println;
 use sap_virtio::Registers;
 
-use crate::machine::{Error, Machine, PAGE, Page};
+use crate::driver::Kind;
+use crate::machine::{Error, Machine, PAGE};
+use crate::tree::{self, Found};
 
 /// What the device tree calls such a place.
 const COMPATIBLE: &str = "virtio,mmio";
 
-/// A device found, which was reset.
-pub struct Found {
-    /// What kind it is (`sap_virtio::device`).
-    pub kind: u32,
-    /// The physical address of its registers, and the page they are in, which other
-    /// devices found may have theirs in too.
-    ///
-    /// TODO: a driver of one can use the others then (QEMU's Arm machine has eight to a
-    /// page). Have one driver for all of a page, before drivers aren't trusted.
-    pub address: usize,
-    pub page: Rc<Page>,
-    /// Its interrupt line.
-    pub line: usize,
-}
-
 /// Every virtio device of `machine` that is one of `kinds`, in the order of their
-/// addresses.
-pub fn devices(machine: &mut Machine, kinds: &[u32]) -> Vec<Found> {
+/// addresses. Each was reset.
+pub fn devices(machine: &mut Machine, kinds: &[Kind]) -> Vec<Found> {
     let mut places = places(machine.device_tree());
     places.sort();
 
@@ -53,14 +40,8 @@ fn places(tree: &[u8]) -> Vec<(usize, usize)> {
         return Vec::new();
     }
     let tree = Fdt::new(tree).expect("devices: the device tree");
-    let nodes = tree.all_nodes().filter(|node| {
-        let compatible = node.compatible();
-        compatible.is_some_and(|names| names.all().any(|name| name == COMPATIBLE))
-    });
-    let places = nodes.filter_map(|node| {
-        let address = node.reg()?.next()?.starting_address.addr();
-        Some((address, interrupt_line(&node)?))
-    });
+    let places = tree::nodes(&tree, COMPATIBLE)
+        .filter_map(|node| Some((tree::address(&node)?, interrupt_line(&node)?)));
     places.collect()
 }
 
@@ -84,7 +65,7 @@ fn interrupt_line(node: &FdtNode) -> Option<usize> {
 fn devices_in_page(
     machine: &mut Machine,
     places: &[(usize, usize)],
-    kinds: &[u32],
+    kinds: &[Kind],
 ) -> Result<Vec<Found>, Error> {
     let page = machine.page(places[0].0)?;
     let mut devices = Vec::new();
@@ -92,7 +73,8 @@ fn devices_in_page(
         // SAFETY: the page is mapped until it is put back, below, after the last use
         // of this; and a virtio device's registers are there, as the device tree says.
         let registers = unsafe { Registers::new(page.addresses.start() + address % PAGE) };
-        let kind = registers.device().filter(|kind| kinds.contains(kind));
+        let kind = registers.device().map(Kind::Virtio);
+        let kind = kind.filter(|kind| kinds.contains(kind));
         if let Some(kind) = kind {
             registers.reset();
             devices.push((kind, address, line));
@@ -108,7 +90,7 @@ fn devices_in_page(
         kind,
         address,
         page: page.clone(),
-        line,
+        line: Some(line),
     });
     Ok(found.collect())
 }

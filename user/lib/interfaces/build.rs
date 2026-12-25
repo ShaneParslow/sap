@@ -24,6 +24,7 @@ const SCHEMAS: &[&str] = &[
     "system/session.capnp",
     "system/store.capnp",
     "system/supervisor.capnp",
+    "system/watchdog.capnp",
     "test/calls.capnp",
     "test/echo.capnp",
     "test/gate.capnp",

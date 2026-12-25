@@ -168,6 +168,11 @@ pub mod supervisor_capnp {
 }
 
 #[allow(clippy::all)]
+pub mod watchdog_capnp {
+    include!(concat!(env!("OUT_DIR"), "/system/watchdog_capnp.rs"));
+}
+
+#[allow(clippy::all)]
 pub mod calls_capnp {
     include!(concat!(env!("OUT_DIR"), "/test/calls_capnp.rs"));
 }

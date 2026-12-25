@@ -12,7 +12,8 @@ include!("../../build_program.rs");
 
 /// The programs that can be started, by crate name under
 /// user/programs/.
-const PROGRAMS: [&str; 19] = [
+const PROGRAMS: [&str; 20] = [
+    "allwinner-watchdog",
     "bridge",
     "check",
     "composer",

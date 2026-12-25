@@ -16,7 +16,7 @@ use sap_rt::slots::OwnedSlot;
 
 use crate::Env;
 use crate::channels::{Place, microseconds, time};
-use crate::disk::Manager;
+use crate::manager::Manager;
 use crate::store::is_refused;
 
 /// The addresses that QEMU gives the machine and the router.

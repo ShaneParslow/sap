@@ -14,7 +14,9 @@ use sap_interfaces::component_capnp::limits;
 use sap_interfaces::native_capnp;
 use sap_interfaces::rpc::supervisor;
 use sap_interfaces::supervisor_capnp::{OnEnd, component};
-use sap_interfaces::{block_capnp, ethernet_capnp, log_capnp, random_capnp, serial_capnp};
+use sap_interfaces::{
+    block_capnp, ethernet_capnp, log_capnp, random_capnp, serial_capnp, watchdog_capnp,
+};
 use sap_process::process_slot;
 use sap_ring::as_bytes_mut;
 use sap_rpc::{Object, Window};
@@ -23,22 +25,32 @@ use sap_rt::endpoint::Give;
 use sap_rt::slots::{self, slot};
 use sap_virtio::device;
 
+use crate::components::allwinner_watchdog_capnp::allwinner_watchdog_bootstrap;
 use crate::components::virtio_block_capnp::virtio_block_bootstrap;
 use crate::components::virtio_ethernet_capnp::virtio_ethernet_bootstrap;
 use crate::components::virtio_random_capnp::virtio_random_bootstrap;
 use crate::components::virtio_serial_capnp::virtio_serial_bootstrap;
 use crate::machine::{self, DmaMemory, Machine, PAGE};
-use crate::virtio::Found;
+use crate::tree::Found;
 
 /// The memory of a driver, in bytes.
 const MEMORY: u64 = 2 << 20;
 
-/// A program that drives one kind of virtio devices. It is passed, in this order, the
-/// device's registers, its interrupt and `pages` pages of memory for DMA; imports the
-/// log; and serves the device as its one export.
+/// A kind of devices, as far as which driver they need.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Virtio devices of this kind (`sap_virtio::device`).
+    Virtio(u32),
+    /// Those of the board's own that the device tree says are compatible with this.
+    Named(&'static str),
+}
+
+/// A program that drives one kind of devices. It is passed, in this order, the device's
+/// registers, its interrupt if it has one for the driver, and `pages` pages of memory for
+/// DMA; imports the log; and serves the device as its one export.
 pub struct Driver<'a> {
-    /// The kind (`sap_virtio::device`), and what it is called.
-    pub kind: u32,
+    /// The kind, and what it is called.
+    pub kind: Kind,
     pub name: &'static str,
     /// The hash of its image.
     image_hash: &'a [u8],
@@ -53,7 +65,7 @@ pub struct Driver<'a> {
 /// The driver of virtio block devices, whose image has `image_hash`.
 pub fn block(image_hash: &[u8]) -> Driver<'_> {
     Driver {
-        kind: device::BLOCK,
+        kind: Kind::Virtio(device::BLOCK),
         name: "disk",
         image_hash,
         pages: 2,
@@ -66,7 +78,7 @@ pub fn block(image_hash: &[u8]) -> Driver<'_> {
 /// The driver of virtio network devices, whose image has `image_hash`.
 pub fn ethernet(image_hash: &[u8]) -> Driver<'_> {
     Driver {
-        kind: device::NETWORK,
+        kind: Kind::Virtio(device::NETWORK),
         name: "ethernet",
         image_hash,
         pages: 7,
@@ -79,7 +91,7 @@ pub fn ethernet(image_hash: &[u8]) -> Driver<'_> {
 /// The driver of virtio serial ports, whose image has `image_hash`.
 pub fn serial(image_hash: &[u8]) -> Driver<'_> {
     Driver {
-        kind: device::CONSOLE,
+        kind: Kind::Virtio(device::CONSOLE),
         name: "serial",
         image_hash,
         pages: 4,
@@ -92,13 +104,27 @@ pub fn serial(image_hash: &[u8]) -> Driver<'_> {
 /// The driver of virtio entropy devices, whose image has `image_hash`.
 pub fn random(image_hash: &[u8]) -> Driver<'_> {
     Driver {
-        kind: device::ENTROPY,
+        kind: Kind::Virtio(device::ENTROPY),
         name: "random",
         image_hash,
         pages: 1,
         interface: random_capnp::random::TYPE_ID,
         takes_channels: false,
         bootstrap: random_bootstrap,
+    }
+}
+
+/// The driver of the watchdog in Allwinner's D1 that resets all of it, whose image has
+/// `image_hash`. The chip has two more of the kind, for one of its processors each.
+pub fn watchdog(image_hash: &[u8]) -> Driver<'_> {
+    Driver {
+        kind: Kind::Named("allwinner,sun20i-d1-wdt-reset"),
+        name: "watchdog",
+        image_hash,
+        pages: 0,
+        interface: watchdog_capnp::watchdog::TYPE_ID,
+        takes_channels: true,
+        bootstrap: watchdog_bootstrap,
     }
 }
 
@@ -156,6 +182,15 @@ fn random_bootstrap(registers_offset: u32) -> Vec<u8> {
     })
 }
 
+fn watchdog_bootstrap(registers_offset: u32) -> Vec<u8> {
+    message::<allwinner_watchdog_bootstrap::Owned>(|mut root| {
+        root.set_endpoint(0);
+        root.set_registers(1);
+        root.set_registers_offset(registers_offset);
+        root.set_log(2);
+    })
+}
+
 /// The message whose root `build` writes.
 fn message<T: Owned>(build: impl FnOnce(T::Builder<'_>)) -> Vec<u8> {
     let mut scratch = [0u64; 16];
@@ -199,7 +234,10 @@ impl Driver<'_> {
         device: &Found,
         number: usize,
     ) -> Result<usize, Error> {
-        let mut passed = vec![device.page.frame, machine.interrupt(device.line)?];
+        let mut passed = vec![device.page.frame];
+        if let Some(line) = device.line {
+            passed.push(machine.interrupt(line)?);
+        }
         for _ in 0..self.pages {
             passed.push(memory.frame()?);
         }
@@ -218,7 +256,8 @@ impl Driver<'_> {
         });
         let mut words = [0; MAX_MESSAGE_LENGTH];
         let started = supervisor.start(&mut words, |mut params, gives| {
-            self.describe(params.reborrow().init_component(), device, number);
+            let component = params.reborrow().init_component();
+            self.describe(component, device, number, passed.len() as u32);
             let mut list = params.init_passed(passed.len() as u32);
             for (i, &cap) in passed.iter().enumerate() {
                 let mut entry = list.reborrow().get(i as u32);
@@ -240,8 +279,15 @@ impl Driver<'_> {
         device
     }
 
-    /// Write into `component` this driver for `device`, number `number` of its kind.
-    fn describe(&self, mut component: component::Builder, device: &Found, number: usize) {
+    /// Write into `component` this driver for `device`, number `number` of its kind, which
+    /// is passed `passed` capabilities.
+    fn describe(
+        &self,
+        mut component: component::Builder,
+        device: &Found,
+        number: usize,
+        passed: u32,
+    ) {
         component.set_name(format!("{}{number}", self.name));
         component.set_image_hash(self.image_hash);
         component.set_on_end(OnEnd::Restart);
@@ -256,8 +302,6 @@ impl Driver<'_> {
         export.set_name("device");
         export.set_interface(self.interface);
 
-        // The registers and the interrupt, and the pages.
-        let passed = 2 + self.pages as u32;
         let mut imports = component.init_imports(passed + 2);
         imports.reborrow().get(0).set_serve(());
         for i in 0..passed {

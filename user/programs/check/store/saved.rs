@@ -19,7 +19,8 @@ use super::{Client, LONGEST, SAMPLE, is_refused};
 use crate::Env;
 use crate::channels::{microseconds, time, wait_until_used, with_channel};
 use crate::components::store_capnp::store_bootstrap;
-use crate::disk::{Manager, fill, is_filled};
+use crate::disk::{fill, is_filled};
+use crate::manager::Manager;
 use crate::processes::{Component, Ended, To, finish, start, stop, wait, yield_for};
 
 /// The limits of the store, and of an account in it.

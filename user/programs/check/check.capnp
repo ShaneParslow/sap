@@ -52,6 +52,8 @@ struct CheckBootstrap $Component.program("check")
   virtioEthernetHash @17 :Data $Component.imageHash("virtio-ethernet");
   # And of the program that speaks TCP/IP.
   networkHash @18 :Data $Component.imageHash("network");
+  # And of the driver of the D1's watchdog.
+  allwinnerWatchdogHash @19 :Data $Component.imageHash("allwinner-watchdog");
 }
 
 enum Part {

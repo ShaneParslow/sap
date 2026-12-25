@@ -31,6 +31,7 @@ mod ethernet;
 mod images;
 mod installed;
 mod launcher;
+mod manager;
 mod network;
 mod processes;
 mod random;
@@ -40,6 +41,7 @@ mod slots;
 mod store;
 mod threads;
 mod timers;
+mod watchdog;
 
 /// Generated from the component schemas of `check` and programs it starts
 /// (`user/programs/<name>/<name>.capnp`).
@@ -99,6 +101,7 @@ use disk::check_disk;
 use ethernet::check_ethernet;
 use images::check_images;
 use launcher::check_launcher;
+use manager::Manager;
 use network::check_network;
 use processes::{
     check_compose, check_finish, check_instances, check_log, check_process, check_restart,
@@ -117,6 +120,7 @@ use slots::check_slots;
 use store::{check_saved, check_store, start_store};
 use threads::check_threads;
 use timers::check_timers;
+use watchdog::check_watchdog;
 
 /// What the checks work with: the startup record, the bootstrap message,
 /// and chunks of untyped memory from the account, laid out the way the
@@ -142,6 +146,7 @@ struct Env {
     virtio_random_hash: [u8; 32],
     virtio_ethernet_hash: [u8; 32],
     network_hash: [u8; 32],
+    allwinner_watchdog_hash: [u8; 32],
     random_hash: [u8; 32],
     resolver: usize,
     /// Whether user mode may use CHERI capabilities.
@@ -226,6 +231,7 @@ fn env(startup: &'static Startup) -> Result<Env, capnp::Error> {
         virtio_random_hash: hash(imports.get_virtio_random_hash()?),
         virtio_ethernet_hash: hash(imports.get_virtio_ethernet_hash()?),
         network_hash: hash(imports.get_network_hash()?),
+        allwinner_watchdog_hash: hash(imports.get_allwinner_watchdog_hash()?),
         random_hash: hash(imports.get_random_hash()?),
         resolver: import(imports.get_resolver()),
         #[cfg(target_arch = "riscv64")]
@@ -272,10 +278,10 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     check_heap(&env);
     let has = |part| env.part == Part::All || env.part == part;
     if has(Part::Runtime) {
-        check_runtime(&env);
+        Manager::with(&env, || check_runtime(&env));
     }
     if has(Part::Supervisor) {
-        check_supervisor(&env);
+        Manager::with(&env, || check_supervisor(&env));
     }
     if has(Part::Services) {
         check_services(env);
@@ -321,18 +327,25 @@ fn check_supervisor(info: &Env) {
 /// Check the store, the launcher, disks and memory accounts, and attacks on all of it.
 fn check_services(mut env: Env) {
     (env.store, env.temporary) = start_store(&env);
-    check_store(&env);
+    Manager::with(&env, || check_store(&env));
+    // These take most of check's memory, but not long.
     check_images(&env);
     check_launcher(&env);
+
+    // With managers of their own.
+    check_watchdog(&env);
     check_disk(&env);
     check_random(&env);
     check_ethernet(&env);
     check_network(&env);
     check_saved(&env);
-    check_accounts(&env);
-    check_attacks(&env);
-    #[cfg(target_arch = "riscv64")]
-    check_cheri(&env);
+
+    Manager::with(&env, || {
+        check_accounts(&env);
+        check_attacks(&env);
+        #[cfg(target_arch = "riscv64")]
+        check_cheri(&env);
+    });
 }
 
 fn expect(what: &str, result: Result<(), Error>, wanted: Result<(), usize>) {

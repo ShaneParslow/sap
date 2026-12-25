@@ -19,7 +19,7 @@ use sap_rt::{println, slots, sys};
 use crate::Env;
 use crate::channels::{Place, microseconds, time};
 use crate::components::network_capnp::network_bootstrap;
-use crate::disk::Manager;
+use crate::manager::Manager;
 use crate::processes::{Component, Ended, To, start, stop, wait};
 use crate::random::{self, start_random};
 use crate::store::is_refused;

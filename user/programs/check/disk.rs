@@ -2,24 +2,21 @@
 //! devices, on the machine's first disk: reading and writing, calls that must
 //! fail, and stopping it all at any time and starting it again.
 //!
-//! Check starts the manager itself, to be able to stop it. What was on the disk
+//! Check starts the manager itself (`manager`), to be able to stop it. What was on the disk
 //! is there afterwards.
 
 use alloc::vec;
 use alloc::vec::Vec;
 
-use capnp::message::{Builder, SingleSegmentAllocator};
-use sap_interfaces::rpc::{block_device, devices};
-use sap_ring::as_bytes_mut;
+use sap_interfaces::rpc::block_device;
 use sap_rpc::{Caller, Error, Kind, Object, Window};
 use sap_rt::channels::MAX_ANSWER;
 use sap_rt::slots::OwnedSlot;
-use sap_rt::{account, println, slots};
+use sap_rt::{account, println};
 
 use crate::Env;
 use crate::channels::{microseconds, time, with_channel};
-use crate::components::devices_capnp::devices_bootstrap;
-use crate::processes::{Component, Ended, To, start, stop, wait};
+use crate::manager::Manager;
 use crate::store::is_refused;
 
 /// For the longest call and answer.
@@ -32,91 +29,6 @@ const BLOCK: usize = 512;
 const LONGEST: u64 = 50_000;
 /// What `on_channel` leaves on the disk.
 const CHANNEL_SEED: u64 = 100;
-
-/// A device manager that runs, with the drivers of all but serial ports: the
-/// capability to end it, and to call it.
-pub struct Manager {
-    handle: usize,
-    pub devices: usize,
-}
-
-impl Manager {
-    pub fn start(info: &Env) -> Self {
-        let mut scratch = [0u64; 32];
-        let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
-        let mut message = Builder::new(&mut allocator);
-        let mut root = message.init_root::<devices_bootstrap::Builder>();
-        root.set_endpoint(0);
-        root.set_machine(1);
-        root.set_supervisor(2);
-        root.set_log(3);
-        root.set_virtio_block(&info.virtio_block_hash);
-        root.set_virtio_random(&info.virtio_random_hash);
-        root.set_virtio_ethernet(&info.virtio_ethernet_hash);
-
-        let bootstrap = message.get_segments_for_output()[0].to_vec();
-        let component = Component {
-            routes: &[
-                To::Serve,
-                To::Passed(0),
-                To::Supervisor,
-                To::Client("log", "log"),
-            ],
-            exports: &["devices"],
-            reservation: 10 << 20,
-            stack_pages: 16,
-            ..Component::new("devices", &info.devices_hash, &bootstrap)
-        };
-        let started = start(info, &component, &[info.machine]);
-        let (handle, devices) = started.expect("start the device manager");
-        Manager { handle, devices }
-    }
-
-    /// How many disks there are.
-    pub fn count(&self) -> u32 {
-        let mut words = [0; 64];
-        let count = devices::Client(Object::new(self.devices)).block_devices(&mut words, |_, _| ());
-        let count = count.expect("how many disks");
-        count.get().expect("results").get_count()
-    }
-
-    /// How many Ethernet devices there are.
-    pub fn ethernet_devices(&self) -> u32 {
-        let mut words = [0; 64];
-        let mut devices = devices::Client(Object::new(self.devices));
-        let count = devices.ethernet_devices(&mut words, |_, _| ());
-        let count = count.expect("how many Ethernet devices");
-        count.get().expect("results").get_count()
-    }
-
-    /// The disk with number `number`.
-    fn disk(&self, number: u32) -> Result<OwnedSlot, Error> {
-        let arrives = OwnedSlot::empty().expect("a slot");
-        let window = Window {
-            space: sap_process::process_slot::CNODE,
-            first: arrives.number(),
-            count: 1,
-        };
-        let object = Object {
-            capability: self.devices,
-            window,
-        };
-        let mut words = [0; 64];
-        let reply = devices::Client(object)
-            .block_device(&mut words, |mut params, _| params.set_number(number))?;
-        let device = reply.get()?.device_slot(&reply.capabilities());
-        let device = device.and_then(OwnedSlot::take);
-        Ok(device.expect("a disk"))
-    }
-
-    /// End it, and its drivers with it.
-    pub fn stop(self) {
-        stop(self.handle);
-        assert_eq!(wait(self.handle), Ok(Ended::Stopped));
-        let _ = slots::slot(self.devices).delete();
-        slots::free_range(self.handle, 2);
-    }
-}
 
 /// Read `count` blocks from `first` on.
 fn read(disk: impl Caller, words: &mut [u64], first: u64, count: u32) -> Result<Vec<u8>, Error> {

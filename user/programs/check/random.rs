@@ -13,7 +13,7 @@ use sap_rt::{println, slots};
 
 use crate::Env;
 use crate::components::random_capnp::random_bootstrap;
-use crate::disk::Manager;
+use crate::manager::Manager;
 use crate::processes::{Component, Ended, To, start, stop, wait};
 use crate::store::is_refused;
 

@@ -1,0 +1,173 @@
+//! The device manager (`user/programs/devices`) as check starts and stops it, for the checks
+//! of devices, and for the time that others need on a machine with a watchdog.
+
+use capnp::message::{Builder, SingleSegmentAllocator};
+use sap_interfaces::rpc::{devices, watchdog};
+use sap_ring::as_bytes_mut;
+use sap_rpc::{Error, Object, Window};
+use sap_rt::slots::{self, OwnedSlot};
+
+use crate::Env;
+use crate::components::devices_capnp::devices_bootstrap;
+use crate::processes::{Component, Ended, To, start, stop, wait};
+
+/// How long a machine's watchdog waits before it resets it, in seconds: more than what check
+/// does with one manager ever takes, so it means that check hangs.
+const PATIENCE: u32 = 60;
+
+/// Which drivers a device manager is given.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Drivers {
+    /// Those of all devices but serial ports.
+    Most,
+    /// Only the watchdog's.
+    Watchdog,
+}
+
+/// A device manager that runs: the capability to end it, and to call it.
+pub struct Manager {
+    handle: usize,
+    pub devices: usize,
+}
+
+impl Manager {
+    /// Start it with the drivers of all but serial ports, and have the machine's watchdog,
+    /// if it has one, wait for `PATIENCE`.
+    pub fn start(info: &Env) -> Self {
+        Self::start_with(info, Drivers::Most)
+    }
+
+    fn start_with(info: &Env, drivers: Drivers) -> Self {
+        let mut scratch = [0u64; 32];
+        let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
+        let mut message = Builder::new(&mut allocator);
+        let mut root = message.init_root::<devices_bootstrap::Builder>();
+        root.set_endpoint(0);
+        root.set_machine(1);
+        root.set_supervisor(2);
+        root.set_log(3);
+        if drivers == Drivers::Most {
+            root.set_virtio_block(&info.virtio_block_hash);
+            root.set_virtio_random(&info.virtio_random_hash);
+            root.set_virtio_ethernet(&info.virtio_ethernet_hash);
+        }
+        root.set_allwinner_watchdog(&info.allwinner_watchdog_hash);
+
+        let bootstrap = message.get_segments_for_output()[0].to_vec();
+        let component = Component {
+            routes: &[
+                To::Serve,
+                To::Passed(0),
+                To::Supervisor,
+                To::Client("log", "log"),
+            ],
+            exports: &["devices"],
+            // For the drivers, of 2 MiB each.
+            reservation: match drivers {
+                Drivers::Most => 10 << 20,
+                Drivers::Watchdog => 4 << 20,
+            },
+            stack_pages: 16,
+            ..Component::new("devices", &info.devices_hash, &bootstrap)
+        };
+        let started = start(info, &component, &[info.machine]);
+        let (handle, devices) = started.expect("start the device manager");
+        let manager = Manager { handle, devices };
+        if manager.watchdogs() > 0 {
+            let watchdog = manager.watchdog(0).expect("the first watchdog");
+            keep(&watchdog, PATIENCE);
+        }
+        manager
+    }
+
+    /// Run `check` while there is one, for checks that take longer than the machine's
+    /// watchdog waits by itself. For those that don't use the machine's devices: no other
+    /// driver runs, whose memory would come and go in check's account meanwhile.
+    pub fn with<R>(info: &Env, check: impl FnOnce() -> R) -> R {
+        let manager = Manager::start_with(info, Drivers::Watchdog);
+        let result = check();
+        manager.stop();
+        result
+    }
+
+    /// How many disks there are.
+    pub fn count(&self) -> u32 {
+        let mut words = [0; 64];
+        let count = devices::Client(Object::new(self.devices)).block_devices(&mut words, |_, _| ());
+        let count = count.expect("how many disks");
+        count.get().expect("results").get_count()
+    }
+
+    /// How many Ethernet devices there are.
+    pub fn ethernet_devices(&self) -> u32 {
+        let mut words = [0; 64];
+        let mut devices = devices::Client(Object::new(self.devices));
+        let count = devices.ethernet_devices(&mut words, |_, _| ());
+        let count = count.expect("how many Ethernet devices");
+        count.get().expect("results").get_count()
+    }
+
+    /// The disk with number `number`.
+    pub fn disk(&self, number: u32) -> Result<OwnedSlot, Error> {
+        let arrives = OwnedSlot::empty().expect("a slot");
+        let window = Window {
+            space: sap_process::process_slot::CNODE,
+            first: arrives.number(),
+            count: 1,
+        };
+        let object = Object {
+            capability: self.devices,
+            window,
+        };
+        let mut words = [0; 64];
+        let reply = devices::Client(object)
+            .block_device(&mut words, |mut params, _| params.set_number(number))?;
+        let device = reply.get()?.device_slot(&reply.capabilities());
+        let device = device.and_then(OwnedSlot::take);
+        Ok(device.expect("a disk"))
+    }
+
+    /// How many watchdogs there are.
+    pub fn watchdogs(&self) -> u32 {
+        let mut words = [0; 64];
+        let count = devices::Client(Object::new(self.devices)).watchdogs(&mut words, |_, _| ());
+        let count = count.expect("how many watchdogs");
+        count.get().expect("results").get_count()
+    }
+
+    /// The watchdog with number `number`.
+    pub fn watchdog(&self, number: u32) -> Result<OwnedSlot, Error> {
+        let arrives = OwnedSlot::empty().expect("a slot");
+        let window = Window {
+            space: sap_process::process_slot::CNODE,
+            first: arrives.number(),
+            count: 1,
+        };
+        let object = Object {
+            capability: self.devices,
+            window,
+        };
+        let mut words = [0; 64];
+        let reply = devices::Client(object)
+            .watchdog(&mut words, |mut params, _| params.set_number(number))?;
+        let device = reply.get()?.device_slot(&reply.capabilities());
+        let device = device.and_then(OwnedSlot::take);
+        Ok(device.expect("a watchdog"))
+    }
+
+    /// End it, and its drivers with it.
+    pub fn stop(self) {
+        stop(self.handle);
+        assert_eq!(wait(self.handle), Ok(Ended::Stopped));
+        let _ = slots::slot(self.devices).delete();
+        slots::free_range(self.handle, 2);
+    }
+}
+
+/// Have `watchdog` wait for `seconds` from now.
+fn keep(watchdog: &OwnedSlot, seconds: u32) {
+    let mut words = [0; 64];
+    let mut watchdog = watchdog::Client(Object::new(watchdog.number()));
+    let kept = watchdog.keep(&mut words, |mut params, _| params.set_seconds(seconds));
+    kept.map(drop).expect("have the watchdog wait");
+}

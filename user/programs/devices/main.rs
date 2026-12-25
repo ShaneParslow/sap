@@ -4,8 +4,9 @@
 //!
 //! - `machine` has the capability to all devices, and makes from it what one
 //!   driver needs: a device's registers, its interrupt, and memory for DMA.
-//! - `virtio` finds the virtio devices in the device tree and looks at what each
-//!   is, which only the device itself says.
+//! - `tree` finds the board's own devices in the device tree.
+//! - `virtio` finds the virtio devices there, and looks at what each is, which only
+//!   the device itself says.
 //! - `driver` starts a driver, through the supervisor.
 //!
 //! What it gives to drivers stays its own, or the machine's. So a driver that
@@ -27,11 +28,19 @@ extern crate alloc;
 
 mod driver;
 mod machine;
+mod tree;
 mod virtio;
 
 /// Generated from the component schemas of `devices` and of the drivers
 /// (`user/programs/<name>/<name>.capnp`).
 mod components {
+    #[allow(clippy::all, dead_code)]
+    pub mod allwinner_watchdog_capnp {
+        include!(concat!(
+            env!("OUT_DIR"),
+            "/allwinner-watchdog/allwinner_watchdog_capnp.rs"
+        ));
+    }
     #[allow(clippy::all, dead_code)]
     pub mod devices_capnp {
         include!(concat!(env!("OUT_DIR"), "/devices/devices_capnp.rs"));
@@ -81,7 +90,7 @@ use sap_rt::slots::{self, slot};
 use sap_rt::{account, print, println, startup, untyped};
 use sap_virtio::device;
 
-use crate::driver::Driver;
+use crate::driver::{Driver, Kind};
 use crate::machine::Machine;
 
 #[unsafe(no_mangle)]
@@ -102,12 +111,14 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let ethernet = bootstrap.get_virtio_ethernet();
     let serial = bootstrap.get_virtio_serial();
     let random = bootstrap.get_virtio_random();
+    let watchdog = bootstrap.get_allwinner_watchdog();
     // Whoever starts this may leave some out, and those devices are left alone.
     let drivers = [
         driver::block(block.expect("devices: a driver's hash")),
         driver::ethernet(ethernet.expect("devices: a driver's hash")),
         driver::serial(serial.expect("devices: a driver's hash")),
         driver::random(random.expect("devices: a driver's hash")),
+        driver::watchdog(watchdog.expect("devices: a driver's hash")),
     ];
     let drivers: Vec<Driver> = drivers.into_iter().filter(Driver::is_there).collect();
     let supervisor = import(bootstrap.get_supervisor());
@@ -148,6 +159,7 @@ struct Service {
     ethernet_devices: Vec<usize>,
     serial_ports: Vec<usize>,
     random_devices: Vec<usize>,
+    watchdogs: Vec<usize>,
 }
 
 impl Service {
@@ -156,20 +168,24 @@ impl Service {
     /// can't be had is reported and left out.
     fn start(machine: usize, supervisor: usize, drivers: &[Driver]) -> Self {
         let mut machine = Machine::open(machine).expect("devices: the machine");
-        let kinds: Vec<u32> = drivers.iter().map(|driver| driver.kind).collect();
-        let found = virtio::devices(&mut machine, &kinds);
-        // Each was reset, so nothing writes to the memory for DMA any more.
+        let kinds: Vec<Kind> = drivers.iter().map(|driver| driver.kind).collect();
+        let mut found = virtio::devices(&mut machine, &kinds);
+        // Each was reset, so nothing writes to the memory for DMA any more: only virtio
+        // devices are given any.
         let mut memory = machine.dma_memory().expect("devices: memory for DMA");
+
+        found.extend(tree::devices(&mut machine, &kinds));
 
         let mut service = Service::default();
         for place in &found {
             let driver = drivers.iter().find(|driver| driver.kind == place.kind);
             let driver = driver.expect("devices: only kinds with a driver are looked for");
             let devices = match place.kind {
-                device::BLOCK => &mut service.disks,
-                device::NETWORK => &mut service.ethernet_devices,
-                device::ENTROPY => &mut service.random_devices,
-                _ => &mut service.serial_ports,
+                Kind::Virtio(device::BLOCK) => &mut service.disks,
+                Kind::Virtio(device::NETWORK) => &mut service.ethernet_devices,
+                Kind::Virtio(device::ENTROPY) => &mut service.random_devices,
+                Kind::Virtio(_) => &mut service.serial_ports,
+                Kind::Named(_) => &mut service.watchdogs,
             };
             match driver.start(supervisor, &machine, &mut memory, place, devices.len()) {
                 Ok(device) => devices.push(device),
@@ -177,11 +193,12 @@ impl Service {
             }
         }
         println!(
-            "{} disks, {} Ethernet devices, {} serial ports, {} random devices",
+            "{} disks, {} Ethernet devices, {} serial ports, {} random devices, {} watchdogs",
             service.disks.len(),
             service.ethernet_devices.len(),
             service.serial_ports.len(),
-            service.random_devices.len()
+            service.random_devices.len(),
+            service.watchdogs.len()
         );
         service
     }
@@ -276,6 +293,29 @@ impl devices::Server for Service {
         gives: &mut Gives,
     ) -> Result<(), Exception> {
         let device = numbered(&self.ethernet_devices, params.get_number())?;
+        results.give_device(gives, device);
+        Ok(())
+    }
+
+    fn watchdogs(
+        &mut self,
+        _: &Request,
+        _: methods::watchdogs_params::Reader,
+        mut results: methods::watchdogs_results::Builder,
+        _: &mut Gives,
+    ) -> Result<(), Exception> {
+        results.set_count(self.watchdogs.len() as u32);
+        Ok(())
+    }
+
+    fn watchdog(
+        &mut self,
+        _: &Request,
+        params: methods::watchdog_params::Reader,
+        mut results: methods::watchdog_results::Builder,
+        gives: &mut Gives,
+    ) -> Result<(), Exception> {
+        let device = numbered(&self.watchdogs, params.get_number())?;
         results.give_device(gives, device);
         Ok(())
     }
