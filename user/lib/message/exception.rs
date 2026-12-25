@@ -10,6 +10,11 @@ use crate::value;
 const REASON: usize = 80;
 
 /// What a caller may do about an exception.
+///
+/// TODO: say whether a call that failed with `Disconnected` may have run. It is the same now
+/// for one that was never sent and one whose answer was lost, so a caller has to take it that
+/// it may have. Needed before programs depend on objects of other machines (sap-docs,
+/// `design/interfaces.md` §Failure semantics).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// The call is wrong, or something went wrong: asking again won't help.
