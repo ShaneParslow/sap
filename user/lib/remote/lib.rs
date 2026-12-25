@@ -204,6 +204,18 @@ pub struct Connection<Object> {
     output: Vec<u8>,
 }
 
+/// The message that tells another machine why there is no connection with it: all that is
+/// sent then, whatever it says.
+pub fn refusal(reason: &str) -> Vec<u8> {
+    let size = SMALL + reason.len() / size_of::<u64>() + 1;
+    let words = payload::write(size, |message| {
+        Exception::failed(reason).write(message.init_abort());
+    });
+    let mut output = Vec::new();
+    stream::append(&mut output, &words);
+    output
+}
+
 impl<Object: Clone> Connection<Object> {
     /// A new one, whose other end begins with `first`. It takes messages of up to
     /// `longest` words.
@@ -234,9 +246,7 @@ impl<Object: Clone> Connection<Object> {
             Err(Error::TooLong) => "a message longer than sap takes",
             Err(Error::OutOfMemory) => "sap is out of memory",
         };
-        self.send(SMALL, |message| {
-            Exception::failed(reason).write(message.init_abort());
-        });
+        self.output.extend(refusal(reason));
         result
     }
 

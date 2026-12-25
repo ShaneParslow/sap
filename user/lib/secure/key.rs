@@ -3,6 +3,7 @@
 
 use alloc::boxed::Box;
 use core::fmt;
+use core::str::FromStr;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use snow::params::{CipherChoice, DHChoice, HashChoice};
@@ -23,6 +24,29 @@ impl fmt::Display for PublicKey {
 impl fmt::Debug for PublicKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "PublicKey({self})")
+    }
+}
+
+/// The text isn't one of a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotAKey;
+
+impl FromStr for PublicKey {
+    type Err = NotAKey;
+
+    fn from_str(text: &str) -> Result<Self, NotAKey> {
+        let digits = text.as_bytes();
+        if digits.len() != 64 {
+            return Err(NotAKey);
+        }
+        let mut key = [0; 32];
+        for (byte, digits) in key.iter_mut().zip(digits.chunks(2)) {
+            for &digit in digits {
+                let value = char::from(digit).to_digit(16).ok_or(NotAKey)?;
+                *byte = *byte << 4 | value as u8;
+            }
+        }
+        Ok(PublicKey(key))
     }
 }
 

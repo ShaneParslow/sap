@@ -39,7 +39,7 @@ use core::mem;
 use snow::params::NoiseParams;
 use snow::{Builder, HandshakeState, TransportState};
 
-pub use key::{KeyPair, PublicKey};
+pub use key::{KeyPair, NotAKey, PublicKey};
 
 use key::{Once, Resolver};
 

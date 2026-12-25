@@ -29,9 +29,11 @@ use sap_rt::slots::OwnedSlot;
 use sap_rt::sys::time;
 use sap_rt::threads::Threads;
 use sap_rt::timer::Alarm;
+use sap_secure::Secure;
 
 use crate::by_kernel;
 use crate::held::{Held, Incoming, Number, Outgoing, Struct};
+use crate::identity::Identity;
 use crate::long_calls::LongCalls;
 use crate::stubs::Stubs;
 use crate::work::{Call, Done, Event, Job, Jobs};
@@ -60,9 +62,13 @@ pub struct Shared {
 pub struct Bridge {
     /// What the other machine is given.
     object: Arc<OwnedSlot>,
+    identity: Identity,
     port: serial_port::Client<Object>,
     decoder: Decoder,
-    /// Who is at the other end, if somebody is, and how many there were.
+    /// A connection whose other end hasn't shown yet who it is.
+    arriving: Option<Arriving>,
+    /// Who is at the other end, if somebody is, and how many there were. Never beside
+    /// `arriving`.
     client: Option<Client>,
     clients: u64,
     stubs: Stubs,
@@ -94,6 +100,7 @@ pub struct Bridge {
 /// What this program needs from its start.
 pub struct Start {
     pub object: OwnedSlot,
+    pub identity: Identity,
     /// The serial port's capability.
     pub port: usize,
     pub endpoint: usize,
@@ -107,9 +114,17 @@ pub struct Start {
     pub second: u64,
 }
 
-/// The program on the other machine: a connection on the line, and in it one of RPC.
+/// A connection on the line, and in it an encrypted one that isn't done with the handshake.
+struct Arriving {
+    session: Session,
+    secure: Secure,
+}
+
+/// The program on the other machine: a connection on the line, in that an encrypted one,
+/// and in that one of RPC.
 struct Client {
     session: Session,
+    secure: Secure,
     connection: Connection<Arc<Held>>,
     number: u64,
     /// The object it gives, for calls on this program's export.
@@ -132,8 +147,10 @@ impl Bridge {
     pub fn new(start: Start) -> Self {
         Bridge {
             object: Arc::new(start.object),
+            identity: start.identity,
             port: serial_port::Client(Object::new(start.port)),
             decoder: Decoder::new(),
+            arriving: None,
             client: None,
             clients: 0,
             stubs: Stubs::new(start.endpoint),
@@ -157,12 +174,18 @@ impl Bridge {
             // Who opens a connection has the line now, whatever became of the last one.
             // TODO: have the port tell when the line is closed: whoever goes without a
             // goodbye has their capabilities held here until the next one comes.
-            let is_known = self.client.as_ref().is_some_and(|c| c.session.has(&frame));
+            let is_clients = self.client.as_ref().is_some_and(|c| c.session.has(&frame));
+            let arriving = self.arriving.as_ref();
+            let is_known = is_clients || arriving.is_some_and(|a| a.session.has(&frame));
             if !is_known && !self.accept(&frame) {
                 self.write(&Session::refuse(&frame));
                 continue;
             }
-            self.receive_frame(frame);
+
+            match self.arriving.take() {
+                Some(arriving) => self.receive_arriving(arriving, frame),
+                None => self.receive_frame(frame),
+            }
         }
     }
 
@@ -173,18 +196,48 @@ impl Bridge {
             return false;
         };
         self.end();
+        self.arriving = Some(Arriving {
+            session,
+            secure: self.identity.accept(),
+        });
+        true
+    }
+
+    /// Act on `frame`, the next of the connection `arriving`, which has the line. Once the
+    /// other end has shown who it is, and may be there, it is the client.
+    fn receive_arriving(&mut self, mut arriving: Arriving, frame: Frame) {
+        let Arriving { session, secure } = &mut arriving;
+        let received = session.receive(frame).ok();
+        let Some(Ok(content)) = received.map(|bytes| secure.receive(&bytes)) else {
+            let end = session.end();
+            return self.write(&end);
+        };
+        self.write(&encrypted(session, secure));
+
+        let Some(other) = secure.other() else {
+            self.arriving = Some(arriving);
+            return;
+        };
+        if !self.identity.admits(other) {
+            println!("somebody with the key {other} isn't let in");
+            secure.send(&sap_remote::refusal("this machine isn't for you"));
+            self.write(&encrypted(session, secure));
+            let end = session.end();
+            return self.write(&end);
+        }
 
         self.clients += 1;
         let events = &self.shared.events;
         let first = Held::new(self.object.clone(), Number::Unasked, true, events);
         self.client = Some(Client {
-            session,
+            session: arriving.session,
+            secure: arriving.secure,
             connection: Connection::new(first, LONGEST),
             number: self.clients,
             first: First::Unasked,
             callers: BTreeMap::new(),
         });
-        true
+        self.receive_content(&content);
     }
 
     /// Act on `frame`, the next of the connection there is.
@@ -201,8 +254,21 @@ impl Bridge {
                 return self.end();
             }
         };
+        match client.secure.receive(&bytes) {
+            Ok(content) => self.receive_content(&content),
+            Err(error) => {
+                println!("the other end is cut off: {error:?}");
+                self.end();
+            }
+        }
+    }
 
-        match client.connection.receive(&bytes) {
+    /// Act on `content`, the next that the client says.
+    fn receive_content(&mut self, content: &[u8]) {
+        let Some(client) = &mut self.client else {
+            return;
+        };
+        match client.connection.receive(content) {
             Ok(()) => self.act(),
             Err(sap_remote::Error::Ended) => self.end(),
             Err(error) => {
@@ -236,10 +302,9 @@ impl Bridge {
             return;
         };
         let output = client.connection.take_output();
-        if !output.is_empty() {
-            let frames = client.session.send(&output);
-            self.write(&frames);
-        }
+        client.secure.send(&output);
+        let frames = encrypted(&mut client.session, &mut client.secure);
+        self.write(&frames);
     }
 
     /// Write `bytes` to the port. If its driver fails, the other end finds something
@@ -262,6 +327,9 @@ impl Bridge {
     /// End the connection there is, if there is one. What it had of sap's objects goes,
     /// and what sap had of its own is nothing any more.
     fn end(&mut self) {
+        if let Some(mut arriving) = self.arriving.take() {
+            self.write(&arriving.session.end());
+        }
         self.send();
         let Some(mut client) = self.client.take() else {
             return;
@@ -545,6 +613,16 @@ impl Serve for Bridge {
     fn next_reply(&mut self) -> usize {
         self.replies.take().expect("bridge: a reply object")
     }
+}
+
+/// What to send over the line for what `secure` has to send: nothing if that is nothing, as
+/// a frame without anything in it is a goodbye.
+fn encrypted(session: &mut Session, secure: &mut Secure) -> Vec<u8> {
+    let output = secure.take_output();
+    if output.is_empty() {
+        return output;
+    }
+    session.send(&output)
 }
 
 /// What orders the calls on an object: where it is.

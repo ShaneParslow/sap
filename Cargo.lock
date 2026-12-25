@@ -65,9 +65,11 @@ dependencies = [
  "sap-interfaces",
  "sap-line",
  "sap-process",
+ "sap-random",
  "sap-remote",
  "sap-rpc",
  "sap-rt",
+ "sap-secure",
 ]
 
 [[package]]

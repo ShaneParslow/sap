@@ -15,9 +15,11 @@ sap-channel = { path = "../../lib/channel" }
 sap-interfaces = { path = "../../lib/interfaces" }
 sap-line = { path = "../../lib/line" }
 sap-process = { path = "../../lib/process" }
+sap-random = { path = "../../lib/random" }
 sap-remote = { path = "../../lib/remote" }
 sap-rpc = { path = "../../lib/rpc" }
 sap-rt = { path = "../../lib/rt" }
+sap-secure = { path = "../../lib/secure" }
 
 [build-dependencies]
 sap-bindings = { path = "../../../tools/bindings" }

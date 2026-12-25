@@ -5,13 +5,16 @@
 # the objects it is given.
 
 using Resolver = import "/system/resolver.capnp";
+using Bridge = import "/programs/bridge/bridge.capnp";
 using Peer = import "/programs/peer/peer.capnp";
 
 const peer :Peer.PeerBootstrap = (mode = (askOthers = void));
 
+const bridge :Bridge.BridgeBootstrap = (access = (anybody = void));
+
 const request :Resolver.Request = (
   components = [
-    (name = "bridge", program = "bridge", onEnd = restart,
+    (name = "bridge", program = "bridge", settingsConstant = "bridge", onEnd = restart,
      routes = [(field = "object", export = (component = "peer", name = "service")),
                (field = "devices", export = (component = "devices", name = "devices"))]),
     (name = "peer", program = "peer", settingsConstant = "peer", onEnd = restart,

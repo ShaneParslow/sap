@@ -186,6 +186,16 @@ fn public_keys_are_x25519s() {
     assert_eq!(KeyPair::new(private).public().to_string(), public);
 }
 
+#[test]
+fn keys_are_read_as_they_are_written() {
+    let key = public(ALICE);
+    assert_eq!(key.to_string().parse(), Ok(key));
+    let not_keys = ["", "12", &"g".repeat(64), &"+1".repeat(32), &"1".repeat(65)];
+    for text in not_keys {
+        assert_eq!(text.parse::<PublicKey>(), Err(NotAKey));
+    }
+}
+
 fn hex(text: &str) -> [u8; 32] {
     core::array::from_fn(|i| u8::from_str_radix(&text[2 * i..2 * i + 2], 16).unwrap())
 }

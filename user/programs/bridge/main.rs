@@ -3,7 +3,8 @@
 //! (`bridge.capnp`).
 //!
 //! `sap_remote` is the protocol between the machines, standard Cap'n Proto RPC, and
-//! `sap_line` tells the bytes of one connection from those of the next. This program
+//! `sap_line` tells the bytes of one connection from those of the next. In between,
+//! `sap_secure` encrypts them, and says who is at the other end (`identity`). This program
 //! carries them to and from the port (`interfaces/system/serial.capnp`), and makes the
 //! calls. To sap's servers it is a client like any other, which holds the capabilities
 //! the other machine uses (`held`), for as long as that has a use for them. To sap's
@@ -30,6 +31,7 @@ extern crate alloc;
 mod bridge;
 mod by_kernel;
 mod held;
+mod identity;
 mod long_calls;
 mod on_channel;
 mod stubs;
@@ -50,6 +52,7 @@ use alloc::vec;
 
 use capnp::message::{Reader, ReaderOptions, SegmentArray};
 use components::bridge_capnp::bridge_bootstrap;
+use sap_interfaces::component_capnp::NO_IMPORT;
 use sap_interfaces::rpc::{devices, serial_port};
 use sap_process::process_slot;
 use sap_rpc::{Error, Listener, NoChannels, Object, Window};
@@ -64,6 +67,7 @@ use sap_rt::timers::Timer;
 use sap_rt::{notification, print, println, startup, tcb};
 
 use bridge::{Bridge, Shared, Start};
+use identity::Identity;
 use long_calls::LongCalls;
 use work::{Event, Jobs};
 
@@ -89,6 +93,16 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let endpoint = import(bootstrap.get_endpoint());
     let port = serial_port(import(bootstrap.get_devices())).expect("bridge: the serial port");
     let object = OwnedSlot::take(import(bootstrap.get_object())).expect("bridge: its object");
+
+    let state = bootstrap.get_state();
+    let state = (state != NO_IMPORT).then(|| import(state));
+    let access = bootstrap
+        .get_access()
+        .which()
+        .expect("bridge: who may connect");
+    let identity = Identity::open(import(bootstrap.get_random()), state, access);
+    let identity = identity.expect("bridge: the machine's key");
+    let key = identity.public();
 
     // What the threads wait for, and the locks of what they share.
     let mut notifications = Pool::new(object::NOTIFICATION);
@@ -149,6 +163,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     };
     let mut bridge = Bridge::new(Start {
         object,
+        identity,
         port: port.number(),
         endpoint,
         shared,
@@ -157,7 +172,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
         timer: timer.number(),
         second: startup.timer_hz,
     });
-    println!("ready for the other end of the serial port");
+    println!("ready for the other end of the serial port, with the key {key}");
 
     // TODO: channels for its clients, for calls longer than the kernel's messages: they
     // need answers that are postponed on a channel.

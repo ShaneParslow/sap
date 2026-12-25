@@ -5,18 +5,22 @@
 #
 #   SAP_BOOT=linux SAP_SERIAL=target/serial.sock cargo run
 #
-# Whoever opens the socket gets the store's top lasting account, and so all of the
-# store: a request of one's own would give an account under it.
+# Whoever opens the socket gets the store's top lasting account, and so all of the store
+# but what is in its parts: a request of one's own would give one of those.
 
 using Resolver = import "/system/resolver.capnp";
+using Bridge = import "/programs/bridge/bridge.capnp";
 using Store = import "/programs/store/store.capnp";
 
 const store :Store.StoreBootstrap = (makeVolume = true);
 
+const bridge :Bridge.BridgeBootstrap = (access = (anybody = void));
+
 const request :Resolver.Request = (
   components = [
-    (name = "bridge", program = "bridge", onEnd = restart,
+    (name = "bridge", program = "bridge", settingsConstant = "bridge", onEnd = restart,
      routes = [(field = "object", export = (component = "store", name = "lasting")),
+               (field = "state", export = (component = "store", name = "lasting", part = 1)),
                (field = "devices", export = (component = "devices", name = "devices"))]),
     (name = "store", program = "store", settingsConstant = "store", onEnd = restart,
      routes = [(field = "devices", export = (component = "devices", name = "devices"))]),

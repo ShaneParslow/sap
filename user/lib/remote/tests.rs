@@ -361,6 +361,26 @@ fn other_messages() {
 }
 
 #[test]
+fn refused() {
+    // A long reason is cut off.
+    for length in [0, 1, 8, 80, 200] {
+        let reason = "x".repeat(length);
+        let mut input = stream::Input::new(1000);
+        input.add(&crate::refusal(&reason)).unwrap();
+        let message = input.next().unwrap().expect("a whole message");
+        let (_, Said::Aborted(said)) = said(&message.segments()) else {
+            panic!("another kind of message");
+        };
+        assert!(reason.starts_with(&said) && said.len() >= length.min(80));
+        drop(message);
+        assert!(input.next().unwrap().is_none(), "and no other");
+    }
+
+    let refusal = crate::refusal("this machine isn't for you");
+    assert_eq!(Served::new().receive(&refusal), Err(Error::Ended));
+}
+
+#[test]
 fn malformed() {
     let ends = |bytes: &[u8]| Served::new().receive(bytes).unwrap_err();
     let malformed = Error::Malformed;
