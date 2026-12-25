@@ -1,6 +1,7 @@
 //! Ending a composition in good order (`Instance.finish` in
-//! `interfaces/system/supervisor.capnp`), so that its members can save what they want to
-//! keep, and still have the servers they use for that.
+//! `interfaces/system/supervisor.capnp`; `crate::power` for the supervisor's own), so that
+//! its members can save what they want to keep, and still have the servers they use for
+//! that.
 //!
 //! A member that says it can finish (`Component.finishes`) is asked to, by a signal, and
 //! ends by itself, however long that takes; any other is stopped. A member is asked only
@@ -17,39 +18,58 @@ use sap_channel::signal;
 use sap_rt::abi::rights;
 use sap_rt::notification;
 
-use crate::instance::{End, Instance};
+use crate::compose::Scope;
+use crate::instance::{End, Instance, LOADER};
 use crate::objects::{drop_original, slot};
 use crate::supervisor::{StartError, Supervisor};
 
 impl Supervisor {
-    /// Have composition `c`, which exists, end in good order. Nothing can be added to it
-    /// any more, and what was added and not started never is.
-    pub fn finish_composed(&mut self, c: usize) {
-        let composed = self.composed_mut(c);
-        if composed.ended.is_some() || composed.is_finishing {
-            return;
+    /// Have the composition `scope`, which exists, end in good order. Nothing can be added
+    /// to it any more, and what was added and not started never is. When its own has ended,
+    /// the supervisor exits.
+    pub fn finish(&mut self, scope: Scope) {
+        match scope {
+            Scope::Root => {
+                self.is_finishing = true;
+                self.pending.clear();
+            }
+            Scope::Composed(c) => {
+                let composed = self.composed_mut(c);
+                if composed.ended.is_some() || composed.is_finishing {
+                    return;
+                }
+                composed.is_finishing = true;
+                composed.pending.clear();
+                let compositions = core::mem::take(&mut composed.compositions);
+                if compositions != 0 {
+                    drop_original(compositions);
+                }
+            }
         }
-        composed.is_finishing = true;
-        composed.pending.clear();
-        let compositions = core::mem::take(&mut composed.compositions);
-        if compositions != 0 {
-            drop_original(compositions);
-        }
-        self.ask_next(c);
+        self.ask_next(scope);
     }
 
-    /// If composition `c` is finishing, ask those members to that no other one needs any
-    /// more. It has ended if there are none left.
-    pub fn ask_next(&mut self, c: usize) {
-        loop {
-            let composed = self.composed[c].as_ref();
-            if !composed.is_some_and(|c| c.is_finishing && c.ended.is_none()) {
-                return;
+    /// Whether `scope` is ending in good order, and hasn't ended.
+    fn is_finishing(&self, scope: Scope) -> bool {
+        match scope {
+            Scope::Root => self.is_finishing,
+            Scope::Composed(c) => {
+                let composed = self.composed[c].as_ref();
+                composed.is_some_and(|c| c.is_finishing && c.ended.is_none())
             }
+        }
+    }
 
-            let members = self.members_running(c);
+    /// If the composition `scope` is finishing, ask those members to that no other one
+    /// needs any more. It has ended if there are none left.
+    pub fn ask_next(&mut self, scope: Scope) {
+        while self.is_finishing(scope) {
+            let members = self.members_running(scope);
             if members.is_empty() {
-                self.end_composed(c, End::Stopped, true);
+                match scope {
+                    Scope::Root => self.exit(),
+                    Scope::Composed(c) => self.end_composed(c, End::Stopped, true),
+                }
                 return;
             }
 
@@ -77,11 +97,13 @@ impl Supervisor {
         }
     }
 
-    /// The indices of the instances that are members of composition `c`.
-    fn members_running(&self, c: usize) -> Vec<usize> {
+    /// The indices of the instances that are members of the composition `scope`. The loader
+    /// isn't one: others may start something to the end.
+    fn members_running(&self, scope: Scope) -> Vec<usize> {
         let instances = self.instances.iter().enumerate();
-        let is_member = |instance: &Instance| instance.composed == Some(c);
+        let is_member = |instance: &Instance| Scope::of(instance) == scope;
         instances
+            .filter(|&(index, _)| index != LOADER)
             .filter(|(_, instance)| instance.as_ref().is_some_and(is_member))
             .map(|(index, _)| index)
             .collect()

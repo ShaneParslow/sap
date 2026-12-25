@@ -497,6 +497,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "session"
+version = "0.1.0"
+dependencies = [
+ "capnp 0.27.2",
+ "sap-bindings",
+ "sap-interfaces",
+ "sap-process",
+ "sap-rpc",
+ "sap-rt",
+]
+
+[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -10,14 +10,15 @@
 //! An argument is one particular capability that whoever starts the component
 //! means, so only the request can say what it is: one it leaves out is an
 //! error, even if something serves its interface, unless the program can do
-//! without.
+//! without. In the same way a program can do without something of the supervisor's
+//! that the request doesn't grant it.
 
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use sap_interfaces::component_capnp::import;
-use sap_interfaces::resolver_capnp::{binding, wanted};
+use sap_interfaces::resolver_capnp::{binding, grant, request, wanted};
 use sap_interfaces::supervisor_capnp::OnEnd;
 use sap_process::parent;
 
@@ -97,9 +98,12 @@ pub enum Route {
     Held(String),
     /// The Supervisor interface.
     Supervisor,
-    /// Nothing: an argument that the request leaves out.
+    /// Nothing: an argument that the request leaves out, or something it doesn't grant.
     None,
 }
+
+/// What a request grants.
+type Grants<'a> = capnp::struct_list::Reader<'a, grant::Owned>;
 
 /// Refuse a request because `what` in it can't be read.
 fn malformed(what: &str) -> Refused {
@@ -116,12 +120,17 @@ fn name<'a>(field: capnp::Result<capnp::text::Reader<'a>>, what: &str) -> Result
     Ok(name)
 }
 
-/// Plan the components of `wanted` and everything they need, which comes
+/// Plan the components that `request` wants and everything they need, which comes
 /// after them.
 pub fn plan<'a>(
     programs: &Programs<'a>,
-    wanted: capnp::struct_list::Reader<'a, wanted::Owned>,
+    request: request::Reader<'a>,
 ) -> Result<Vec<Planned<'a>>, Refused> {
+    let wanted = request
+        .get_components()
+        .map_err(|_| malformed("components"))?;
+    let grants = request.get_grants().map_err(|_| malformed("grants"))?;
+
     let mut planned = Vec::new();
     for component in wanted.iter() {
         planned.push(Planned::from_request(programs, component)?);
@@ -130,7 +139,7 @@ pub fn plan<'a>(
     // Binding a component's imports can plan more components, bound in turn.
     let mut next = 0;
     while next < planned.len() {
-        planned[next].routes = bind_imports(&mut planned, programs, next)?;
+        planned[next].routes = bind_imports(&mut planned, programs, grants, next)?;
         next += 1;
     }
     Ok(planned)
@@ -201,6 +210,7 @@ impl<'a> Planned<'a> {
 fn bind_imports<'a>(
     planned: &mut Vec<Planned<'a>>,
     programs: &Programs<'a>,
+    grants: Grants<'a>,
     index: usize,
 ) -> Result<Vec<Route>, Refused> {
     let manifest = planned[index].program.manifest;
@@ -230,14 +240,26 @@ fn bind_imports<'a>(
 
             import::Serves(()) => Route::Serve,
 
-            import::Held(held) => match text(held).ok_or_else(|| malformed("a held name"))? {
-                "supervisor" => Route::Supervisor,
-                held => Route::Held(held.into()),
-            },
+            import::Held(held) => {
+                let held = text(held).ok_or_else(|| malformed("a held name"))?;
+                let is_granted = is_granted(grants, &planned[index].name, held);
+                match held {
+                    _ if import.get_is_optional() && !is_granted => Route::None,
+                    "supervisor" => Route::Supervisor,
+                    held => Route::Held(held.into()),
+                }
+            }
         };
         routes.push(route);
     }
     Ok(routes)
+}
+
+/// Whether one of `grants` is of what the supervisor holds as `held`, to `component`.
+fn is_granted(grants: Grants, component: &str, held: &str) -> bool {
+    grants.iter().any(|grant| {
+        text(grant.get_component()) == Some(component) && text(grant.get_held()) == Some(held)
+    })
 }
 
 /// What the request says the import `field` of `planned[index]` is, if it

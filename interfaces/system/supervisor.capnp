@@ -100,7 +100,8 @@ enum OnEnd {
   # Destroy the instance and forget it.
   forget @0;
   # End the composition it belongs to, as it ended: every other member is
-  # stopped, and whoever waits for the composition hears this member's end.
+  # stopped, and whoever waits for the composition hears this member's end. In one that is
+  # finishing (`Instance.finish`), the others end in good order first.
   # In the supervisor's own composition this ends the supervisor, which
   # exits with 0 if the instance did, and needs a grant.
   endComposition @1;

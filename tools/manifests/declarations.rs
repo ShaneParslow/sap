@@ -280,8 +280,8 @@ fn write_fields(
         out.set_field(*name);
         out.set_offset(*offset);
         assert!(
-            !is_optional || *annotation == "argument",
-            "{display}.{name}: only an argument is optional"
+            !is_optional || ["argument", "held"].contains(annotation),
+            "{display}.{name}: only an argument, or what is held, is optional"
         );
         out.set_is_optional(*is_optional);
         match *annotation {

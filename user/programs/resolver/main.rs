@@ -164,10 +164,7 @@ fn resolve<'s>(
     compositions: usize,
 ) -> Result<Composition<'s>, Refused> {
     let mut composition = supervisor.composition(compositions)?;
-    let wanted = request
-        .get_components()
-        .map_err(|_| refused("malformed: components"))?;
-    let planned = plan::plan(programs, wanted)?;
+    let planned = plan::plan(programs, request)?;
 
     // Every bootstrap first: nothing is added unless all of them can be.
     let mut bootstraps = Vec::new();

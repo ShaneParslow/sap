@@ -21,6 +21,7 @@ use sap_rpc::{Exception, Gives, Request};
 use sap_rt::abi::message::MAX_EXTRA_CAPS;
 
 use crate::exports::ExportId;
+use crate::instance::Instance;
 use crate::launch::routes;
 use crate::memory::Memory;
 use crate::message::{Kept, text};
@@ -39,10 +40,17 @@ fn check_length(component: component::Reader, length: usize) -> Result<(), Start
 }
 
 /// Which composition: the supervisor's own, or a runtime one, by index.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
     Root,
     Composed(usize),
+}
+
+impl Scope {
+    /// The one that `instance` is a member of.
+    pub fn of(instance: &Instance) -> Scope {
+        instance.composed.map_or(Scope::Root, Scope::Composed)
+    }
 }
 
 /// The `Compositions` of `scope`, for one call.

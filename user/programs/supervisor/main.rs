@@ -55,6 +55,7 @@ mod memory;
 mod message;
 mod objects;
 mod overhead;
+mod power;
 mod serve;
 mod supervisor;
 
@@ -81,6 +82,7 @@ use sap_rt::{account, startup, tcb, timer};
 
 use crate::memory::Memory;
 use crate::objects::{new_badged, new_object, new_slot, slot};
+use crate::power::How;
 use crate::serve::Service;
 use crate::supervisor::{Objects, Supervisor};
 
@@ -143,6 +145,10 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
         .compositions()
         .expect("supervisor: its compositions");
     supervisor.hold("compositions", compositions);
+    for (name, how) in [("power", How::InOrder), ("powerAtOnce", How::AtOnce)] {
+        let power = supervisor.power(how);
+        supervisor.hold(name, power.expect("supervisor: its power"));
+    }
     grant(&mut supervisor, bootstrap).expect("supervisor: its grants");
 
     let composition = bootstrap

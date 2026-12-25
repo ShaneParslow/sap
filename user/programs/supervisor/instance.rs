@@ -19,6 +19,7 @@ use sap_rt::abi::fault;
 use sap_rt::sys::time;
 use sap_rt::{exit, println};
 
+use crate::compose::Scope;
 use crate::launch::routes;
 use crate::memory::Memory;
 use crate::message::{Kept, text};
@@ -34,6 +35,9 @@ const MAX_RAPID: u32 = 6;
 /// this long at first, in fractions of a second, and twice as long each time. That
 /// is about a second and a half in all, for something it needs to be there again.
 const WAITS_PER_SECOND: u64 = 20;
+
+/// The index of the loader.
+pub const LOADER: usize = 0;
 
 /// A running component.
 pub struct Instance {
@@ -159,7 +163,7 @@ impl Supervisor {
         }
     }
 
-    /// The loader as instance 0, which whoever started the supervisor started too, in
+    /// The loader as instance `LOADER`, which whoever started the supervisor started too, in
     /// `memory`. The supervisor's composition ends with it: nothing could be started.
     pub fn adopt_loader(&mut self, memory: Memory) -> Result<(), StartError> {
         const NAME: &str = "loader";
@@ -172,7 +176,7 @@ impl Supervisor {
         let loader = loader.into_reader();
 
         let index = free_place(&mut self.instances);
-        assert_eq!(index, 0, "supervisor: the loader comes first");
+        assert_eq!(index, LOADER, "supervisor: the loader comes first");
         self.add_own(loader)?;
         let instance = self.new_instance(index, NAME.into(), loader, memory, None)?;
         self.instances[index] = Some(instance);
@@ -283,18 +287,26 @@ impl Supervisor {
 
     /// Instance `index` has ended for good, as `end`. With one that ends the supervisor's
     /// own composition, so has the supervisor. If its composition is finishing, others may
-    /// be next.
+    /// be next, and nothing but the loader's end ends it before them.
     pub fn end_instance(&mut self, index: usize, end: End) {
         let instance = self.instance(index);
-        let composed = instance.composed;
-        let is_last = instance.on_end == OnEnd::EndComposition && composed.is_none();
+        let scope = Scope::of(instance);
+        let is_last = instance.on_end == OnEnd::EndComposition && scope == Scope::Root;
         self.remove(index, end);
         if is_last {
-            exit((end != End::Exited(0)) as usize);
+            self.main_end.get_or_insert(end);
+            if !self.is_finishing || index == LOADER {
+                self.exit();
+            }
         }
-        if let Some(c) = composed {
-            self.ask_next(c);
-        }
+        self.ask_next(scope);
+    }
+
+    /// Exit, as the supervisor's own composition has ended: with 0 unless one of those
+    /// whose end ends it failed.
+    pub fn exit(&self) -> ! {
+        let is_good = matches!(self.main_end, None | Some(End::Exited(0) | End::Stopped));
+        exit(!is_good as usize)
     }
 
     /// Start instance `index` again after it failed, as `end`: at once the first

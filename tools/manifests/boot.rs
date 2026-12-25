@@ -166,12 +166,11 @@ fn resolver_bootstrap(programs: &[Program], request: &Request) -> Vec<u8> {
         });
     }
 
-    // Without the grants: they are for the supervisor, which gives out
-    // nothing because the resolver says so.
+    // The grants in it only tell the resolver what it can ask for: the supervisor goes
+    // by its own copy.
     read_flat(&request.0, |request| {
         let request = request.get_root::<request::Reader>().unwrap();
-        let components = request.get_components().unwrap();
-        root.init_request().set_components(components).unwrap();
+        root.set_request(request).unwrap();
     });
     flat(&message, "the resolver's bootstrap")
 }

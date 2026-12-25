@@ -17,7 +17,7 @@ use sap_rt::timer::Alarm;
 use crate::channels::Channel;
 use crate::composed::Composed;
 use crate::exports::{Client, Server};
-use crate::instance::Instance;
+use crate::instance::{End, Instance};
 use crate::loads::{Ending, Load};
 use crate::message::{Kept, text};
 use crate::objects::{new_object, slot};
@@ -42,6 +42,8 @@ pub const COMPOSITIONS_BADGE: u64 = 5 << 56;
 /// to the `Running` of each load, plus its number.
 pub const LOADING_BADGE: u64 = 6 << 56;
 pub const RUNNING_BADGE: u64 = 7 << 56;
+/// The badges on the capabilities to turn the machine off, each plus `crate::power::How`.
+pub const POWER_BADGE: u64 = 8 << 56;
 
 /// Whoever started the loader gave it the first, and one as instance 0 has.
 const _: () = assert!(LOADING_BADGE == LOADING && INSTANCE_BADGE == LOADERS_PARENT);
@@ -140,6 +142,10 @@ pub struct Supervisor {
     /// Components added through its own `Compositions`, kept until
     /// `enact`.
     pub pending: Vec<Kept>,
+    /// Whether its own composition is ending in good order (`crate::finish`), and how the
+    /// first of its components ended whose end would have ended it.
+    pub is_finishing: bool,
+    pub main_end: Option<End>,
     /// Compositions started at runtime, by index, and none in the places of those
     /// forgotten.
     pub composed: Vec<Option<Composed>>,
@@ -181,6 +187,8 @@ impl Supervisor {
             ending: Vec::new(),
             loader: objects.loader,
             pending: Vec::new(),
+            is_finishing: false,
+            main_end: None,
             composed: Vec::new(),
             spare_replies: Vec::new(),
             alarm: Alarm::new(objects.timer),
@@ -247,6 +255,7 @@ impl Supervisor {
             COMPOSED_BADGE | COMPOSITIONS_BADGE => rpc::compositions::INTERFACE,
             LOADING_BADGE => rpc::loading::INTERFACE,
             RUNNING_BADGE => rpc::running::INTERFACE,
+            POWER_BADGE => rpc::power::INTERFACE,
             _ => return Reply::label(parent::NOT_MINE),
         };
         Reply {

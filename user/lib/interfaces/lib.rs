@@ -128,8 +128,18 @@ pub mod native_capnp {
 }
 
 #[allow(clippy::all)]
+pub mod power_capnp {
+    include!(concat!(env!("OUT_DIR"), "/system/power_capnp.rs"));
+}
+
+#[allow(clippy::all)]
 pub mod resolver_capnp {
     include!(concat!(env!("OUT_DIR"), "/system/resolver_capnp.rs"));
+}
+
+#[allow(clippy::all)]
+pub mod session_capnp {
+    include!(concat!(env!("OUT_DIR"), "/system/session_capnp.rs"));
 }
 
 #[allow(clippy::all)]

@@ -15,6 +15,7 @@ sap ("sap is for sapabilities") is a capability-based operating system built aro
 - `user/lib/message/`, `user/lib/remote/` — what RPC messages consist of, and the protocol between two machines (standard Cap'n Proto RPC). Tested on the host in the same way; the Linux side, and checks of both against each other (`tools/check-machine.sh`), are in `~/src/sap-linux`.
 - `user/programs/devices/` — the device manager: finds devices and starts their drivers (`virtio-block/`, `virtio-serial/`, over `user/lib/virtio/`).
 - `user/programs/bridge/` — carries calls between sap and another machine, both ways, over a serial port (`SAP_BOOT=linux`, or `linux-objects` for the checks, with `SAP_SERIAL=<socket>`). `user/lib/line/` tells connections on the line apart; Linux programs use it too.
+- `user/programs/session/` — what somebody who uses the machine gets as one capability: the launcher, and turning the machine off (`SAP_BOOT=session`).
 - `tools/qemu.sh` — the machine `cargo run` and `tools/test-run.sh` boot: QEMU's virt board with a disk (`SAP_DISK`, `target/disk.img` by default).
 - `tools/board/` — building and booting on real boards (`d1/`: the MangoPi MQ-Pro over USB).
 - `tools/package.sh <name>` — builds a program that isn't in the boot image, to be installed on a running machine (`Launcher.install`): its manifest and image, in `target/packages/`. `user/programs/primes/` is one.

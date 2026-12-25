@@ -163,7 +163,7 @@ impl rpc::instance::Server for Handle<'_> {
         _: finish_results::Builder<'_>,
         _: &mut Gives,
     ) -> Result<(), Exception> {
-        self.supervisor.finish_composed(self.composed);
+        self.supervisor.finish(Scope::Composed(self.composed));
         Ok(())
     }
 }
