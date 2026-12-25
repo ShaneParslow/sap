@@ -2,6 +2,7 @@
 //! whole records of a ring, pieces through a small ring, and page transfer;
 //! for short ones, kernel calls and a channel.
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -11,8 +12,10 @@ use sap_process::process_slot;
 use sap_ring::as_bytes;
 use sap_ring::pages::MAX_LEN;
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
-use sap_rt::abi::{attr, rights};
+use sap_rt::abi::{attr, object, rights};
 use sap_rt::address::mapped;
+use sap_rt::objects::Pool;
+use sap_rt::threads::Threads;
 use sap_rt::{endpoint, println, sys, vspace};
 
 use super::echo::stop_peer;
@@ -188,6 +191,9 @@ pub fn measure_transfer(info: &Env) {
     }
 }
 
+/// Where the stack of the thread that echoes is, used for nothing else.
+const STACK: usize = 0x10_1000_0000;
+
 /// The lengths of the short messages timed, in words.
 const SHORT: [usize; 5] = [1, 4, 16, 64, MAX_MESSAGE_LENGTH];
 
@@ -224,6 +230,34 @@ fn time_calls(info: &Env, label: usize) -> [u64; SHORT.len()] {
     times
 }
 
+/// As `time_calls` with `CALL_REPLY_RECV`, but it is another thread of this process that
+/// answers, so what is missing is the change of address space.
+fn time_thread_calls(info: &Env) -> [u64; SHORT.len()] {
+    let made = |object| Pool::new(object).take().expect("an object");
+    let (ep, reply) = (made(object::ENDPOINT), made(object::REPLY));
+    let echo = move || -> ! {
+        let mut words = [0; MAX_MESSAGE_LENGTH];
+        let mut answer = [0; MAX_MESSAGE_LENGTH];
+        let mut call = endpoint::recv(ep, reply, &mut words);
+        loop {
+            let length = call.expect("a call").info.length();
+            answer[..length].copy_from_slice(&words[..length]);
+            call = endpoint::reply_recv(ep, reply, 0, &answer[..length], &[], &mut words);
+        }
+    };
+    let mut threads = Threads::new(STACK, 4, 255);
+    threads.start(Box::new(echo)).expect("a thread");
+
+    let words: [usize; MAX_MESSAGE_LENGTH] = core::array::from_fn(|i| i * 3 + 1);
+    let mut out = [0; MAX_MESSAGE_LENGTH];
+    SHORT.map(|n| {
+        time(info, |_| {
+            endpoint::call(ep, 0, &words[..n], &[], &mut out).expect("call");
+            assert_eq!(out[..n], words[..n], "the echo");
+        })
+    })
+}
+
 /// As `time_calls`, over a channel alone, each side sleeping on its
 /// notification until the other's message.
 fn time_short_messages(info: &Env) -> [u64; SHORT.len()] {
@@ -248,17 +282,23 @@ fn time_short_messages(info: &Env) -> [u64; SHORT.len()] {
 
 /// Time short messages echoed by another process, by the ways they can
 /// travel: calls answered by REPLY_RECV, calls answered by REPLY and then
-/// RECV, a channel with an empty call to wake the peer, and a channel alone.
+/// RECV, a channel with an empty call to wake the peer, and a channel alone. Before
+/// them, the first of these to another thread of this process.
 pub fn measure_calls(info: &Env) {
+    let thread = time_thread_calls(info);
     let reply_recv = time_calls(info, echo::CALL_REPLY_RECV);
     let reply = time_calls(info, echo::CALL_REPLY);
     let in_ring = time_calls(info, echo::CALL_IN_RING);
     let channel = time_short_messages(info);
 
-    println!("echoes of n words: call (REPLY_RECV), call (REPLY, RECV), ring + call, channel:");
+    println!(
+        "echoes of n words: call to a thread, call (REPLY_RECV), call (REPLY, RECV), \
+         ring + call, channel:"
+    );
     for (i, n) in SHORT.into_iter().enumerate() {
         println!(
-            "  {n:>6} words: {}, {}, {}, {}",
+            "  {n:>6} words: {}, {}, {}, {}, {}",
+            microseconds(thread[i]),
             microseconds(reply_recv[i]),
             microseconds(reply[i]),
             microseconds(in_ring[i]),
