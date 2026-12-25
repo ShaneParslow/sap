@@ -96,14 +96,15 @@ impl Identity {
     }
 
     /// Whether the machine with the key `other` may connect. If this one waits for its
-    /// owner, that is it now.
+    /// owner, that is it now, unless `may_own` says that it can't be.
     ///
     /// Waits for the store then, which never waits for this program.
-    pub fn admits(&mut self, other: PublicKey) -> bool {
+    pub fn admits(&mut self, other: PublicKey, may_own: bool) -> bool {
         match &mut self.access {
             Access::Anybody => true,
             Access::Keys(keys) => keys.contains(&other),
             Access::Owner(Some(owner)) => *owner == other,
+            Access::Owner(None) if !may_own => false,
             Access::Owner(owner @ None) => {
                 let state = self.state.as_mut();
                 let state = state.expect("bridge: a state for the owner");

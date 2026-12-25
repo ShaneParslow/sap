@@ -1,6 +1,7 @@
-//! What this program remembers of the other machine, and what it does for each side: the
-//! main thread, which serves the capabilities that stand for the other machine's objects
-//! (`stubs`), and hears between those calls what the other threads have (`work`).
+//! What this program remembers of the other machines, and what it does for each side: the
+//! main thread, which serves the capabilities that stand for the other machines' objects
+//! (`stubs`), and hears between those calls what the other threads have (`work`), and what
+//! the machines say (`transports`).
 //!
 //! Nothing here waits for a server of sap's. One may be waiting for the other machine
 //! itself, in a call that comes through here.
@@ -11,15 +12,11 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use sap_interfaces::rpc::serial_port;
-use sap_line::{Decoder, Frame, Session};
 use sap_process::parent;
 use sap_remote::{
     CallId, Capability, Connection, Event as Remote, Import, Question, Target, Value,
 };
-use sap_rpc::{
-    Answer, Answered, CALL_WORDS, Exception, Kind, Method, Object, Postponed, Request, Serve,
-};
+use sap_rpc::{Answer, Answered, Exception, Kind, Method, Postponed, Request, Serve};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::notification;
 use sap_rt::objects::Pool;
@@ -29,22 +26,17 @@ use sap_rt::slots::OwnedSlot;
 use sap_rt::sys::time;
 use sap_rt::threads::Threads;
 use sap_rt::timer::Alarm;
-use sap_secure::Secure;
 
 use crate::by_kernel;
 use crate::held::{Held, Incoming, Number, Outgoing, Struct};
-use crate::identity::Identity;
 use crate::long_calls::LongCalls;
 use crate::stubs::Stubs;
+use crate::transports::{Heard, Transports};
 use crate::work::{Call, Done, Event, Job, Jobs};
 
 /// The longest message the other machine may send, in words: more than any call within
 /// sap takes, and little beside this program's memory.
 const LONGEST: usize = 4096;
-
-/// The most bytes sent by one call on the port: what a kernel message has room for,
-/// besides the call's own words, and the params' two.
-const MAX_WRITE: usize = (MAX_MESSAGE_LENGTH - CALL_WORDS - 2) * size_of::<u64>();
 
 /// What the other threads have of this one's.
 pub struct Shared {
@@ -59,18 +51,12 @@ pub struct Shared {
     pub was_received: usize,
 }
 
-pub struct Bridge {
-    /// What the other machine is given.
+pub struct Bridge<'b> {
+    /// What the other machines are given.
     object: Arc<OwnedSlot>,
-    identity: Identity,
-    port: serial_port::Client<Object>,
-    decoder: Decoder,
-    /// A connection whose other end hasn't shown yet who it is.
-    arriving: Option<Arriving>,
-    /// Who is at the other end, if somebody is, and how many there were. Never beside
-    /// `arriving`.
-    client: Option<Client>,
-    clients: u64,
+    transports: Transports<'b>,
+    /// The other machines that are connected, by the numbers of their connections.
+    clients: BTreeMap<u64, Client>,
     stubs: Stubs,
 
     shared: Arc<Shared>,
@@ -90,7 +76,8 @@ pub struct Bridge {
     replies: Pool,
     /// For the answers to sap's callers.
     words: Vec<u64>,
-    /// Signals when it is time to look for stubs that nobody has.
+    /// Signals when it is time to look for stubs that nobody has, and for connections whose
+    /// other end doesn't say who it is.
     alarm: Alarm,
     /// Then, if there are any, and how long it is from one time to the next.
     next_look: Option<u64>,
@@ -98,11 +85,9 @@ pub struct Bridge {
 }
 
 /// What this program needs from its start.
-pub struct Start {
+pub struct Start<'b> {
     pub object: OwnedSlot,
-    pub identity: Identity,
-    /// The serial port's capability.
-    pub port: usize,
+    pub transports: Transports<'b>,
     pub endpoint: usize,
     pub shared: Arc<Shared>,
     /// One of these already calls through the kernel.
@@ -114,19 +99,9 @@ pub struct Start {
     pub second: u64,
 }
 
-/// A connection on the line, and in it an encrypted one that isn't done with the handshake.
-struct Arriving {
-    session: Session,
-    secure: Secure,
-}
-
-/// The program on the other machine: a connection on the line, in that an encrypted one,
-/// and in that one of RPC.
+/// Another machine that is connected.
 struct Client {
-    session: Session,
-    secure: Secure,
     connection: Connection<Arc<Held>>,
-    number: u64,
     /// The object it gives, for calls on this program's export.
     first: First,
     /// The callers that wait for its answers.
@@ -143,16 +118,12 @@ enum First {
     None(Exception),
 }
 
-impl Bridge {
-    pub fn new(start: Start) -> Self {
+impl<'b> Bridge<'b> {
+    pub fn new(start: Start<'b>) -> Self {
         Bridge {
             object: Arc::new(start.object),
-            identity: start.identity,
-            port: serial_port::Client(Object::new(start.port)),
-            decoder: Decoder::new(),
-            arriving: None,
-            client: None,
-            clients: 0,
+            transports: start.transports,
+            clients: BTreeMap::new(),
             stubs: Stubs::new(start.endpoint),
             shared: start.shared,
             threads: start.threads,
@@ -168,119 +139,47 @@ impl Bridge {
         }
     }
 
-    /// Take `bytes`, the next that came from the port.
-    fn receive(&mut self, bytes: &[u8]) {
-        for frame in self.decoder.take(bytes) {
-            // Who opens a connection has the line now, whatever became of the last one.
-            // TODO: have the port tell when the line is closed: whoever goes without a
-            // goodbye has their capabilities held here until the next one comes.
-            let is_clients = self.client.as_ref().is_some_and(|c| c.session.has(&frame));
-            let arriving = self.arriving.as_ref();
-            let is_known = is_clients || arriving.is_some_and(|a| a.session.has(&frame));
-            if !is_known && !self.accept(&frame) {
-                self.write(&Session::refuse(&frame));
-                continue;
-            }
-
-            match self.arriving.take() {
-                Some(arriving) => self.receive_arriving(arriving, frame),
-                None => self.receive_frame(frame),
+    /// Act on what was heard from other machines, in order.
+    fn hear(&mut self, heard: Vec<Heard>) {
+        for heard in heard {
+            match heard {
+                Heard::Client(number) => self.add_client(number),
+                Heard::Content(number, content) => self.receive(number, &content),
+                Heard::Gone(number) => self.forget(number),
             }
         }
     }
 
-    /// Begin the connection that `frame` opens, in place of the last one: whether it
-    /// opens one.
-    fn accept(&mut self, frame: &Frame) -> bool {
-        let Some(session) = Session::accept(frame) else {
-            return false;
-        };
-        self.end();
-        self.arriving = Some(Arriving {
-            session,
-            secure: self.identity.accept(),
-        });
-        true
-    }
-
-    /// Act on `frame`, the next of the connection `arriving`, which has the line. Once the
-    /// other end has shown who it is, and may be there, it is the client.
-    fn receive_arriving(&mut self, mut arriving: Arriving, frame: Frame) {
-        let Arriving { session, secure } = &mut arriving;
-        let received = session.receive(frame).ok();
-        let Some(Ok(content)) = received.map(|bytes| secure.receive(&bytes)) else {
-            let end = session.end();
-            return self.write(&end);
-        };
-        self.write(&encrypted(session, secure));
-
-        let Some(other) = secure.other() else {
-            self.arriving = Some(arriving);
-            return;
-        };
-        if !self.identity.admits(other) {
-            println!("somebody with the key {other} isn't let in");
-            secure.send(&sap_remote::refusal("this machine isn't for you"));
-            self.write(&encrypted(session, secure));
-            let end = session.end();
-            return self.write(&end);
-        }
-
-        self.clients += 1;
+    /// The machine at the other end of connection `number` is let in.
+    fn add_client(&mut self, number: u64) {
         let events = &self.shared.events;
         let first = Held::new(self.object.clone(), Number::Unasked, true, events);
-        self.client = Some(Client {
-            session: arriving.session,
-            secure: arriving.secure,
+        let client = Client {
             connection: Connection::new(first, LONGEST),
-            number: self.clients,
             first: First::Unasked,
             callers: BTreeMap::new(),
-        });
-        self.receive_content(&content);
+        };
+        self.clients.insert(number, client);
     }
 
-    /// Act on `frame`, the next of the connection there is.
-    fn receive_frame(&mut self, frame: Frame) {
-        let Some(client) = &mut self.client else {
-            return;
-        };
-        let bytes = match client.session.receive(frame) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                if error == sap_line::Error::Lost {
-                    println!("something was lost on the line");
-                }
-                return self.end();
-            }
-        };
-        match client.secure.receive(&bytes) {
-            Ok(content) => self.receive_content(&content),
-            Err(error) => {
-                println!("the other end is cut off: {error:?}");
-                self.end();
-            }
-        }
-    }
-
-    /// Act on `content`, the next that the client says.
-    fn receive_content(&mut self, content: &[u8]) {
-        let Some(client) = &mut self.client else {
+    /// Act on `content`, the next that client `number` says.
+    fn receive(&mut self, number: u64, content: &[u8]) {
+        let Some(client) = self.clients.get_mut(&number) else {
             return;
         };
         match client.connection.receive(content) {
-            Ok(()) => self.act(),
-            Err(sap_remote::Error::Ended) => self.end(),
+            Ok(()) => self.act(number),
+            Err(sap_remote::Error::Ended) => self.end(number),
             Err(error) => {
                 println!("the other end is cut off: {error:?}");
-                self.end();
+                self.end(number);
             }
         }
     }
 
-    /// Do what the other machine asks and answers, and send it what there is to send.
-    fn act(&mut self) {
-        while let Some(client) = &mut self.client
+    /// Do what client `number` asks and answers, and send it what there is to send.
+    fn act(&mut self, number: u64) {
+        while let Some(client) = self.clients.get_mut(&number)
             && let Some(event) = client.connection.next_event()
         {
             match event {
@@ -289,69 +188,59 @@ impl Bridge {
                     object,
                     method,
                     params,
-                } => self.start_call(id, object, method, params),
-                Remote::Answered { question, result } => self.answer_caller(question, result),
+                } => {
+                    let source = (number, id);
+                    self.start_call(source, object, method, params);
+                }
+                Remote::Answered { question, result } => {
+                    self.answer_caller(number, question, result);
+                }
             }
         }
-        self.send();
+        self.send(number);
     }
 
-    /// Send the other machine what there is to send.
-    fn send(&mut self) {
-        let Some(client) = &mut self.client else {
-            return;
-        };
-        let output = client.connection.take_output();
-        client.secure.send(&output);
-        let frames = encrypted(&mut client.session, &mut client.secure);
-        self.write(&frames);
-    }
-
-    /// Write `bytes` to the port. If its driver fails, the other end finds something
-    /// missing.
-    /// TODO: from a thread of its own, as another end that doesn't read what it is sent
-    /// keeps sap's callers waiting for as long.
-    fn write(&mut self, bytes: &[u8]) {
-        for piece in bytes.chunks(MAX_WRITE) {
-            let mut words = [0; MAX_MESSAGE_LENGTH];
-            let written = self
-                .port
-                .write(&mut words, |mut params, _| params.set_data(piece));
-            if let Err(error) = written {
-                println!("write to the port: {error:?}");
-                return;
-            }
+    /// Send client `number` what there is to send.
+    fn send(&mut self, number: u64) {
+        if let Some(client) = self.clients.get_mut(&number) {
+            let output = client.connection.take_output();
+            self.transports.send(number, &output);
         }
     }
 
-    /// End the connection there is, if there is one. What it had of sap's objects goes,
-    /// and what sap had of its own is nothing any more.
-    fn end(&mut self) {
-        if let Some(mut arriving) = self.arriving.take() {
-            self.write(&arriving.session.end());
+    /// End the connection to client `number`, once everything is sent.
+    fn end(&mut self, number: u64) {
+        if let Some(client) = self.clients.get_mut(&number) {
+            let output = client.connection.take_output();
+            self.transports.end(number, &output);
         }
-        self.send();
-        let Some(mut client) = self.client.take() else {
+        self.forget(number);
+    }
+
+    /// Client `number` isn't connected any more. What it had of sap's objects goes, and what
+    /// sap had of its own is nothing any more.
+    fn forget(&mut self, number: u64) {
+        let Some(mut client) = self.clients.remove(&number) else {
             return;
         };
-        self.stubs.end();
+        self.stubs.end(number);
         for caller in core::mem::take(&mut client.callers).into_values() {
             let reply = caller.exception(&mut self.words, &disconnected());
             self.replies.give_back(reply);
         }
-        self.write(&client.session.end());
     }
 
-    /// Have the call `id` of the other machine's made.
+    /// Have a call of another machine's made: which client's, and which of its calls, is
+    /// `source`.
     fn start_call(
         &mut self,
-        id: CallId,
+        (number, id): (u64, CallId),
         object: Arc<Held>,
         method: Method,
         params: Value<Arc<Held>>,
     ) {
-        let params = self.outgoing(params);
-        let Some(client) = &mut self.client else {
+        let params = self.outgoing(number, params);
+        let Some(client) = self.clients.get_mut(&number) else {
             return;
         };
         let params = match params {
@@ -360,7 +249,7 @@ impl Bridge {
         };
 
         let call = Call {
-            connection: client.number,
+            connection: number,
             id,
             object,
             method,
@@ -416,10 +305,10 @@ impl Bridge {
         }
 
         // It may have been for one that is gone.
-        if let Some(client) = &mut self.client
-            && client.number == call.connection
-        {
-            let results = results.map(|results| incoming(results, &self.stubs));
+        let number = call.connection;
+        if let Some(client) = self.clients.get_mut(&number) {
+            let events = &self.shared.events;
+            let results = results.map(|results| incoming(results, number, &self.stubs, events));
             client.connection.answer(call.id, results);
         }
 
@@ -435,21 +324,24 @@ impl Bridge {
             let unused = self.stubs.delete_unused(badge);
             self.release(unused);
         }
-        self.act();
+        self.act(number);
     }
 
-    /// Give back a use of each of `imports`.
-    fn release(&mut self, imports: impl IntoIterator<Item = Import>) {
-        if let Some(client) = &mut self.client {
-            for import in imports {
+    /// Give back a use of each of `imports`, which are of those clients.
+    fn release(&mut self, imports: impl IntoIterator<Item = (u64, Import)>) {
+        for (number, import) in imports {
+            if let Some(client) = self.clients.get_mut(&number) {
                 client.connection.release(import);
             }
         }
     }
 
-    /// `value`, from the other machine, as it goes to an object of sap's or a caller
-    /// there.
-    fn outgoing(&mut self, value: Value<Arc<Held>>) -> Result<Struct<Outgoing>, Exception> {
+    /// `value`, from client `number`, as it goes to an object of sap's or a caller there.
+    fn outgoing(
+        &mut self,
+        number: u64,
+        value: Value<Arc<Held>>,
+    ) -> Result<Struct<Outgoing>, Exception> {
         let mut capabilities = Vec::with_capacity(value.capabilities.len());
         let mut failed = None;
         for (word, capability) in value.capabilities {
@@ -461,16 +353,16 @@ impl Bridge {
                 Capability::Theirs(import) => import,
             };
 
-            if let Some(stub) = self.stubs.find(import) {
+            if let Some(stub) = self.stubs.find(number, import) {
                 // Which has a use of the object already.
-                self.release([import]);
+                self.release([(number, import)]);
                 capabilities.push((word, stub));
                 continue;
             }
-            match self.stubs.make(import) {
+            match self.stubs.make(number, import) {
                 Ok(stub) => capabilities.push((word, stub)),
                 Err(exception) => {
-                    self.release([import]);
+                    self.release([(number, import)]);
                     failed = Some(exception);
                 }
             }
@@ -484,9 +376,14 @@ impl Bridge {
         }
     }
 
-    /// The other machine has answered `question`.
-    fn answer_caller(&mut self, question: Question, result: Result<Value<Arc<Held>>, Exception>) {
-        let Some(client) = &mut self.client else {
+    /// Client `number` has answered `question`.
+    fn answer_caller(
+        &mut self,
+        number: u64,
+        question: Question,
+        result: Result<Value<Arc<Held>>, Exception>,
+    ) {
+        let Some(client) = self.clients.get_mut(&number) else {
             return;
         };
         if matches!(client.first, First::Asked(asked) if asked == question) {
@@ -496,7 +393,7 @@ impl Bridge {
 
         let caller = client.callers.remove(&question);
         let caller = caller.expect("bridge: a question has a caller");
-        let results = result.and_then(|value| self.outgoing(value));
+        let results = result.and_then(|value| self.outgoing(number, value));
         let reply = match results {
             Ok(results) => {
                 let capabilities = results.capabilities.iter();
@@ -510,13 +407,17 @@ impl Bridge {
         self.replies.give_back(reply);
     }
 
-    /// Pass on `request`, a call of sap's on an object of the other machine's: the
-    /// question it became there.
-    fn pass_on(&mut self, request: &Request<'_>) -> Result<Question, Exception> {
-        let client = self.client.as_mut().ok_or_else(disconnected)?;
-        let target = match self.stubs.import(request.badge) {
-            Some(import) => Target::Import(import),
-            None if parent::export_called(request.badge).is_some() => client.first()?,
+    /// Pass on `request`, a call of sap's on an object of another machine's: the client, and
+    /// the question it became there. This program's export is the first object of whoever
+    /// connected last.
+    fn pass_on(&mut self, request: &Request<'_>) -> Result<(u64, Question), Exception> {
+        let (number, target) = match self.stubs.object(request.badge) {
+            Some((number, import)) => (number, Target::Import(import)),
+            None if parent::export_called(request.badge).is_some() => {
+                let last = self.clients.last_entry();
+                let mut last = last.ok_or_else(disconnected)?;
+                (*last.key(), last.get_mut().first()?)
+            }
             None => return Err(by_kernel::gone()),
         };
 
@@ -535,21 +436,28 @@ impl Bridge {
             capabilities,
         };
 
-        let params = incoming(params, &self.stubs);
-        Ok(client.connection.call(target, request.method, &params))
+        let client = self.clients.get_mut(&number).ok_or_else(disconnected)?;
+        let params = incoming(params, number, &self.stubs, &self.shared.events);
+        let question = client.connection.call(target, request.method, &params);
+        Ok((number, question))
     }
 
-    /// Look for stubs that nobody has any more, if it is time, and say when to look
-    /// again.
+    /// Look for stubs that nobody has any more, and for connections whose other end says
+    /// nothing, if it is time, and say when to look again.
     fn look_for_unused(&mut self) {
         let now = time();
         if self.next_look.is_some_and(|next| next <= now) {
             let unused = self.stubs.delete_all_unused();
+            let clients: Vec<u64> = unused.iter().map(|&(number, _)| number).collect();
             self.release(unused);
-            self.send();
+            for number in clients {
+                self.send(number);
+            }
+            self.transports.end_silent();
             self.next_look = None;
         }
-        if self.next_look.is_none() && !self.stubs.is_empty() {
+        let is_needed = !self.stubs.is_empty() || self.transports.is_somebody_arriving();
+        if self.next_look.is_none() && is_needed {
             let next = now + self.interval;
             self.alarm.signal_by(next).expect("bridge: its timer");
             self.next_look = Some(next);
@@ -573,22 +481,23 @@ impl Client {
     }
 }
 
-impl Serve for Bridge {
+impl Serve for Bridge<'_> {
     fn call(&mut self, request: &Request<'_>, answer: Answer<'_>) -> Answered {
         let Some(caller) = request.postpone() else {
             let reason = "a call that nobody waits for";
             return answer.exception(&Exception::failed(reason));
         };
         let answered = match self.pass_on(request) {
-            Ok(question) => {
-                if let Some(client) = &mut self.client {
+            Ok((number, question)) => {
+                if let Some(client) = self.clients.get_mut(&number) {
                     client.callers.insert(question, caller);
                 }
+                self.send(number);
                 answer.postponed()
             }
             Err(exception) => answer.exception(&exception),
         };
-        self.send();
+        self.transports.go_on();
         answered
     }
 
@@ -596,7 +505,8 @@ impl Serve for Bridge {
         while let Some(event) = self.shared.events.try_take() {
             match event {
                 Event::Received(bytes) => {
-                    self.receive(&bytes);
+                    let heard = self.transports.take_from_line(&bytes);
+                    self.hear(heard);
                     let read_on = notification::signal(self.shared.was_received);
                     read_on.expect("bridge: signal");
                 }
@@ -607,7 +517,18 @@ impl Serve for Bridge {
                 }
             }
         }
+        let heard = self.transports.take_from_sockets();
+        self.hear(heard);
         self.look_for_unused();
+        self.transports.go_on();
+    }
+
+    fn sleeps(&mut self) -> bool {
+        self.transports.sleeps()
+    }
+
+    fn woke(&mut self, signals: u64) {
+        self.transports.woke(signals);
     }
 
     fn next_reply(&mut self) -> usize {
@@ -615,29 +536,28 @@ impl Serve for Bridge {
     }
 }
 
-/// What to send over the line for what `secure` has to send: nothing if that is nothing, as
-/// a frame without anything in it is a goodbye.
-fn encrypted(session: &mut Session, secure: &mut Secure) -> Vec<u8> {
-    let output = secure.take_output();
-    if output.is_empty() {
-        return output;
-    }
-    session.send(&output)
-}
-
 /// What orders the calls on an object: where it is.
 fn key(call: &Call) -> usize {
     Arc::as_ptr(&call.object).addr()
 }
 
-/// `value`, from an object of sap's or a caller there, as it goes to the other machine.
-fn incoming(value: Struct<Incoming>, stubs: &Stubs) -> Value<Arc<Held>> {
+/// `value`, from an object of sap's or a caller there, as it goes to client `number`.
+fn incoming(
+    value: Struct<Incoming>,
+    number: u64,
+    stubs: &Stubs,
+    events: &Arc<Queue<Event>>,
+) -> Value<Arc<Held>> {
     let capabilities = value.capabilities.into_iter();
     let capabilities = capabilities.filter_map(|(word, incoming)| {
         let capability = match incoming {
             Incoming::Held(held) => Capability::Ours(held),
             // From a connection that is over, it is nothing.
-            Incoming::Stub { badge, .. } => Capability::Theirs(stubs.import(badge)?),
+            Incoming::Stub { badge, copy } => match stubs.object(badge)? {
+                (owner, import) if owner == number => Capability::Theirs(import),
+                // Another client's object: calls on it go through here, to that one.
+                _ => Capability::Ours(Held::new(Arc::new(copy), Number::None, false, events)),
+            },
         };
         Some((word, capability))
     });

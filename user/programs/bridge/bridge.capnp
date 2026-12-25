@@ -1,14 +1,14 @@
 @0xbd52e0f6817a3c4e;
 # The bridge as a component (`interfaces/system/component.capnp`): whoever is at the
-# other end of the machine's serial port calls sap's objects through it, and sap's
-# programs call theirs, by standard Cap'n Proto RPC. `~/src/sap-linux` is that other end,
-# on Linux.
+# other end of the machine's serial port, or connects to it by TCP, calls sap's objects
+# through it, and sap's programs call theirs, by standard Cap'n Proto RPC. `~/src/sap-linux`
+# is that other end, on Linux.
 #
-# It gives access to one object, its argument, and to what calls on that give. The
+# It gives access to one object, its argument, and to what calls on that give. Each
 # connection is encrypted, and each end knows the other by its public key
 # (`user/lib/secure`): `access` says who has to be there. What the other end gives, as its
-# first object, is what the bridge exports as `remote`. Calls on that fail while nobody is
-# connected, and then with `disconnected`.
+# first object, is what the bridge exports as `remote`: that of whoever connected last.
+# Calls on it fail while nobody is connected, and then with `disconnected`.
 #
 # The machine's key is the bridge's, and it keeps it in its state. Without one, it has a new
 # key each time it starts.
@@ -26,7 +26,7 @@ struct BridgeBootstrap $Component.program("bridge")
     $Native.parameters(()) {
   # What the other end is given.
   object @0 :UInt32 $Component.argument("");
-  # The machine's devices, for its first serial port.
+  # The machine's devices, for its first serial port, if it has any.
   # TODO: have the port itself as the argument, once devices have names.
   devices @1 :UInt32 $Component.argument("system/devices.capnp:Devices");
   log @2 :UInt32 $Component.interface("system/log.capnp:Log");
@@ -36,14 +36,18 @@ struct BridgeBootstrap $Component.program("bridge")
   state @5 :UInt32 $Component.argument("system/store.capnp:StorageAccount") $Component.optional;
   # Who may connect. Anybody else is told so, and no more.
   access :union {
-    # The machine's owner: whoever connects first, and nobody else from then on. That is
-    # for a line that only its owner can reach at first, and needs a state.
+    # The machine's owner: whoever connects first by the serial port, which only its owner
+    # can reach at first, and nobody else from then on. This needs a state.
     owner @6 :Void;
-    # Whoever can open the line.
+    # Whoever can open the line, or reach the machine by TCP.
     anybody @7 :Void;
     # Those with these public keys, 32 bytes each.
     keys @8 :List(Data);
   }
+  # What to listen with for those who connect by TCP, and on which port. Without it, there
+  # is only the serial port.
+  network @9 :UInt32 $Component.argument("system/network.capnp:Network") $Component.optional;
+  port @10 :UInt16;
 }
 
 # The value of its state's root.

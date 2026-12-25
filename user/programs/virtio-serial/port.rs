@@ -8,6 +8,11 @@
 //! The device also says when the other end opens the line and when it closes it. That
 //! isn't used: it is in another queue than the bytes, so which of them came before can't
 //! be told.
+//!
+//! If the other end hangs up while something is written to it, QEMU's device takes no more
+//! output until the next one has hung up, too (`flush_buf` in its `virtio-console.c` holds
+//! back the port after the close that would have freed it). Not even a reset helps, so
+//! whoever ends a conversation here has to say all that is left to say at once.
 
 use core::ops::Range;
 

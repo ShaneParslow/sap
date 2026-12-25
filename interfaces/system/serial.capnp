@@ -8,7 +8,7 @@
 # Calls are Cap'n Proto RPC, by the kernel only for now, so each has some hundred bytes.
 # A driver that fails is started again behind the same capability; what was on its way
 # is lost.
-# TODO: channels, for more bytes a call, once a call on one can be answered later.
+# TODO: channels, for more bytes a call: a call on one can be answered later now.
 
 interface SerialPort {
   # The next bytes from the other end, as many as there are and the answer has room for.

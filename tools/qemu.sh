@@ -14,6 +14,8 @@
 # SAP_SERIAL gives the machine a virtio serial port, behind the Unix socket at that
 # path, which QEMU makes: what programs on this computer talk to sap through
 # (boot/linux.capnp).
+# SAP_PORT is a port of this computer's: who connects to it from here is connected to the
+# machine's port 7270, by TCP (boot/session.capnp).
 # SAP_QEMU_MEMORY gives the machine that much memory (QEMU's -m, e.g. 1G);
 # the default is 128 MiB, and 1 GiB for CHERI-QEMU.
 set -euo pipefail
@@ -56,6 +58,11 @@ if [ -n "${SAP_SERIAL:-}" ]; then
     -device virtio-serial-device -device virtserialport,chardev=serial)
 fi
 
+network="user,id=network,guestfwd=tcp:10.0.2.100:7-cmd:cat"
+if [ -n "${SAP_PORT:-}" ]; then
+  network+=",hostfwd=tcp:127.0.0.1:$SAP_PORT-:7270"
+fi
+
 # The network is one that QEMU makes up, with itself as the router, 10.0.2.2. At
 # 10.0.2.100, port 7 sends back whatever it gets, for `check`.
 #
@@ -65,8 +72,7 @@ exec "${qemu[@]}" -machine virt -nographic \
   -global virtio-mmio.force-legacy=false \
   -drive "if=none,id=disk,format=raw,file=$disk" \
   -device virtio-blk-device,drive=disk \
-  -netdev "user,id=network,guestfwd=tcp:10.0.2.100:7-cmd:cat" \
-  -device virtio-net-device,netdev=network \
+  -netdev "$network" -device virtio-net-device,netdev=network \
   -device virtio-rng-device \
   "${serial[@]}" \
   -kernel "$1"

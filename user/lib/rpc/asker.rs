@@ -17,7 +17,7 @@ use sap_channel::{Channel, Give};
 use sap_message::{Method, as_bytes};
 
 use crate::capabilities::Arrived;
-use crate::connection::{Import, KIND, Question};
+use crate::connection::{Import, KIND, Question, RELEASE_WORDS};
 use crate::connection_capnp::connection as methods;
 use crate::direct::Object;
 use crate::message::{self, Reply, as_words};
@@ -77,6 +77,20 @@ impl<'b> Asker<'b> {
             asker: self,
             target: object.0,
         }
+    }
+
+    /// Say that `object` isn't used any more: whether there was room for that. If not, the
+    /// thread is woken once there is, to say it again.
+    pub fn release(&mut self, object: &Import) -> Result<bool, Error> {
+        let mut words = [0; RELEASE_WORDS];
+        let length = message::write_release(&mut words, object.0);
+        let body = as_bytes(&words[..length]);
+        if !self.channel.has_room(body.len()) {
+            self.wanted = Some(body.len());
+            return Ok(false);
+        }
+        self.channel.send_with(KIND, 0, body, &[])?;
+        Ok(true)
     }
 
     /// The next answer that has arrived, in `words`, or none. An error means that the

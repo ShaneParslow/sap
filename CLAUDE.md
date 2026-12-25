@@ -4,7 +4,7 @@ sap ("sap is for sapabilities") is a capability-based operating system built aro
 
 ## Layout
 
-- `kernel/` — kernel source (`kernel/arch/riscv/` first).
+- `kernel/` — kernel source, for 64-bit RISC-V (`kernel/arch/riscv/`) and 32-bit Arm (`kernel/arch/arm/`: `cargo run --target armv7a-none-eabi`).
 - `abi/` — the kernel's binary interface, shared by the kernel and user code.
 - `user/` — userspace: runtime libraries in `user/lib/`, programs in `user/programs/`.
 - `user/programs/root-task/` — the first program, and the only one that knows what the kernel hands over at boot; starts the memory manager, the supervisor and the loader. `user/programs/supervisor/` runs everything else: names, accounts, capabilities, restarts. `user/programs/loader/` builds and starts the processes for it (`interfaces/system/loader.capnp`).
@@ -17,7 +17,7 @@ sap ("sap is for sapabilities") is a capability-based operating system built aro
 - `user/programs/devices/` — the device manager: finds devices and starts their drivers (`virtio-block/`, `virtio-ethernet/`, `virtio-random/`, `virtio-serial/`, over `user/lib/virtio/`).
 - `user/programs/network/` — TCP/IP for all programs, over an Ethernet device, by the crate `smoltcp`: connections, listeners, names (`interfaces/system/network.capnp`).
 - `user/programs/random/` — random bytes for other programs, seeded from a random device; `user/lib/random/` is its generator, for programs that need many (tested on the host like the volume).
-- `user/programs/bridge/` — carries calls between sap and another machine, both ways, over a serial port, encrypted (`SAP_BOOT=linux`, or `linux-objects` for the checks, with `SAP_SERIAL=<socket>`). `identity.rs` has the machine's key and who may connect. `user/lib/line/` tells connections on the line apart; Linux programs use it too.
+- `user/programs/bridge/` — carries calls between sap and another machine, both ways, over a serial port or TCP, encrypted (`SAP_BOOT=linux`, or `linux-objects` for the checks, with `SAP_SERIAL=<socket>`; `SAP_BOOT=session` also with `SAP_PORT=<port>`). `identity.rs` has the machine's key and who may connect. `user/lib/line/` tells connections on the line apart; Linux programs use it too.
 - `user/programs/session/` — what somebody who uses the machine gets as one capability: the launcher, and turning the machine off (`SAP_BOOT=session`).
 - `tools/qemu.sh` — the machine `cargo run` and `tools/test-run.sh` boot: QEMU's virt board with a disk (`SAP_DISK`, `target/disk.img` by default).
 - `tools/board/` — building and booting on real boards (`d1/`: the MangoPi MQ-Pro over USB).

@@ -215,6 +215,11 @@ impl Session {
         Session::open(frame.connection).end()
     }
 
+    /// The connection's number, which its frames have.
+    pub fn connection(&self) -> u64 {
+        self.connection
+    }
+
     /// Whether `frame` is of this connection.
     pub fn has(&self, frame: &Frame) -> bool {
         frame.connection == self.connection

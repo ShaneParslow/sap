@@ -97,7 +97,7 @@ pub enum Incoming {
     /// for, which is there for as long as any copy.
     Stub {
         badge: u64,
-        _copy: OwnedSlot,
+        copy: OwnedSlot,
     },
 }
 
@@ -109,7 +109,7 @@ impl Incoming {
         match badge {
             Ok(Some(badge)) if badge < parent::ROUTE_BADGES => Incoming::Stub {
                 badge,
-                _copy: arrived,
+                copy: arrived,
             },
             // One to this program's export too: calls on it come back here.
             _ => {

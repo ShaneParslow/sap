@@ -34,7 +34,7 @@ pub const OPEN_CALLS: usize = 8;
 pub(crate) const KIND: u32 = 1;
 
 /// The words of a message that releases an object.
-const RELEASE_WORDS: usize = 8;
+pub(crate) const RELEASE_WORDS: usize = 8;
 
 /// Where answers are kept that arrive before anyone waits for them: each open
 /// call has an equal part. What doesn't fit its part is lost, and waiting for

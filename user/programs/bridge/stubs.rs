@@ -24,17 +24,20 @@ use crate::held::Outgoing;
 const RIGHTS: usize = rights::WRITE | rights::GRANT | rights::GRANT_REPLY;
 
 struct Stub {
+    /// Whose object it is: the number of their connection, and what it is there.
+    client: u64,
     import: Import,
     /// The one that all in sap are copies of.
     capability: Arc<OwnedSlot>,
 }
 
-/// Those of one connection. Each has one use of its object.
+/// All there are. Each has one use of its object.
 pub struct Stubs {
     /// The endpoint, without a badge.
     endpoint: usize,
     stubs: BTreeMap<u64, Stub>,
-    badges: BTreeMap<Import, u64>,
+    /// Their badges, by the objects.
+    badges: BTreeMap<(u64, Import), u64>,
     /// The next badge. None is used twice, so that a call through one that is gone is
     /// never taken for another.
     next: u64,
@@ -54,20 +57,21 @@ impl Stubs {
         self.stubs.is_empty()
     }
 
-    /// The object that the one with `badge` stands for.
-    pub fn import(&self, badge: u64) -> Option<Import> {
-        self.stubs.get(&badge).map(|stub| stub.import)
+    /// The object that the one with `badge` stands for, and whose it is.
+    pub fn object(&self, badge: u64) -> Option<(u64, Import)> {
+        let stub = self.stubs.get(&badge)?;
+        Some((stub.client, stub.import))
     }
 
-    /// The one for `import`, if there is one.
-    pub fn find(&self, import: Import) -> Option<Outgoing> {
-        let badge = *self.badges.get(&import)?;
+    /// The one for `import` of `client`'s, if there is one.
+    pub fn find(&self, client: u64, import: Import) -> Option<Outgoing> {
+        let badge = *self.badges.get(&(client, import))?;
         let capability = self.stubs[&badge].capability.clone();
         Some(Outgoing::Stub { badge, capability })
     }
 
-    /// Make one for `import`, which has none, and takes over a use of it.
-    pub fn make(&mut self, import: Import) -> Result<Outgoing, Exception> {
+    /// Make one for `import` of `client`'s, which has none, and takes over a use of it.
+    pub fn make(&mut self, client: u64, import: Import) -> Result<Outgoing, Exception> {
         let no_slot = || Exception::failed("the bridge has no slot");
         let made = OwnedSlot::empty().ok_or_else(no_slot)?;
         let badge = self.next;
@@ -78,17 +82,18 @@ impl Stubs {
         self.next += 1;
         let capability = Arc::new(made);
         let stub = Stub {
+            client,
             import,
             capability: capability.clone(),
         };
         self.stubs.insert(badge, stub);
-        self.badges.insert(import, badge);
+        self.badges.insert((client, import), badge);
         Ok(Outgoing::Stub { badge, capability })
     }
 
     /// Delete the one with `badge`, if there is no copy of it in sap: the object, whose
-    /// use is now to be given back.
-    pub fn delete_unused(&mut self, badge: u64) -> Option<Import> {
+    /// use is now to be given back, and whose it is.
+    pub fn delete_unused(&mut self, badge: u64) -> Option<(u64, Import)> {
         let stub = self.stubs.get(&badge)?;
         // A call that is yet to be made may have it too.
         let is_sent = Arc::strong_count(&stub.capability) > 1;
@@ -97,12 +102,12 @@ impl Stubs {
             return None;
         }
         let stub = self.stubs.remove(&badge)?;
-        self.badges.remove(&stub.import);
-        Some(stub.import)
+        self.badges.remove(&(stub.client, stub.import));
+        Some((stub.client, stub.import))
     }
 
     /// The same for all: the objects.
-    pub fn delete_all_unused(&mut self) -> Vec<Import> {
+    pub fn delete_all_unused(&mut self) -> Vec<(u64, Import)> {
         let badges: Vec<u64> = self.stubs.keys().copied().collect();
         let unused = badges.into_iter();
         unused
@@ -110,11 +115,14 @@ impl Stubs {
             .collect()
     }
 
-    /// The connection is over: what was given of them is gone everywhere.
-    pub fn end(&mut self) {
-        self.badges.clear();
-        for stub in core::mem::take(&mut self.stubs).into_values() {
-            let _ = slot(stub.capability.number()).revoke();
-        }
+    /// The connection of `client` is over: what was given of its objects is gone everywhere.
+    pub fn end(&mut self, client: u64) {
+        self.badges.retain(|&(owner, _), _| owner != client);
+        self.stubs.retain(|_, stub| {
+            if stub.client == client {
+                let _ = slot(stub.capability.number()).revoke();
+            }
+            stub.client != client
+        });
     }
 }
