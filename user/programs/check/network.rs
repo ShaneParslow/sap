@@ -21,7 +21,7 @@ use crate::channels::{Place, microseconds, time};
 use crate::components::network_capnp::network_bootstrap;
 use crate::disk::Manager;
 use crate::processes::{Component, Ended, To, start, stop, wait};
-use crate::random::start_random;
+use crate::random::{self, start_random};
 use crate::store::is_refused;
 
 /// The machine's address in QEMU's network, and the one where port 7 sends back what it gets.
@@ -38,6 +38,14 @@ const PIECES: usize = 50;
 
 pub fn check_network(info: &Env) {
     let manager = Manager::start(info);
+    let has_device = manager.ethernet_devices() > 0;
+    // With a card and no random bytes, `network` doesn't run: whoever could guess the
+    // numbers that its connections start from could take part in them.
+    if has_device && random::device(&manager).is_none() {
+        manager.stop();
+        println!("missing device: a random device, which the network needs");
+        return;
+    }
     let (random_handle, random) = start_random(info, &manager);
 
     let mut scratch = [0u64; 32];
@@ -66,7 +74,6 @@ pub fn check_network(info: &Env) {
     let started = start(info, &component, &[manager.devices, random]);
     let (handle, network) = started.expect("start network");
 
-    let has_device = manager.ethernet_devices() > 0;
     let mut place = Place::new();
     if has_device {
         check_refused(&mut place, network);

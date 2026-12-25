@@ -98,7 +98,7 @@ pub fn check_random(info: &Env) {
 }
 
 /// The first random device of `manager`'s, if there is one.
-fn device(manager: &Manager) -> Option<OwnedSlot> {
+pub fn device(manager: &Manager) -> Option<OwnedSlot> {
     let arrives = OwnedSlot::empty().expect("a slot");
     let mut devices = devices::Client(Object {
         capability: manager.devices,
