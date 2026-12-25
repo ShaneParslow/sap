@@ -270,17 +270,21 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     // that as large as any check needs. As a heap doesn't shrink, those that compare the
     // memory in use would otherwise take its growth for something left behind.
     check_heap(&env);
-    if env.part != Part::Services {
+    let has = |part| env.part == Part::All || env.part == part;
+    if has(Part::Runtime) {
         check_runtime(&env);
     }
-    if env.part != Part::Runtime {
+    if has(Part::Supervisor) {
+        check_supervisor(&env);
+    }
+    if has(Part::Services) {
         check_services(env);
     }
     println!("all checks passed");
     sap_rt::exit(0)
 }
 
-/// Check the runtime, processes, channels and calls, and what the supervisor does.
+/// Check the runtime, processes, channels and calls.
 fn check_runtime(info: &Env) {
     check_addresses(info);
     check_slots(info);
@@ -297,7 +301,11 @@ fn check_runtime(info: &Env) {
     measure_calls(info);
     measure_methods(info);
     check_capnp();
+}
 
+/// Check what the supervisor does for components: starting and ending them, their channels,
+/// and what is composed of several.
+fn check_supervisor(info: &Env) {
     check_instances(info);
     check_opened(info);
     check_later(info);

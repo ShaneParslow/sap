@@ -56,10 +56,12 @@ struct CheckBootstrap $Component.program("check")
 
 enum Part {
   all @0;
-  # The runtime, processes, channels and calls, and the supervisor.
+  # The runtime, processes, channels and calls.
   runtime @1;
   # The store, the launcher, disks and memory accounts, and attacks on all of it.
   services @2;
+  # What the supervisor does for components.
+  supervisor @3;
 }
 
 # What the checks of the store keep in it.
