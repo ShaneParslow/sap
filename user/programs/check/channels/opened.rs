@@ -172,6 +172,7 @@ fn check_deadlines(info: &Env) {
     let mut buffers = [[0; WORDS]; 3];
     let [one, other, last] = &mut buffers;
     with_deadlines(info, &room, answers, one, window);
+    without_waiting(info, &room, [answers, silent], one, window);
     without_answers(info, &room, silent, other);
     without_room(info, &room, full, last);
 
@@ -225,6 +226,41 @@ fn with_deadlines(info: &Env, room: &Room, server: usize, buffer: &mut [u64], wi
     }
     connection.set_deadline(None);
     check_calls_on(&mut connection, &object);
+}
+
+/// Channels opened without waiting for their servers. One server hears of its channel by
+/// the supervisor's signal alone, as all calls go through the ring; the other never does,
+/// which takes no longer than the client waits for an answer.
+fn without_waiting(
+    info: &Env,
+    room: &Room,
+    [answers, silent]: [usize; 2],
+    buffer: &mut [u64],
+    window: Window,
+) {
+    let mut memory = [0; WORDS];
+    let own = process_slot::PARENT;
+    let opened = loop {
+        // Until the server has let go of the last one.
+        match room.open_for(own, 0, answers, buffer) {
+            Ok(opened) => break opened,
+            Err(_) => yield_now(),
+        }
+    };
+    let opened = opened.timed().expect("a timer");
+    let mut connection = opened.connect(window, Stash::none());
+    connection.set_deadline(Some(sys::time() + 60 * info.timer_hz));
+    let object = connection.adopt(Give::copy(answers), &mut memory);
+    let object = object.expect("a server that heard of the channel");
+    check_calls_on(&mut connection, &object);
+    drop(connection);
+
+    let opened = room.open_for(own, 1, silent, buffer);
+    let opened = opened.expect("a channel").timed().expect("a timer");
+    let mut connection = opened.connect(Window::NONE, Stash::none());
+    connection.set_deadline(Some(sys::time() + info.timer_hz / 50));
+    let adopted = connection.adopt(Give::copy(silent), &mut memory);
+    assert_eq!(adopted, Err(Error::TimedOut), "a server that doesn't look");
 }
 
 /// Calls to a server that never answers.

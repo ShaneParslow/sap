@@ -1,6 +1,6 @@
 //! A server's ends of the channels that its clients open, for a
-//! `sap_rpc::Listener`: each end is taken from the server's parent when the client's
-//! first call arrives, mapped, and given back once the client is gone.
+//! `sap_rpc::Listener`: each end is taken from the server's parent when that signals, or
+//! the client's first call arrives, mapped, and given back once the client is gone.
 //!
 //! There may be as many as the server's notification has signals for, about sixty.
 //! Most of what one takes the client pays for, the memory that its calls are received
@@ -39,12 +39,15 @@ const ADOPTED: usize = LANDING + MAX_CAPABILITIES;
 
 /// Where a server's ends of channels come from.
 pub trait Ends {
+    /// The badge of a client whose channel was neither taken nor given back yet.
+    fn next(&mut self) -> Option<u64>;
+
     /// Put the end of the channel that the client with `badge` opened into the empty
     /// slots from `first`: its `CAPABILITIES`, then its `BUFFER_PAGES` frames. None if
     /// there is no such channel.
     fn take(&mut self, badge: u64, first: usize) -> Option<Taken>;
 
-    /// The end of channel `id` isn't used any more.
+    /// The end of channel `id` isn't used any more, or won't be.
     fn give_back(&mut self, id: u64);
 }
 
@@ -62,6 +65,11 @@ pub struct Taken {
 pub struct Parent;
 
 impl Ends for Parent {
+    fn next(&mut self) -> Option<u64> {
+        let ([badge, _], _) = call(parent::NEXT_CHANNEL, &[], &[], 0, 0).ok()?;
+        Some(badge)
+    }
+
     fn take(&mut self, badge: u64, first: usize) -> Option<Taken> {
         let accept = parent::ACCEPT_CHANNEL;
         let ([id, hang_up], caps) = call(accept, &[badge], &[], first, CAPABILITIES).ok()?;
@@ -92,8 +100,8 @@ struct Place {
 
 /// The channels of a server's clients.
 ///
-/// They all signal one notification, which this binds to the thread that accepts the
-/// first one, or asks for a timer.
+/// They all signal one notification, which this binds to the thread that listens, or asks
+/// for a timer before that.
 pub struct Acceptor<E = Parent> {
     ends: E,
     /// Where the channels are mapped, `PLACE_SIZE` for each, and the page tables of
@@ -262,6 +270,25 @@ fn map_end(first: usize, base: usize) -> Result<End, sys::Error> {
 }
 
 impl<E: Ends> Channels<'static> for Acceptor<E> {
+    fn start(&mut self) {
+        // Without it, the server still hears of a channel when its client calls.
+        if !self.is_bound
+            && let Some(notification) = OwnedSlot::empty()
+            && crate::parent::notification(notification.number()).is_ok()
+        {
+            let _ = self.bind(notification.number());
+        }
+        self.accept_opened();
+    }
+
+    fn accept_opened(&mut self) {
+        while let Some(badge) = self.ends.next() {
+            if !self.accept(badge) {
+                self.ends.give_back(badge - parent::CONNECTION_BADGES);
+            }
+        }
+    }
+
     fn clients(&mut self) -> &mut [Option<ClientChannel<'static>>] {
         &mut self.clients
     }

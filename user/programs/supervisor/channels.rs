@@ -6,9 +6,9 @@
 //! its badge may be the server's own, and is none of the supervisor's business.
 //! So the client gets another capability, to call the server with on this
 //! channel, with a badge that no other has. It takes its end
-//! (`parent::TAKE_END`), then calls the server with that capability: the server
-//! sees a client it has no channel for and asks for its own end by that badge
-//! (`parent::ACCEPT_CHANNEL`).
+//! (`parent::TAKE_END`). The server hears of the channel by a signal
+//! (`signal::OPENED`), or by a call with that capability, and asks for its own end by that
+//! badge (`parent::NEXT_CHANNEL`, `parent::ACCEPT_CHANNEL`).
 //!
 //! A channel gives its client no more than it had. The new capability is to
 //! nothing but the connection (`parent::CONNECTION_BADGES`), only servers that
@@ -48,7 +48,7 @@ use crate::objects::{drop_slot, make_room, new_badged, slot};
 use crate::serve::Reply;
 use crate::supervisor::{
     API_BADGE, BADGE_INDEX, CLIENT_RIGHTS, COMPOSED_BADGE, COMPOSITIONS_BADGE, HANDLE_BADGE,
-    Supervisor,
+    StartError, Supervisor,
 };
 
 /// log2 of the memory of one: its pages, two CNodes, a notification, and as much as the
@@ -243,6 +243,10 @@ struct Called {
 pub struct OwnEnds(pub Rc<RefCell<Supervisor>>);
 
 impl Ends for OwnEnds {
+    fn next(&mut self) -> Option<u64> {
+        self.0.borrow().next_channel_to(None)
+    }
+
     fn take(&mut self, badge: u64, first: usize) -> Option<Taken> {
         self.0.borrow_mut().take_own_end(badge, first)
     }
@@ -273,6 +277,14 @@ fn make_objects(
     slot(first + SERVER_HANG_UP).mint_from(slot(notification), rights::WRITE, hang_up)
 }
 
+/// Tell a server that waits on `notification` that there is a channel for it.
+fn signal_opened(notification: usize) -> Result<(), StartError> {
+    let signal = new_badged(notification, rights::WRITE, signal::OPENED)?;
+    let signalled = notification::signal(signal);
+    drop_slot(signal);
+    signalled.map_err(|_| StartError::OverLimit)
+}
+
 /// What `OPEN_CHANNEL` and `ACCEPT_CHANNEL` answer if there is none to give.
 fn refused() -> Reply {
     Reply::label(parent::NO_CHANNEL)
@@ -298,18 +310,22 @@ impl Supervisor {
             return refused();
         }
 
-        let endpoint = called.endpoint;
+        let (endpoint, notification) = (called.endpoint, called.notification);
         let Some(channel) = self.new_channel(asker, called) else {
             return refused();
         };
         let (id, badge) = (channel.id, channel.badge());
         self.channels.push(channel);
         match new_badged(endpoint, CLIENT_RIGHTS, badge) {
-            Ok(server) => Reply {
-                words: vec![id],
-                gives: vec![Give::moved(server)],
-                ..Reply::label(0)
-            },
+            Ok(server) => {
+                // If it can't, the server hears of the channel by a call.
+                let _ = signal_opened(notification);
+                Reply {
+                    words: vec![id],
+                    gives: vec![Give::moved(server)],
+                    ..Reply::label(0)
+                }
+            }
             Err(_) => {
                 self.close_channel(index, id);
                 refused()
@@ -373,7 +389,7 @@ impl Supervisor {
         // Of the server's channels, those it may still hear about; and what else
         // signals mean.
         let used = self.channels.iter().fold(
-            signal::DOORBELL | signal::OWN | signal::FINISH,
+            signal::DOORBELL | signal::OWN | signal::FINISH | signal::OPENED,
             |used, channel| {
                 let is_its = channel.server == server && channel.server_open;
                 used | if is_its { channel.hang_up } else { 0 }
@@ -415,6 +431,28 @@ impl Supervisor {
         }
         self.next_channel += 1;
         Some(channel)
+    }
+
+    /// Answer instance `index`'s `parent::NEXT_CHANNEL`: the badge of a client whose
+    /// channel to it waits for it.
+    pub fn next_channel(&self, index: usize) -> Reply {
+        match self.next_channel_to(Some(&self.instance(index).name)) {
+            Some(badge) => Reply {
+                words: vec![badge],
+                ..Reply::label(0)
+            },
+            None => refused(),
+        }
+    }
+
+    /// The badge of the client of the first channel to `server` that waits for it.
+    fn next_channel_to(&self, server: Option<&str>) -> Option<u64> {
+        let mut channels = self.channels.iter();
+        let waiting = channels.find(|channel| {
+            let is_open = channel.client_open && channel.server_open;
+            channel.server.as_deref() == server && is_open && !channel.accepted
+        });
+        waiting.map(Channel::badge)
     }
 
     /// Answer instance `index`'s `parent::ACCEPT_CHANNEL`: its end of the

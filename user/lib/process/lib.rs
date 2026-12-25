@@ -73,13 +73,18 @@ pub mod parent {
     /// on this channel, which gives access to nothing else; or its label is
     /// `NO_CHANNEL`, if the parent won't make one, or not a second one.
     ///
-    /// The process then takes its end (`TAKE_END`), and the server has to hear
-    /// of the channel, by a call (`sap_rpc::label::IN_RING`).
+    /// The process then takes its end (`TAKE_END`) and can use it. The server hears of
+    /// the channel by a signal (`sap_channel::signal::OPENED`), or by a call on that
+    /// capability (`sap_rpc::label::IN_RING`), whose answer says whether it took it.
     pub const OPEN_CHANNEL: usize = 0x102;
     /// A call for the process's end of the channel it opened, whose number is
     /// word 0. The reply's label is 0, its word 0 that number, and its
     /// capabilities the end (`channel`); or its label is `NO_CHANNEL`.
     pub const TAKE_END: usize = 0x106;
+    /// A call by a server for a channel to it that it hasn't accepted or closed yet. The
+    /// reply's label is 0, its word 0 the badge its client calls with; or its label is
+    /// `NO_CHANNEL`, if there is none.
+    pub const NEXT_CHANNEL: usize = 0x109;
     /// A call for the other end, by the server: word 0 is the badge its
     /// client calls with. The reply is that of `TAKE_END`, and its word 1
     /// the bit of the server's notification that says that the client is
@@ -94,7 +99,8 @@ pub mod parent {
     pub const NO_CHANNEL: usize = 1;
     /// A call that says that the process doesn't use its end of a channel
     /// any more, once nothing of it is mapped: word 0 is its number. The
-    /// other end hears that this one is gone.
+    /// other end hears that this one is gone. A server closes one that it can't accept,
+    /// too: its number is the badge's distance from `CONNECTION_BADGES`.
     pub const CLOSE_CHANNEL: usize = 0x104;
     /// A call asking what a capability is, which goes with it: for a server
     /// that is passed a capability and must know that calling it is safe, as
@@ -104,8 +110,8 @@ pub mod parent {
     pub const INTERFACE: usize = 0x105;
     pub const NOT_MINE: usize = 1;
     /// A call for the process's notification, the one that all channels to its exports
-    /// signal, and the parent when the process is to finish
-    /// (`sap_channel::signal::FINISH`). The process may have it signalled too, for example
+    /// signal, and the parent when there is a new one, or the process is to finish
+    /// (`sap_channel::signal`). The process may have it signalled too, for example
     /// by a timer: a thread that waits for calls can wait for only one notification
     /// besides. The reply's label is 0, and with it comes the capability; or its label is
     /// `NO_NOTIFICATION`, if there is no memory for it.

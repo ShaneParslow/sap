@@ -43,7 +43,9 @@ const RINGS_SIZE: usize = 2 * RING_PAGES * PAGE;
 /// The slots of a client's end: its capabilities, then those that land with messages,
 /// and the capability to call the server with.
 const SERVER: usize = CAPABILITIES + MAX_CAPABILITIES;
-const PLACE_SLOTS: usize = SERVER + 1;
+/// And the one to the parent that made it.
+const PARENT: usize = SERVER + 1;
+const PLACE_SLOTS: usize = PARENT + 1;
 
 /// The longest answer a server can give on a channel, in words: it is sent only
 /// when there is room for all of it.
@@ -138,7 +140,7 @@ pub struct Room {
 }
 
 /// A channel to a server, and the capability to call the server with on it,
-/// which goes with the channel.
+/// which goes with the channel, as the one to its own parent does.
 pub struct Opened<'r> {
     pub channel: Channel<'r>,
     pub server: usize,
@@ -197,17 +199,42 @@ impl Room {
 
     /// A channel in place `place` to the server that `server` calls, any
     /// capability to it, receiving into `buffer`. Waits for the server to take
-    /// it, as a call does.
+    /// it, as a call does, so it is known to have.
     pub fn open<'r>(
         &'r self,
         place: usize,
         server: usize,
         buffer: &'r mut [u64],
     ) -> Result<Opened<'r>, Error> {
+        let opened = self.open_for(process_slot::PARENT, place, server, buffer)?;
+        let taken = endpoint::call(opened.server, label::IN_RING, &[], &[], &mut [])?;
+        match taken.info.label() {
+            label::IN_RING => Ok(opened),
+            _ => Err(Error::Refused),
+        }
+    }
+
+    /// The same without waiting for the server, which may never take it. If it can't, or
+    /// ends, the channel is closed.
+    ///
+    /// It is opened for the process whose parent capability is in slot `asker`, and that
+    /// one pays for it: this program's own, or one that this program makes and that
+    /// doesn't run yet.
+    pub fn open_for<'r>(
+        &'r self,
+        asker: usize,
+        place: usize,
+        server: usize,
+        buffer: &'r mut [u64],
+    ) -> Result<Opened<'r>, Error> {
         let first = self.place(place);
-        let on_channel = first + SERVER;
+        let (on_channel, own_parent) = (first + SERVER, first + PARENT);
+        slot(own_parent).copy_from(slot(asker), rights::ALL)?;
         let gives = [Give::copy(server)];
-        let ([id, _], caps) = call(parent::OPEN_CHANNEL, &[], &gives, on_channel, 1)?;
+        let asked = call_at(own_parent, parent::OPEN_CHANNEL, &[], &gives, on_channel, 1);
+        let ([id, _], caps) = asked.inspect_err(|_| {
+            let _ = slot(own_parent).delete();
+        })?;
         let release = Release {
             run: close,
             with: [id, first as u64],
@@ -215,7 +242,9 @@ impl Room {
         if caps != 1 {
             return Err(Error::Refused);
         }
-        let ([..], caps) = call(parent::TAKE_END, &[id], &[], first, CAPABILITIES)?;
+        let take = parent::TAKE_END;
+        let taken = call_at(own_parent, take, &[id], &[], first, CAPABILITIES);
+        let ([..], caps) = taken?;
         if caps != CAPABILITIES {
             return Err(Error::Refused);
         }
@@ -224,16 +253,11 @@ impl Room {
         // SAFETY: `map_rings` mapped both rings for this end alone, until `release`
         // is dropped, which the channel does last.
         let channel = unsafe { Channel::new(end, buffer) }.releasing(release);
-
-        let taken = endpoint::call(on_channel, label::IN_RING, &[], &[], &mut [])?;
-        match taken.info.label() {
-            label::IN_RING => Ok(Opened {
-                channel,
-                server: on_channel,
-                notification: end.notification,
-            }),
-            _ => Err(Error::Refused),
-        }
+        Ok(Opened {
+            channel,
+            server: on_channel,
+            notification: end.notification,
+        })
     }
 }
 
@@ -283,11 +307,23 @@ pub(crate) fn call(
     first: usize,
     count: usize,
 ) -> Result<([u64; 2], usize), Error> {
+    call_at(process_slot::PARENT, label, words, gives, first, count)
+}
+
+/// The same for the parent that the capability in slot `parent` calls.
+fn call_at(
+    parent: usize,
+    label: usize,
+    words: &[u64],
+    gives: &[Give],
+    first: usize,
+    count: usize,
+) -> Result<([u64; 2], usize), Error> {
     // The thread's own receive window is put back afterwards.
     let (programs, programs_count) = endpoint::receive_window();
     endpoint::set_receive_window(slot(first), count);
     let mut out = [0; 2];
-    let reply = endpoint::call(process_slot::PARENT, label, words, gives, &mut out);
+    let reply = endpoint::call(parent, label, words, gives, &mut out);
     endpoint::set_receive_window(programs, programs_count);
 
     let info = reply?.info;
@@ -304,11 +340,7 @@ fn close([id, first]: [u64; 2]) {
     for at in (first..first + CAPABILITIES).chain([first + SERVER]) {
         let _ = slot(at).delete();
     }
-    let _ = endpoint::call(
-        process_slot::PARENT,
-        parent::CLOSE_CHANNEL,
-        &[id],
-        &[],
-        &mut [],
-    );
+    let own_parent = first + PARENT;
+    let _ = endpoint::call(own_parent, parent::CLOSE_CHANNEL, &[id], &[], &mut []);
+    let _ = slot(own_parent).delete();
 }

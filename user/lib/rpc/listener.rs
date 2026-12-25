@@ -75,6 +75,14 @@ pub trait Channels<'b> {
     /// one and it could be taken.
     fn accept(&mut self, badge: u64) -> bool;
 
+    /// The server starts to listen: hear of the channels that clients open from now on
+    /// (`signal::OPENED`), if there may be any, and accept those there are.
+    fn start(&mut self) {}
+
+    /// Accept the channels that clients opened, or have the clients hear that they can't
+    /// be.
+    fn accept_opened(&mut self) {}
+
     /// The channel `client`, which was in place `place`, ended: its client is gone, or
     /// broke its rules.
     fn ended(&mut self, place: usize, client: ClientChannel<'b>);
@@ -202,6 +210,7 @@ impl Listener {
         let mut words = [0u64; MAX_MESSAGE_LENGTH];
         let first = SlotRef::new(self.window.space, self.window.first);
         endpoint::set_receive_window(first, self.window.count);
+        channels.start();
 
         // The answer to the last call, to send with the next receive.
         let mut waiting: Option<ToReply> = None;
@@ -265,6 +274,9 @@ impl Listener {
                         if message.badge & client.hang_up != 0 {
                             client.channel.hang_up();
                         }
+                    }
+                    if message.badge & signal::OPENED != 0 {
+                        channels.accept_opened();
                     }
                     if message.badge & signal::OWN != 0 {
                         serve.signalled();
@@ -396,7 +408,8 @@ impl Listener {
             has_channel = client.is_some();
         }
 
-        // A client's first call after it opened a channel says so.
+        // A client that wants to know whether the server took its channel calls. The signal
+        // that there is one may come later.
         if call.label == label::IN_RING && !has_channel {
             has_channel = channels.accept(call.badge);
         }

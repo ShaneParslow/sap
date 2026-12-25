@@ -64,6 +64,9 @@ pub mod signal {
     pub const OWN: u64 = 1 << 2;
     /// The process's parent, that it is to finish: save what it wants to keep, and exit.
     pub const FINISH: u64 = 1 << 3;
+    /// The process's parent, that a client opened a channel to it
+    /// (`sap_process::parent::NEXT_CHANNEL`).
+    pub const OPENED: u64 = 1 << 4;
 }
 
 /// The bit of a record's kind that says that more of the message follows.
