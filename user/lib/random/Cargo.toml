@@ -1,0 +1,11 @@
+[package]
+name = "sap-random"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "lib.rs"
+bench = false
+
+[dependencies]
+blake3 = { version = "1.8.7", default-features = false }

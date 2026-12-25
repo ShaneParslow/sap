@@ -14,7 +14,7 @@ use sap_interfaces::component_capnp::limits;
 use sap_interfaces::native_capnp;
 use sap_interfaces::rpc::supervisor;
 use sap_interfaces::supervisor_capnp::{OnEnd, component};
-use sap_interfaces::{block_capnp, log_capnp, serial_capnp};
+use sap_interfaces::{block_capnp, log_capnp, random_capnp, serial_capnp};
 use sap_process::process_slot;
 use sap_ring::as_bytes_mut;
 use sap_rpc::{Object, Window};
@@ -24,6 +24,7 @@ use sap_rt::slots::{self, slot};
 use sap_virtio::device;
 
 use crate::components::virtio_block_capnp::virtio_block_bootstrap;
+use crate::components::virtio_random_capnp::virtio_random_bootstrap;
 use crate::components::virtio_serial_capnp::virtio_serial_bootstrap;
 use crate::machine::{self, DmaMemory, Machine, PAGE};
 use crate::virtio::Found;
@@ -74,6 +75,19 @@ pub fn serial(image_hash: &[u8]) -> Driver<'_> {
     }
 }
 
+/// The driver of virtio entropy devices, whose image has `image_hash`.
+pub fn random(image_hash: &[u8]) -> Driver<'_> {
+    Driver {
+        kind: device::ENTROPY,
+        name: "random",
+        image_hash,
+        pages: 1,
+        interface: random_capnp::random::TYPE_ID,
+        takes_channels: false,
+        bootstrap: random_bootstrap,
+    }
+}
+
 fn block_bootstrap(registers_offset: u32) -> Vec<u8> {
     message::<virtio_block_bootstrap::Owned>(|mut root| {
         root.set_endpoint(0);
@@ -97,6 +111,17 @@ fn serial_bootstrap(registers_offset: u32) -> Vec<u8> {
         root.set_input(5);
         root.set_output(6);
         root.set_log(7);
+    })
+}
+
+fn random_bootstrap(registers_offset: u32) -> Vec<u8> {
+    message::<virtio_random_bootstrap::Owned>(|mut root| {
+        root.set_endpoint(0);
+        root.set_registers(1);
+        root.set_registers_offset(registers_offset);
+        root.set_interrupt(2);
+        root.set_queue(3);
+        root.set_log(4);
     })
 }
 
@@ -128,6 +153,11 @@ impl From<machine::Error> for Error {
 }
 
 impl Driver<'_> {
+    /// Whether whoever started this program named its image.
+    pub fn is_there(&self) -> bool {
+        !self.image_hash.is_empty()
+    }
+
     /// Start it with the supervisor at `supervisor`, for `device`, number `number` of its
     /// kind: the capability to the device.
     pub fn start(

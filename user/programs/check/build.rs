@@ -12,6 +12,6 @@ fn main() {
     let peer = build_user_program(&dir.join("../.."), "peer");
     println!("cargo:rustc-env=PEER_ELF={}", peer.display());
     sap_bindings::components(&[
-        "check", "counter", "devices", "launcher", "peer", "store", "tally",
+        "check", "counter", "devices", "launcher", "peer", "random", "store", "tally",
     ]);
 }

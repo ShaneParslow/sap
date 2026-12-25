@@ -2,5 +2,5 @@
 //! and of the drivers it starts.
 
 fn main() {
-    sap_bindings::components(&["devices", "virtio-block", "virtio-serial"]);
+    sap_bindings::components(&["devices", "virtio-block", "virtio-random", "virtio-serial"]);
 }

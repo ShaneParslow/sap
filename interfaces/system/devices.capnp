@@ -9,6 +9,7 @@
 # can name one; tell of devices that come and go.
 
 using BlockDevice = import "block.capnp".BlockDevice;
+using Random = import "random.capnp".Random;
 using SerialPort = import "serial.capnp".SerialPort;
 
 interface Devices {
@@ -22,4 +23,9 @@ interface Devices {
   # The same for serial ports.
   serialPorts @2 () -> (count :UInt32);
   serialPort @3 (number :UInt32) -> (port :SerialPort);
+
+  # The same for sources of random bytes. Programs that want some ask the program `random`
+  # (`random.capnp`).
+  randomDevices @4 () -> (count :UInt32);
+  randomDevice @5 (number :UInt32) -> (device :Random);
 }

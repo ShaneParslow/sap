@@ -44,6 +44,13 @@ mod components {
         ));
     }
     #[allow(clippy::all, dead_code)]
+    pub mod virtio_random_capnp {
+        include!(concat!(
+            env!("OUT_DIR"),
+            "/virtio-random/virtio_random_capnp.rs"
+        ));
+    }
+    #[allow(clippy::all, dead_code)]
     pub mod virtio_serial_capnp {
         include!(concat!(
             env!("OUT_DIR"),
@@ -86,10 +93,14 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
 
     let block = bootstrap.get_virtio_block();
     let serial = bootstrap.get_virtio_serial();
+    let random = bootstrap.get_virtio_random();
+    // Whoever starts this may leave some out, and those devices are left alone.
     let drivers = [
         driver::block(block.expect("devices: a driver's hash")),
         driver::serial(serial.expect("devices: a driver's hash")),
+        driver::random(random.expect("devices: a driver's hash")),
     ];
+    let drivers: Vec<Driver> = drivers.into_iter().filter(Driver::is_there).collect();
     let supervisor = import(bootstrap.get_supervisor());
     let machine = import(bootstrap.get_machine());
     let mut service = Service::start(machine, supervisor, &drivers);
@@ -126,6 +137,7 @@ fn new_reply() -> usize {
 struct Service {
     disks: Vec<usize>,
     serial_ports: Vec<usize>,
+    random_devices: Vec<usize>,
 }
 
 impl Service {
@@ -145,6 +157,7 @@ impl Service {
             let driver = driver.expect("devices: only kinds with a driver are looked for");
             let devices = match place.kind {
                 device::BLOCK => &mut service.disks,
+                device::ENTROPY => &mut service.random_devices,
                 _ => &mut service.serial_ports,
             };
             match driver.start(supervisor, &machine, &mut memory, place, devices.len()) {
@@ -152,8 +165,12 @@ impl Service {
                 Err(error) => println!("the {} at {:#x}: {error:?}", driver.name, place.address),
             }
         }
-        let [disks, ports] = [&service.disks, &service.serial_ports].map(Vec::len);
-        println!("{disks} disks, {ports} serial ports");
+        println!(
+            "{} disks, {} serial ports, {} random devices",
+            service.disks.len(),
+            service.serial_ports.len(),
+            service.random_devices.len()
+        );
         service
     }
 }
@@ -202,6 +219,29 @@ impl devices::Server for Service {
     ) -> Result<(), Exception> {
         let port = numbered(&self.serial_ports, params.get_number())?;
         results.give_port(gives, port);
+        Ok(())
+    }
+
+    fn random_devices(
+        &mut self,
+        _: &Request,
+        _: methods::random_devices_params::Reader,
+        mut results: methods::random_devices_results::Builder,
+        _: &mut Gives,
+    ) -> Result<(), Exception> {
+        results.set_count(self.random_devices.len() as u32);
+        Ok(())
+    }
+
+    fn random_device(
+        &mut self,
+        _: &Request,
+        params: methods::random_device_params::Reader,
+        mut results: methods::random_device_results::Builder,
+        gives: &mut Gives,
+    ) -> Result<(), Exception> {
+        let device = numbered(&self.random_devices, params.get_number())?;
+        results.give_device(gives, device);
         Ok(())
     }
 }

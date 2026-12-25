@@ -31,6 +31,7 @@ mod images;
 mod installed;
 mod launcher;
 mod processes;
+mod random;
 mod resolver;
 mod rt;
 mod slots;
@@ -62,6 +63,10 @@ mod components {
         include!(concat!(env!("OUT_DIR"), "/launcher/launcher_capnp.rs"));
     }
     #[allow(clippy::all, dead_code)]
+    pub mod random_capnp {
+        include!(concat!(env!("OUT_DIR"), "/random/random_capnp.rs"));
+    }
+    #[allow(clippy::all, dead_code)]
     pub mod store_capnp {
         include!(concat!(env!("OUT_DIR"), "/store/store_capnp.rs"));
     }
@@ -90,6 +95,7 @@ use launcher::check_launcher;
 use processes::{
     check_compose, check_finish, check_instances, check_log, check_process, check_restart,
 };
+use random::check_random;
 use resolver::check_arguments;
 use rt::check_heap;
 use sap_process::{Startup, process_slot, startup_flags};
@@ -125,6 +131,8 @@ struct Env {
     launcher_hash: [u8; 32],
     devices_hash: [u8; 32],
     virtio_block_hash: [u8; 32],
+    virtio_random_hash: [u8; 32],
+    random_hash: [u8; 32],
     resolver: usize,
     /// Whether user mode may use CHERI capabilities.
     #[cfg(target_arch = "riscv64")]
@@ -184,6 +192,10 @@ fn env(startup: &'static Startup) -> Result<Env, capnp::Error> {
         start: first,
         end: first + CHUNKS.len(),
     };
+    let hash = |hash: &[u8]| -> [u8; 32] {
+        let hash = hash.try_into();
+        hash.expect("check: a program's hash is 32 bytes")
+    };
     Ok(Env {
         timer_hz: startup.timer_hz,
         flags: startup.flags,
@@ -194,30 +206,14 @@ fn env(startup: &'static Startup) -> Result<Env, capnp::Error> {
         },
         asid_pool: import(imports.get_asid_pool()),
         supervisor: import(imports.get_supervisor()),
-        peer_hash: imports
-            .get_peer_hash()?
-            .try_into()
-            .expect("check: the peer's hash is 32 bytes"),
-        counter_hash: imports
-            .get_counter_hash()?
-            .try_into()
-            .expect("check: the counter's hash is 32 bytes"),
-        store_hash: imports
-            .get_store_hash()?
-            .try_into()
-            .expect("check: the store's hash is 32 bytes"),
-        launcher_hash: imports
-            .get_launcher_hash()?
-            .try_into()
-            .expect("check: the launcher's hash is 32 bytes"),
-        devices_hash: imports
-            .get_devices_hash()?
-            .try_into()
-            .expect("check: the device manager's hash is 32 bytes"),
-        virtio_block_hash: imports
-            .get_virtio_block_hash()?
-            .try_into()
-            .expect("check: the driver's hash is 32 bytes"),
+        peer_hash: hash(imports.get_peer_hash()?),
+        counter_hash: hash(imports.get_counter_hash()?),
+        store_hash: hash(imports.get_store_hash()?),
+        launcher_hash: hash(imports.get_launcher_hash()?),
+        devices_hash: hash(imports.get_devices_hash()?),
+        virtio_block_hash: hash(imports.get_virtio_block_hash()?),
+        virtio_random_hash: hash(imports.get_virtio_random_hash()?),
+        random_hash: hash(imports.get_random_hash()?),
         resolver: import(imports.get_resolver()),
         #[cfg(target_arch = "riscv64")]
         cheri: startup.flags & startup_flags::CHERI != 0,
@@ -307,6 +303,7 @@ fn check_services(mut env: Env) {
     check_images(&env);
     check_launcher(&env);
     check_disk(&env);
+    check_random(&env);
     check_saved(&env);
     check_accounts(&env);
     check_attacks(&env);

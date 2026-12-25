@@ -9,4 +9,5 @@ test = false
 bench = false
 
 [dependencies]
+sap-rt = { path = "../rt" }
 sap-sys = { path = "../sys" }

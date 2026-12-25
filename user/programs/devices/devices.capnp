@@ -27,4 +27,6 @@ struct DevicesBootstrap $Component.program("devices")
   virtioBlock @4 :Data $Component.imageHash("virtio-block");
   # And of virtio serial ports.
   virtioSerial @5 :Data $Component.imageHash("virtio-serial");
+  # And of virtio entropy devices.
+  virtioRandom @6 :Data $Component.imageHash("virtio-random");
 }

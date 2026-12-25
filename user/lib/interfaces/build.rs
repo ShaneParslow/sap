@@ -16,6 +16,7 @@ const SCHEMAS: &[&str] = &[
     "system/memory.capnp",
     "system/native.capnp",
     "system/power.capnp",
+    "system/random.capnp",
     "system/resolver.capnp",
     "system/serial.capnp",
     "system/session.capnp",

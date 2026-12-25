@@ -470,6 +470,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "random"
+version = "0.1.0"
+dependencies = [
+ "capnp 0.27.2",
+ "sap-bindings",
+ "sap-interfaces",
+ "sap-process",
+ "sap-random",
+ "sap-rpc",
+ "sap-rt",
+]
+
+[[package]]
 name = "resolver"
 version = "0.1.0"
 dependencies = [
@@ -600,6 +613,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sap-random"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+]
+
+[[package]]
 name = "sap-remote"
 version = "0.1.0"
 dependencies = [
@@ -658,6 +678,7 @@ dependencies = [
 name = "sap-virtio"
 version = "0.1.0"
 dependencies = [
+ "sap-rt",
  "sap-sys",
 ]
 
@@ -812,6 +833,19 @@ dependencies = [
 
 [[package]]
 name = "virtio-block"
+version = "0.1.0"
+dependencies = [
+ "capnp 0.27.2",
+ "sap-bindings",
+ "sap-interfaces",
+ "sap-process",
+ "sap-rpc",
+ "sap-rt",
+ "sap-virtio",
+]
+
+[[package]]
+name = "virtio-random"
 version = "0.1.0"
 dependencies = [
  "capnp 0.27.2",

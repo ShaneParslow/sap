@@ -133,6 +133,11 @@ pub mod power_capnp {
 }
 
 #[allow(clippy::all)]
+pub mod random_capnp {
+    include!(concat!(env!("OUT_DIR"), "/system/random_capnp.rs"));
+}
+
+#[allow(clippy::all)]
 pub mod resolver_capnp {
     include!(concat!(env!("OUT_DIR"), "/system/resolver_capnp.rs"));
 }

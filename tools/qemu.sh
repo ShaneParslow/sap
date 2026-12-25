@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Boot a kernel image under QEMU, on the machine sap is developed on: QEMU's
-# virt board with a disk. `cargo run` and tools/test-run.sh use this.
+# virt board with a disk and a random device. `cargo run` and tools/test-run.sh use this.
 #
 #   tools/qemu.sh [--cheri] <kernel image>
 #
@@ -48,5 +48,6 @@ exec "${qemu[@]}" -machine virt -nographic \
   -global virtio-mmio.force-legacy=false \
   -drive "if=none,id=disk,format=raw,file=$disk" \
   -device virtio-blk-device,drive=disk \
+  -device virtio-rng-device \
   "${serial[@]}" \
   -kernel "$1"

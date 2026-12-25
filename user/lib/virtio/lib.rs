@@ -7,7 +7,7 @@
 //! ("virtio over MMIO"), and *queues* (`queue`) in RAM, which it reads and
 //! writes by itself. The driver puts descriptions of its buffers into a queue
 //! and notifies the device, which marks them used once it is done, and
-//! interrupts.
+//! interrupts (`interrupts`).
 //!
 //! The device manager (`user/programs/devices`) uses the registers to find the
 //! devices and to reset them; the drivers, both.
@@ -17,8 +17,10 @@
 // Pointers come from `sap_sys::address::mapped`, never from integer casts.
 #![deny(implicit_provenance_casts, integer_to_ptr_transmutes)]
 
+mod interrupts;
 mod queue;
 mod registers;
 
+pub use interrupts::Interrupts;
 pub use queue::{Buffer, Offers, Queue};
 pub use registers::{Error, Registers, device, feature};

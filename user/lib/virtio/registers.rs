@@ -53,6 +53,8 @@ pub mod device {
     pub const BLOCK: u32 = 2;
     /// Serial ports, and consoles.
     pub const CONSOLE: u32 = 3;
+    /// Sources of random bytes.
+    pub const ENTROPY: u32 = 4;
 }
 
 /// Features any device may have, as bits (the specification, 6).

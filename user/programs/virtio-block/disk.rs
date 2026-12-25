@@ -5,10 +5,8 @@
 use sap_rpc::Exception;
 use sap_rt::abi::rights;
 use sap_rt::address::mapped;
-use sap_rt::timer::Alarm;
-use sap_rt::timers::{self, Timer};
-use sap_rt::{account, interrupt, mapping, notification, sys, vspace};
-use sap_virtio::{Buffer, Error, Queue, Registers, device};
+use sap_rt::{account, mapping, timers, vspace};
+use sap_virtio::{Buffer, Error, Interrupts, Queue, Registers, device};
 
 /// The unit in which the device counts.
 pub const BLOCK_SIZE: usize = 512;
@@ -53,10 +51,6 @@ struct Header {
 /// disk can take several.
 const LONGEST: u64 = 30;
 
-/// What the timer signals the notification with. An interrupt has no bit: the
-/// driver looks at the device whenever it wakes.
-const TIMER: u64 = 1;
-
 /// What the device may leave in the status byte, and what is there before.
 const DONE: u8 = 0;
 const UNSUPPORTED: u8 = 2;
@@ -73,7 +67,7 @@ pub struct Parts {
     /// status; and for blocks.
     pub queue: usize,
     pub buffer: usize,
-    /// A notification for its interrupts, and the timer that limits requests.
+    /// A notification for its interrupts, which nothing else uses.
     pub notification: usize,
     /// Units of time in a second.
     pub timer_hz: u64,
@@ -113,12 +107,7 @@ impl From<sap_rt::sys::Error> for StartError {
 pub struct Disk {
     registers: Registers,
     queue: Queue,
-    interrupt: usize,
-    notification: usize,
-    /// How long a request may take, and what ends the wait for it.
-    longest: u64,
-    alarm: Alarm,
-    _timer: Timer,
+    interrupts: Interrupts,
     /// Where the two pages of RAM are mapped, and in physical memory.
     queue_at: usize,
     queue_address: u64,
@@ -154,22 +143,16 @@ impl Disk {
         let queue = unsafe { Queue::new(queue_at, queue_address) };
         registers.start_queue(0, &queue)?;
 
-        let timer = Timer::new(parts.notification, TIMER).map_err(StartError::Timer)?;
-
-        // From here on its interrupts arrive.
-        interrupt::set_notification(parts.interrupt, parts.notification)?;
-        interrupt::acknowledge(parts.interrupt)?;
+        let longest = LONGEST * parts.timer_hz;
+        let interrupts = Interrupts::new(parts.interrupt, parts.notification, longest);
+        let interrupts = interrupts.map_err(StartError::Timer)?;
         registers.ready();
 
         let [low, high] = [COUNT, COUNT + 4].map(|at| u64::from(registers.configuration(at)));
         Ok(Disk {
             registers,
             queue,
-            interrupt: parts.interrupt,
-            notification: parts.notification,
-            longest: LONGEST * parts.timer_hz,
-            alarm: Alarm::new(timer.number()),
-            _timer: timer,
+            interrupts,
             queue_at,
             queue_address: queue_address as u64,
             buffer_at,
@@ -248,8 +231,8 @@ impl Disk {
             length: 1,
             device_writes: true,
         };
-        // SAFETY: the driver's two pages, which nothing touches until `wait`
-        // returns.
+        // SAFETY: the driver's two pages, which nothing touches until the wait
+        // is over.
         unsafe {
             if length == 0 {
                 self.queue.submit(&[to_do, outcome]);
@@ -258,37 +241,15 @@ impl Disk {
             }
         }
         self.registers.notify(0);
-        self.wait();
+        let queue = &self.queue;
+        self.interrupts
+            .wait_until(&self.registers, || queue.is_done());
 
         // SAFETY: as above.
         match unsafe { status.read_volatile() } {
             DONE => Ok(()),
             UNSUPPORTED => Err(Exception::failed("the disk can't do that")),
             _ => Err(Exception::failed("the disk failed")),
-        }
-    }
-
-    /// Sleep until the device is done with its request. A device that breaks, or
-    /// takes longer than `LONGEST`, takes the driver with it, to be started again:
-    /// it may still write to the request's memory until it is reset.
-    fn wait(&mut self) {
-        let deadline = sys::time() + self.longest;
-        while !self.queue.is_done() {
-            let is_late = sys::time() >= deadline;
-            assert!(!is_late, "virtio-block: the device doesn't answer");
-            let timed = self.alarm.signal_by(deadline);
-            timed.expect("virtio-block: its timer");
-
-            let waited = notification::wait(self.notification);
-            waited.expect("virtio-block: wait for an interrupt");
-            self.registers.take_interrupt();
-            // What the device did up to here is seen by the check above; what
-            // it does from here on interrupts again.
-            interrupt::acknowledge(self.interrupt).expect("virtio-block: acknowledge");
-            assert!(
-                !self.registers.is_broken(),
-                "virtio-block: the device is broken"
-            );
         }
     }
 }
