@@ -5,6 +5,7 @@
 //! The checks keep `Sample`s (`check.capnp`) in an account of their own under
 //! the store's top one, and end it.
 
+mod blob;
 mod channel;
 mod saved;
 
@@ -22,6 +23,7 @@ use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::slots::{self, OwnedSlot, slot};
 use sap_rt::{endpoint, println};
 
+use self::blob::check_blobs;
 use self::channel::check_channel;
 pub use self::saved::check_saved;
 use crate::Env;
@@ -325,6 +327,7 @@ pub fn check_store(info: &Env) {
     let refused = check_damaged_writes(info, &client, top);
     measure(info, &client, top);
     check_channel(info, &client, top);
+    check_blobs(info, &client, top, info.temporary);
     let filled = fill_store(&client, top);
     check_small_store(info, &client);
 

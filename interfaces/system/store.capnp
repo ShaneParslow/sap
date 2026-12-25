@@ -7,7 +7,7 @@
 # a ref or an account is the permission to use it: there are no names, and no
 # way to ask for a value by its hash.
 #
-# The capabilities in a value may be to refs, storage accounts and their
+# The capabilities in a value may be to refs, blobs, storage accounts and their
 # controls, of the same store; it refuses a value with any other. They link
 # the values into a graph.
 #
@@ -26,6 +26,10 @@
 # each kind, with the store's own limits. Unlike the capabilities the store gives
 # itself, one to an export can't be in a value.
 #
+# A *blob* (`blob.capnp`) is for bytes, any number of them: a file, a program's image. It
+# belongs to an account as a ref does, is written once, from the start to the end, and
+# never changes after that.
+#
 # A value can be as long as the answer to `read` with it: about 800 bytes by the
 # kernel's calls, and 8000 on a channel, which any capability to the store
 # opens. A program with the first only can't read one that needs the second.
@@ -36,8 +40,10 @@
 # time the store saved. That is when somebody asks (`save`), and within about a
 # second of any change.
 #
-# TODO: longer values (in parts, and mapped, not copied); subscribing; writing
+# TODO: blobs mapped, not copied, and not all in the store's memory; subscribing; writing
 # several refs at once; taking back one capability given out.
+
+using Blob = import "blob.capnp".Blob;
 
 interface Ref {
   # The value: its hash, the id of its type, and itself. A ref that was never
@@ -78,13 +84,28 @@ interface StorageAccount {
   child @3 (limit :UInt64) -> (account :StorageAccount, control :StorageControl);
 
   # Free what can't be reached from the root through the account's own refs:
-  # its other refs, and the accounts it made. That includes what was made and
+  # its other refs, its blobs, and the accounts it made. That includes what was made and
   # isn't linked yet, so whoever uses an account does this between changes, and
   # whoever started a program with it, once the program has ended.
   collect @4 () -> ();
 
   # As a ref's.
   save @5 () -> (isSaved :Bool);
+
+  # A new blob of this account's, which is to have `size` bytes. The account pays for all
+  # of them from now on.
+  createBlob @6 (size :UInt64) -> (writer :BlobWriter);
+}
+
+# For whoever makes a blob, until it is finished. One that isn't is never saved, and is
+# freed by `collect`, as nothing leads to it.
+interface BlobWriter {
+  # The next bytes. Fails, and adds none, if they are more than the blob is to have.
+  write @0 (data :Data) -> ();
+
+  # The blob has all its bytes, and is only for reading from now on: a capability to it,
+  # and its BLAKE3 hash. Fails if it doesn't have them all. Again, it is the same blob.
+  finish @1 () -> (blob :Blob, hash :Data);
 }
 
 # For whoever made an account, not whoever uses it.
@@ -99,3 +120,5 @@ interface StorageControl {
 const refCost :UInt64 = 320;
 const capabilityCost :UInt64 = 24;
 const accountCost :UInt64 = 768;
+# A blob, besides its bytes, which are counted as whole blocks of 4 KiB.
+const blobCost :UInt64 = 512;

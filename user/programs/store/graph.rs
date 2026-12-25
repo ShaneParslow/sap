@@ -1,4 +1,4 @@
-//! The refs and the storage accounts, and who pays for what.
+//! The refs, the storage accounts and the blobs (`blob`), and who pays for what.
 //!
 //! What an account uses is counted on it and on every account above it, so none
 //! of them goes over its limit. What an account itself takes, with its root, is
@@ -21,6 +21,7 @@ use core::mem;
 use sap_interfaces::store_capnp::{ACCOUNT_COST, REF_COST};
 use sap_volume::Changes;
 
+use crate::blob::Blob;
 use crate::object::{Object, TEMPORARY, is_temporary};
 use crate::value::Value;
 
@@ -45,6 +46,11 @@ pub enum Error {
     Unsaved,
     /// A capability to something temporary, in a lasting value.
     Temporary,
+    /// More bytes than a blob is to have; not all of them yet; or any, once it is
+    /// finished.
+    TooMuch,
+    Unfinished,
+    Finished,
 }
 
 pub struct Ref {
@@ -60,8 +66,9 @@ pub struct Account {
     /// The account that made it and pays for it; none for a top one.
     pub parent: Option<u64>,
     pub root: u64,
-    /// Its refs, the root among them, and the accounts it made.
+    /// Its refs, the root among them, its blobs, and the accounts it made.
     refs: BTreeSet<u64>,
+    pub blobs: BTreeSet<u64>,
     children: BTreeSet<u64>,
     used: u64,
     pub limit: u64,
@@ -69,11 +76,12 @@ pub struct Account {
     is_reached: bool,
 }
 
-/// Every ref and account, by number.
+/// Every ref, account and blob, by number.
 pub struct Graph {
     pub refs: BTreeMap<u64, Ref>,
     pub accounts: BTreeMap<u64, Account>,
-    /// The number of the next ref or account, and the first that it can't be yet:
+    pub blobs: BTreeMap<u64, Blob>,
+    /// The number of the next of them, and the first that it can't be yet:
     /// a store that starts again on a disk goes on from there, so that no number
     /// is used twice, whatever wasn't saved.
     pub next: u64,
@@ -93,6 +101,7 @@ impl Graph {
         let mut graph = Graph {
             refs: BTreeMap::new(),
             accounts: BTreeMap::new(),
+            blobs: BTreeMap::new(),
             next: 1,
             end_of_numbers: u64::MAX,
             top: 0,
@@ -108,6 +117,7 @@ impl Graph {
         Graph {
             refs: BTreeMap::new(),
             accounts: BTreeMap::new(),
+            blobs: BTreeMap::new(),
             next,
             end_of_numbers: next,
             top,
@@ -129,36 +139,37 @@ impl Graph {
     /// Make the top account of what is temporary, which may use `limit` bytes. Not at
     /// the start, as a store on a disk has no numbers for it until it has saved.
     pub fn make_temporary_top(&mut self, limit: u64) -> Result<u64, Error> {
-        self.check_numbers()?;
+        self.check_numbers(2)?;
         let top = self.add_account(None, limit, TEMPORARY);
         self.temporary_top = Some(top);
         Ok(top)
     }
 
-    /// The number of a new object: with `mark`, 0 for a lasting one, or `TEMPORARY`.
-    fn number(&mut self, mark: u64) -> u64 {
+    /// The first of `count` numbers in a row for new objects, each with `mark`: none, or
+    /// some of `TEMPORARY` and `BLOB`.
+    pub fn numbers(&mut self, count: u64, mark: u64) -> u64 {
         let number = self.next;
-        self.next += 1;
+        self.next += count;
         number | mark
     }
 
-    /// Note that the ref or account `number` was made, changed or freed.
-    fn note_change(&mut self, number: u64) {
+    /// Note that the record `number` was made, changed or freed.
+    pub fn note_change(&mut self, number: u64) {
         if !is_temporary(number) {
             self.changes.add(number);
         }
     }
 
-    /// Whether there are numbers for one more ref, or account with its root.
-    fn check_numbers(&self) -> Result<(), Error> {
-        let are_left = self.end_of_numbers - self.next >= 2;
+    /// Whether there are `count` numbers left.
+    pub fn check_numbers(&self, count: u64) -> Result<(), Error> {
+        let are_left = self.end_of_numbers - self.next >= count;
         are_left.then_some(()).ok_or(Error::Unsaved)
     }
 
     /// Make a new account, with its root, whose numbers have `mark` (`number`).
     fn add_account(&mut self, parent: Option<u64>, limit: u64, mark: u64) -> u64 {
-        let account = self.number(mark);
-        let root = self.number(mark);
+        let account = self.numbers(1, mark);
+        let root = self.numbers(1, mark);
         self.put_account(account, parent, root, limit);
         self.put_ref(root, account, None);
         self.note_change(account);
@@ -172,6 +183,7 @@ impl Graph {
             parent,
             root,
             refs: BTreeSet::new(),
+            blobs: BTreeSet::new(),
             children: BTreeSet::new(),
             used: 0,
             limit,
@@ -216,6 +228,7 @@ impl Graph {
             Object::Account(number) | Object::Control(number) => {
                 self.accounts.contains_key(&number)
             }
+            Object::Blob(number) | Object::BlobWriter(number) => self.blobs.contains_key(&number),
         }
     }
 
@@ -241,7 +254,7 @@ impl Graph {
     }
 
     /// Count `bytes` less on `account` and those above it.
-    fn discharge(&mut self, account: u64, bytes: u64) {
+    pub fn discharge(&mut self, account: u64, bytes: u64) {
         let mut next = Some(account);
         while let Some(number) = next {
             let account = self.account_mut(number);
@@ -263,9 +276,9 @@ impl Graph {
 
     /// A new ref of `account`'s, temporary if that is.
     pub fn create(&mut self, account: u64) -> Result<u64, Error> {
-        self.check_numbers()?;
+        self.check_numbers(1)?;
         self.charge(account, REF_COST)?;
-        let number = self.number(account & TEMPORARY);
+        let number = self.numbers(1, account & TEMPORARY);
         self.put_ref(number, account, None);
         self.note_change(number);
         Ok(number)
@@ -287,7 +300,7 @@ impl Graph {
             return Err(Error::TooDeep);
         }
 
-        self.check_numbers()?;
+        self.check_numbers(2)?;
         self.charge(parent, ACCOUNT_COST)?;
         Ok(self.add_account(Some(parent), limit, parent & TEMPORARY))
     }
@@ -321,7 +334,7 @@ impl Graph {
         Ok(())
     }
 
-    /// Free the refs of `account` that can't be reached from its root through
+    /// Free the refs and blobs of `account` that can't be reached from its root through
     /// refs of its own, and end the accounts it made that can't.
     ///
     /// TODO: in steps, between which others are served: it takes as long as the
@@ -342,6 +355,17 @@ impl Graph {
             is_reached
         });
         self.account_mut(account).refs = refs;
+
+        let mut blobs = mem::take(&mut self.account_mut(account).blobs);
+        blobs.retain(|&number| {
+            let blob = self.blobs.get_mut(&number).expect("store: a blob");
+            let is_reached = mem::take(&mut blob.is_reached);
+            if !is_reached {
+                freed += self.remove_blob(number);
+            }
+            is_reached
+        });
+        self.account_mut(account).blobs = blobs;
         self.discharge(account, freed);
 
         let mut next = 0;
@@ -386,6 +410,15 @@ impl Graph {
                             linked.is_reached = true;
                         }
                     }
+                    Object::Blob(to) => {
+                        if let Some(linked) = self.blobs.get_mut(&to)
+                            && linked.account == account
+                        {
+                            linked.is_reached = true;
+                        }
+                    }
+                    // Never in a value.
+                    Object::BlobWriter(_) => (),
                 }
             }
             self.ref_mut(number).value = Some(value);
@@ -393,7 +426,7 @@ impl Graph {
         Ok(())
     }
 
-    /// End `account` and those under it, and free their refs.
+    /// End `account` and those under it, and free their refs and blobs.
     pub fn end(&mut self, account: u64) -> Result<(), Error> {
         let ended = self.account(account)?;
         let parent = ended.parent;
@@ -412,9 +445,13 @@ impl Graph {
             }
 
             let above = ending.parent;
+            let blobs = mem::take(&mut ending.blobs);
             for number in mem::take(&mut ending.refs) {
                 self.refs.remove(&number);
                 self.note_change(number);
+            }
+            for number in blobs {
+                self.remove_blob(number);
             }
             self.accounts.remove(&next);
             self.note_change(next);

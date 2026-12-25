@@ -6,9 +6,11 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use sap_interfaces::rpc::{ref_, storage_account, storage_control};
+use sap_interfaces::blob_capnp::blob as blob_methods;
+use sap_interfaces::rpc::{blob, blob_writer, ref_, storage_account, storage_control};
 use sap_interfaces::store_capnp::{
-    ref_ as ref_methods, storage_account as account_methods, storage_control as control_methods,
+    blob_writer as writer_methods, ref_ as ref_methods, storage_account as account_methods,
+    storage_control as control_methods,
 };
 use sap_process::parent;
 use sap_rpc::{
@@ -119,6 +121,20 @@ impl Service {
                 };
                 storage_control::serve(&mut server, request, answer)
             }
+            Some(Object::Blob(number)) => {
+                let mut server = BlobServer {
+                    service: self,
+                    number,
+                };
+                blob::serve(&mut server, request, answer)
+            }
+            Some(Object::BlobWriter(number)) => {
+                let mut server = WriterServer {
+                    service: self,
+                    number,
+                };
+                blob_writer::serve(&mut server, request, answer)
+            }
             None => answer.exception(&Exception::failed("not an object of the store's")),
         }
     }
@@ -199,6 +215,9 @@ impl From<Error> for Exception {
             Error::Temporary => {
                 Exception::failed("a capability to something temporary, in a lasting value")
             }
+            Error::TooMuch => Exception::failed("more bytes than the blob is to have"),
+            Error::Unfinished => Exception::failed("the blob doesn't have all its bytes yet"),
+            Error::Finished => Exception::failed("the blob is finished"),
         }
     }
 }
@@ -347,6 +366,7 @@ fn saved_object(arrived: Option<Field>) -> Result<Object, Exception> {
     let badge = arrived.and_then(|arrived| arrived.own());
     badge
         .and_then(Object::from_badge)
+        .filter(|object| !matches!(object, Object::BlobWriter(_)))
         .ok_or_else(|| Exception::failed("a capability that isn't to an object of the store's"))
 }
 
@@ -410,6 +430,20 @@ impl storage_account::Server for AccountServer<'_> {
         Ok(())
     }
 
+    fn create_blob(
+        &mut self,
+        _: &Request,
+        params: account_methods::create_blob_params::Reader,
+        mut results: account_methods::create_blob_results::Builder,
+        gives: &mut Gives,
+    ) -> Result<(), Exception> {
+        let Service { graph, memory, .. } = &mut *self.service;
+        memory.check()?;
+        let created = graph.create_blob(self.number, params.get_size())?;
+        results.give_writer(gives, sent(Object::BlobWriter(created)));
+        Ok(())
+    }
+
     fn collect(
         &mut self,
         _: &Request,
@@ -428,6 +462,76 @@ impl storage_account::Server for AccountServer<'_> {
         _: &mut Gives,
     ) -> Result<(), Exception> {
         results.set_is_saved(self.service.save(self.number)?);
+        Ok(())
+    }
+}
+
+/// A blob, for one call.
+struct BlobServer<'a> {
+    service: &'a mut Service,
+    number: u64,
+}
+
+impl blob::Server for BlobServer<'_> {
+    fn describe(
+        &mut self,
+        _: &Request,
+        _: blob_methods::describe_params::Reader,
+        mut results: blob_methods::describe_results::Builder,
+        _: &mut Gives,
+    ) -> Result<(), Exception> {
+        let blob = self.service.graph.blob(self.number)?;
+        results.set_size(blob.size);
+        results.set_hash(&blob.hash);
+        Ok(())
+    }
+
+    fn read(
+        &mut self,
+        request: &Request,
+        params: blob_methods::read_params::Reader,
+        mut results: blob_methods::read_results::Builder,
+        _: &mut Gives,
+    ) -> Result<(), Exception> {
+        /// The words of the results besides the data.
+        const RESULTS_WORDS: usize = 1;
+        let blob = self.service.graph.blob(self.number)?;
+        let room = request.room.saturating_sub(RESULTS_WORDS) * size_of::<u64>();
+        let length = room.min(usize::try_from(params.get_length()).unwrap_or(usize::MAX));
+        results.set_data(blob.read(params.get_offset(), length));
+        Ok(())
+    }
+}
+
+/// A blob's writer, for one call.
+struct WriterServer<'a> {
+    service: &'a mut Service,
+    number: u64,
+}
+
+impl blob_writer::Server for WriterServer<'_> {
+    fn write(
+        &mut self,
+        _: &Request,
+        params: writer_methods::write_params::Reader,
+        _: writer_methods::write_results::Builder,
+        _: &mut Gives,
+    ) -> Result<(), Exception> {
+        let Service { graph, memory, .. } = &mut *self.service;
+        memory.check()?;
+        Ok(graph.write_blob(self.number, params.get_data()?)?)
+    }
+
+    fn finish(
+        &mut self,
+        _: &Request,
+        _: writer_methods::finish_params::Reader,
+        mut results: writer_methods::finish_results::Builder,
+        gives: &mut Gives,
+    ) -> Result<(), Exception> {
+        let hash = self.service.graph.finish_blob(self.number)?;
+        results.give_blob(gives, sent(Object::Blob(self.number)));
+        results.set_hash(&hash);
         Ok(())
     }
 }

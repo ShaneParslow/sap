@@ -26,6 +26,7 @@
 
 extern crate alloc;
 
+mod blob;
 mod disk;
 mod graph;
 mod memory;

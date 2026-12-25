@@ -14,6 +14,7 @@ use sap_rpc::{Error, Kind, Window};
 use sap_rt::slots::OwnedSlot;
 use sap_rt::{account, println, slots, sys};
 
+use super::blob::some_bytes;
 use super::{Client, LONGEST, SAMPLE, is_refused};
 use crate::Env;
 use crate::channels::{microseconds, time, wait_until_used, with_channel};
@@ -30,6 +31,9 @@ const SMALL: u64 = 5 << 19;
 
 /// How many refs, with texts that together take many blocks of the disk.
 const MANY: u64 = 400;
+
+/// The size of a blob with several pieces.
+const BLOB: usize = 100_000;
 
 /// How often the store is stopped while it saves.
 const STOPS: u64 = 16;
@@ -168,10 +172,23 @@ fn check_kept(info: &Env, client: &Client, manager: &Manager) {
     let (written, inner_hash) = client.write(&inner, &[], 7, &text, &[]).expect("write");
     assert!(written);
 
+    // A blob, in a value of its own.
+    let blob = client.make_blob(store.top, &some_bytes(BLOB));
+    let holder = client.create(store.top).expect("a ref");
+    client.set(&holder, 3, &[blob.number()]);
+
     let never_written = client.create(store.top).expect("a ref");
     let gone = client.create(&account).expect("a ref that will be gone");
     let read_only = client.read_only(&inner).expect("read only");
-    let links = [&account, &control, &read_only, &never_written, &gone, &root];
+    let links = [
+        &account,
+        &control,
+        &read_only,
+        &never_written,
+        &gone,
+        &root,
+        &holder,
+    ];
     let links = links.map(|link| link.number());
     let hash = client.set(&root, 1, &links);
     client.collect(&account).expect("collect");
@@ -183,6 +200,10 @@ fn check_kept(info: &Env, client: &Client, manager: &Manager) {
     client.create(store.temporary).expect("a temporary ref");
     assert_eq!(client.save(store.temporary), Ok(false), "nothing to save");
     let usage = [client.usage(store.top), client.usage(&account)];
+    // Nor is a blob that isn't finished, or what it costs.
+    let unfinished = client.create_blob(store.top, BLOB as u64);
+    let unfinished = unfinished.expect("a blob to write");
+    client.write_blob(&unfinished, b"half").expect("write");
     let (_, limit) = usage[0].expect("usage");
     assert!(
         limit <= TOP_LIMIT,
@@ -225,6 +246,9 @@ fn check_kept(info: &Env, client: &Client, manager: &Manager) {
     assert!(found.links[4].is_none(), "what was gone isn't there again");
     let itself = client.read(found.link(5)).expect("read").hash;
     assert_eq!(itself, hash);
+
+    let holder = client.read(found.link(6)).expect("read");
+    client.check_blob(holder.link(0), &some_bytes(BLOB));
 
     // Ended for good, too; and the root as at first, but for its value.
     client.end(found.link(1)).expect("end the account");

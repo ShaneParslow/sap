@@ -9,7 +9,10 @@ use sap_process::parent;
 /// lower.
 pub const TEMPORARY: u64 = 1 << 57;
 
-/// An object, as one of its interfaces. The numbers of refs and of accounts are
+/// In the number of every blob, and of each of its pieces.
+pub const BLOB: u64 = 1 << 58;
+
+/// An object, as one of its interfaces. The numbers of refs, accounts and blobs are
 /// taken from one count and never used again, so a capability to an object that
 /// is gone is never to another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +23,9 @@ pub enum Object {
     Account(u64),
     /// An account's `StorageControl`.
     Control(u64),
+    Blob(u64),
+    /// A blob's `BlobWriter`.
+    BlobWriter(u64),
 }
 
 /// The low bits of a badge, for the interface.
@@ -33,11 +39,15 @@ impl Object {
             return None;
         }
         let number = badge >> KIND_BITS;
-        Some(match badge & ((1 << KIND_BITS) - 1) {
-            0 => Object::Ref(number),
-            1 => Object::ReadOnlyRef(number),
-            2 => Object::Account(number),
-            _ => Object::Control(number),
+        let is_blob = number & BLOB != 0;
+        Some(match (is_blob, badge & ((1 << KIND_BITS) - 1)) {
+            (false, 0) => Object::Ref(number),
+            (false, 1) => Object::ReadOnlyRef(number),
+            (false, 2) => Object::Account(number),
+            (false, _) => Object::Control(number),
+            (true, 0) => Object::Blob(number),
+            (true, 1) => Object::BlobWriter(number),
+            (true, _) => return None,
         })
     }
 
@@ -48,6 +58,8 @@ impl Object {
             Object::ReadOnlyRef(number) => (number, 1),
             Object::Account(number) => (number, 2),
             Object::Control(number) => (number, 3),
+            Object::Blob(number) => (number, 0),
+            Object::BlobWriter(number) => (number, 1),
         }
     }
 
