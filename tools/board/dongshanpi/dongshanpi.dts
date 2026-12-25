@@ -1,0 +1,55 @@
+// The device tree sap boots with on the DongshanPi One (SigmaStar SSD202D): what the
+// kernel needs and drivers may, with addresses and interrupts as in Linux's
+// arch/arm/boot/dts/sigmastar/mstar-v7.dtsi and mstar-infinity2m-ssd202d.dtsi.
+/dts-v1/;
+
+/ {
+	model = "DongshanPi One";
+	compatible = "sigmastar,ssd202d";
+	#address-cells = <1>;
+	#size-cells = <1>;
+	interrupt-parent = <&gic>;
+
+	memory@20000000 {
+		device_type = "memory";
+		reg = <0x20000000 0x8000000>;	// 128 MiB
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a7";
+			reg = <0>;
+		};
+
+		cpu@1 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a7";
+			reg = <1>;
+		};
+	};
+
+	timer {
+		compatible = "arm,armv7-timer";
+		interrupts = <1 13 0x308>, <1 14 0x308>, <1 11 0x308>, <1 10 0x308>;
+		clock-frequency = <6000000>;	// the board's firmware leaves CNTFRQ at 0
+	};
+
+	gic: interrupt-controller@16001000 {
+		compatible = "arm,cortex-a7-gic";
+		reg = <0x16001000 0x1000>, <0x16002000 0x2000>;
+		#interrupt-cells = <3>;
+		interrupt-controller;
+	};
+
+	// Its interrupt goes through a controller of SigmaStar's own, which sap has no driver for.
+	serial@1f221000 {
+		compatible = "ns16550a";
+		reg = <0x1f221000 0x100>;
+		reg-shift = <3>;
+		clock-frequency = <172000000>;
+	};
+};
