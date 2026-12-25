@@ -104,9 +104,9 @@ pub struct Outbox {
     /// How many capabilities were ever sent; the next goes into slot
     /// `sent % SLOTS`.
     sent: usize,
-    /// For each slot, the position in the ring just past the record its last
+    /// For each slot, the producer's position just past the record its last
     /// capability came with.
-    used_until: [Option<usize>; SLOTS],
+    used_until: [Option<u64>; SLOTS],
 }
 
 impl Outbox {

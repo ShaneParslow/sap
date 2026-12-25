@@ -13,7 +13,7 @@ pub enum Space {
     /// Room for a record with a body of this many bytes.
     Record(usize),
     /// Everything published up to this `Producer::position`.
-    Released(usize),
+    Released(u64),
 }
 
 /// The writing end of a ring.
@@ -24,6 +24,10 @@ pub struct Producer {
     layout: Layout,
     /// Signals the consumer's notification.
     doorbell: usize,
+    /// Words this producer has published, padding included. The ring's index
+    /// wraps around after 32 GiB; this never does, so a position stays
+    /// comparable however long ago it was.
+    published: u64,
 }
 
 impl Producer {
@@ -38,6 +42,7 @@ impl Producer {
             consumer: mapped(layout.consumer_page()),
             layout,
             doorbell,
+            published: 0,
         }
     }
 
@@ -54,25 +59,26 @@ impl Producer {
     /// Where a record of `words` words would go: the producer's index now,
     /// and the words of padding before it, if the consumer has released
     /// enough of the ring.
-    fn find_room(&self, words: usize) -> Option<(usize, usize)> {
+    fn find_room(&self, words: usize) -> Option<(u32, usize)> {
         let (mine, theirs) = self.pages();
         let capacity = self.layout.capacity();
 
         let produced = mine.produced.load(Ordering::Relaxed);
-        let to_end = capacity - produced % capacity;
+        let to_end = capacity - produced as usize % capacity;
         let padding = if words <= to_end { 0 } else { to_end };
 
         // The consumer writes `consumed`, so it can't be trusted: an index
         // ahead of `produced` wraps to a huge count, which reads as full,
         // the same as a consumer that stops reading.
-        let used = produced.wrapping_sub(theirs.consumed.load(Ordering::Acquire));
+        let used = produced.wrapping_sub(theirs.consumed.load(Ordering::Acquire)) as usize;
         let fits = used <= capacity && capacity - used >= padding + words;
         fits.then_some((produced, padding))
     }
 
-    /// Where the next record goes: every record published lies before it.
-    pub fn position(&self) -> usize {
-        self.pages().0.produced.load(Ordering::Relaxed)
+    /// How much this producer has published, to ask later whether the consumer
+    /// has released all of it (`Space::Released`).
+    pub fn position(&self) -> u64 {
+        self.published
     }
 
     /// Whether the consumer has released what `space` asks for.
@@ -85,7 +91,8 @@ impl Producer {
                 let unread = produced.wrapping_sub(theirs.consumed.load(Ordering::Acquire));
                 // An index ahead of `produced` wraps to a huge count here
                 // too, and releases nothing.
-                unread <= produced.wrapping_sub(position)
+                let is_valid = unread as usize <= self.layout.capacity();
+                is_valid && u64::from(unread) <= self.published - position
             }
         }
     }
@@ -106,11 +113,11 @@ impl Producer {
             let length = (padding - HEADER) * WORD;
             // SAFETY: from here to the end of the ring is released, and
             // holds a header, since records are an even number of words.
-            unsafe { self.write_header(produced % capacity, PAD, 0, length) };
+            unsafe { self.write_header(produced as usize % capacity, PAD, 0, length) };
         }
 
-        let position = produced.wrapping_add(padding);
-        let at = position % capacity;
+        let position = produced.wrapping_add(padding as u32);
+        let at = position as usize % capacity;
         // SAFETY: `at..at + words` is inside the ring (records never wrap)
         // and released by the consumer.
         unsafe {
@@ -121,11 +128,12 @@ impl Producer {
 
         let (mine, theirs) = self.pages();
         mine.produced
-            .store(position.wrapping_add(words), Ordering::Release);
+            .store(position.wrapping_add(words as u32), Ordering::Release);
         fence(Ordering::SeqCst);
         if theirs.consumer_waiting.load(Ordering::Relaxed) != 0 {
             let _ = notification::signal(self.doorbell);
         }
+        self.published += (padding + words) as u64;
         true
     }
 

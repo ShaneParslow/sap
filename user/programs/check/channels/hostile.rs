@@ -5,7 +5,7 @@
 //! used.
 
 use alloc::alloc::{Layout as Allocation, alloc_zeroed, dealloc};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use sap_channel::{Capabilities, Channel, End, Error, MORE, Message, Received};
 use sap_process::process_slot;
@@ -72,7 +72,7 @@ impl Rings {
     }
 
     /// The producer's and the consumer's index of `ring`.
-    pub(super) fn indices(&self, ring: Layout) -> (&AtomicUsize, &AtomicUsize) {
+    pub(super) fn indices(&self, ring: Layout) -> (&AtomicU32, &AtomicU32) {
         let last = ring.base + (RING_PAGES - 1) * PAGE;
         // SAFETY: the first words of the ring's producer and consumer pages,
         // which hold these, inside the allocation.
@@ -81,15 +81,15 @@ impl Rings {
 
     /// Start both sides of `ring` at `index`, as if that many words had gone
     /// through it.
-    fn start_at(&self, ring: Layout, index: usize) {
+    fn start_at(&self, ring: Layout, index: u32) {
         let (produced, consumed) = self.indices(ring);
         produced.store(index, Ordering::Relaxed);
         consumed.store(index, Ordering::Relaxed);
     }
 
     /// Write `value` as word `index` of `ring`'s data.
-    fn write(&self, ring: Layout, index: usize, value: u64) {
-        let address = ring.base + PAGE + index % CAPACITY * 8;
+    fn write(&self, ring: Layout, index: u32, value: u64) {
+        let address = ring.base + PAGE + index as usize % CAPACITY * 8;
         // SAFETY: inside the ring's data page; no reference to it exists.
         unsafe { mapped::<u64>(address).write_volatile(value) };
     }
@@ -97,13 +97,13 @@ impl Rings {
     /// Write the headers of `records` (kind, id, length) into the inbound
     /// ring from `index`, one after the other: the index past them. Publishes
     /// nothing.
-    pub(super) fn write_records(&self, mut index: usize, records: &[(u32, u64, usize)]) -> usize {
+    pub(super) fn write_records(&self, mut index: u32, records: &[(u32, u64, usize)]) -> u32 {
         for &(kind, id, len) in records {
             let header = u64::from(kind) << 32 | len as u64;
             self.write(self.inbound(), index, header);
             self.write(self.inbound(), index.wrapping_add(1), id);
             let words = (2 + len.div_ceil(8)).next_multiple_of(2);
-            index = index.wrapping_add(words);
+            index = index.wrapping_add(words as u32);
         }
         index
     }
@@ -159,7 +159,7 @@ pub fn check_hostile() {
 fn check_rules() {
     const LONG: usize = 1024;
     type Outcome = Result<Option<(u32, u64, Option<usize>)>, Error>;
-    type Case<'a> = (&'a str, &'a [(u32, u64, usize)], Option<usize>, Outcome);
+    type Case<'a> = (&'a str, &'a [(u32, u64, usize)], Option<u32>, Outcome);
     let corrupt = Err(Error::Corrupt);
     let cases: [Case; 14] = [
         ("a message", &[(5, 9, 16)], None, Ok(Some((5, 9, Some(16))))),
@@ -178,8 +178,13 @@ fn check_rules() {
             Ok(Some((5, 9, None))),
         ),
         ("less than was described", &[(5, 9, 160)], Some(4), corrupt),
-        ("more than the ring", &[], Some(CAPACITY + 2), corrupt),
-        ("an index behind", &[], Some(usize::MAX - 1), corrupt),
+        (
+            "more than the ring",
+            &[],
+            Some(CAPACITY as u32 + 2),
+            corrupt,
+        ),
+        ("an index behind", &[], Some(u32::MAX - 1), corrupt),
         ("half a header", &[(5, 9, 0)], Some(1), corrupt),
         ("a huge length", &[(5, 9, 0xffff_ffff)], Some(2), corrupt),
         (
@@ -230,7 +235,7 @@ fn check_rules() {
     }
 
     // A record that would run past the end of the ring, all of it published.
-    let near_end = CAPACITY - 4;
+    let near_end = CAPACITY as u32 - 4;
     rings.start_at(rings.inbound(), near_end);
     let end = rings.write_records(near_end, &[(5, 9, 160)]);
     rings
@@ -272,7 +277,7 @@ fn check_changed_message() {
 /// where the indices wrap around.
 fn check_wrapping() {
     let rings = Rings::new();
-    rings.start_at(rings.inbound(), 0usize.wrapping_sub(4 * CAPACITY - 6));
+    rings.start_at(rings.inbound(), 0u32.wrapping_sub(4 * CAPACITY as u32 - 6));
     // SAFETY: the inbound ring, whose only producer this is.
     let mut producer = unsafe { Producer::new(rings.inbound(), process_slot::NULL) };
     let mut buffer = [0u64; BUFFER_WORDS];
@@ -291,7 +296,7 @@ fn check_wrapping() {
     }
     let (produced, _) = rings.indices(rings.inbound());
     assert!(
-        produced.load(Ordering::Relaxed) < usize::MAX / 2,
+        produced.load(Ordering::Relaxed) < u32::MAX / 2,
         "the index should have wrapped around"
     );
 }
@@ -342,15 +347,18 @@ fn check_random_records() -> (usize, usize, usize) {
     let (mut whole, mut dropped, mut corrupt) = (0, 0, 0);
     for _ in 0..20_000 {
         // The victim's own index is always even; the wrap is a likely start.
-        let start = (random.next() as usize & !1).wrapping_mul(1 << (random.below(2) * 40));
+        let start = match random.below(2) {
+            0 => random.next() as u32 & !1,
+            _ => 0u32.wrapping_sub(random.below(CAPACITY) as u32 * 2),
+        };
         rings.start_at(rings.inbound(), start);
 
         let count = random.below(8);
         let records: [_; 8] = core::array::from_fn(|_| random.record());
         let end = rings.write_records(start, &records[..count]);
         let publish = match random.below(8) {
-            0 => random.next() as usize,
-            1 => start.wrapping_add(random.below(2 * CAPACITY)),
+            0 => random.next() as u32,
+            1 => start.wrapping_add(random.below(2 * CAPACITY) as u32),
             _ => end,
         };
         let (produced, _) = rings.indices(rings.inbound());
@@ -406,15 +414,15 @@ fn check_random_consumer() {
         let (produced, consumed) = rings.indices(ring);
         let used = random.below(2 * CAPACITY);
         let claim = match random.below(4) {
-            0 => random.next() as usize,
-            _ => produced.load(Ordering::Relaxed).wrapping_sub(used),
+            0 => random.next() as u32,
+            _ => produced.load(Ordering::Relaxed).wrapping_sub(used as u32),
         };
         consumed.store(claim, Ordering::Relaxed);
 
         let used = produced.load(Ordering::Relaxed).wrapping_sub(claim);
         let len = random.below(producer.max_body() + 1);
         if producer.try_send(1, 0, &bytes[..len]) {
-            assert!(used < CAPACITY, "sent into a full ring");
+            assert!((used as usize) < CAPACITY, "sent into a full ring");
             sent += 1;
         } else {
             full += 1;

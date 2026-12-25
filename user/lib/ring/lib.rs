@@ -19,6 +19,10 @@
 //! that fills it. A record is published by a release store of the producer's
 //! index and released by a release store of the consumer's.
 //!
+//! The layout is the same whatever the size of a machine word, so that programs of
+//! different sizes can share a ring: records are 64-bit words, and the indices and flags
+//! are 32-bit, which every machine can load and store at once.
+//!
 //! **Reading.** The producer can keep writing a record after publishing it,
 //! and reading memory that another process writes through ordinary
 //! references is undefined behavior in Rust. So `Consumer::try_recv` reads
@@ -43,7 +47,7 @@
 // Pointers come from `sap_sys::address::mapped`, never from integer casts.
 #![deny(implicit_provenance_casts, integer_to_ptr_transmutes)]
 
-use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::AtomicU32;
 
 mod consumer;
 pub mod pages;
@@ -62,19 +66,20 @@ const PAD: u32 = 0;
 /// The start of the page only the producer writes.
 #[repr(C)]
 struct ProducerPage {
-    /// Words published since the ring began; wraps around.
-    produced: AtomicUsize,
+    /// Words published since the ring began; wraps around, which the ring's size, a
+    /// power of two, divides.
+    produced: AtomicU32,
     /// Not 0 while the producer sleeps for room.
-    producer_waiting: AtomicUsize,
+    producer_waiting: AtomicU32,
 }
 
 /// The start of the page only the consumer writes.
 #[repr(C)]
 struct ConsumerPage {
     /// Words released since the ring began; wraps around.
-    consumed: AtomicUsize,
+    consumed: AtomicU32,
     /// Not 0 while the consumer sleeps for records.
-    consumer_waiting: AtomicUsize,
+    consumer_waiting: AtomicU32,
 }
 
 /// Where one direction's pages are: the producer page at `base`, then

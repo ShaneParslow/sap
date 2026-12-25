@@ -96,7 +96,8 @@ impl Input {
             return Ok(None);
         };
 
-        let segments = last as usize + 1;
+        // The other machine says any number, and here a `usize` may be no larger.
+        let segments = (last as usize).checked_add(1).ok_or(Error::TooLong)?;
         let table = table_words(segments);
         if table > self.longest {
             return Err(Error::TooLong);
@@ -105,7 +106,8 @@ impl Input {
             return Ok(None);
         }
         let lengths: Vec<usize> = numbers.take(segments).map(|n| n as usize).collect();
-        if table + lengths.iter().sum::<usize>() > self.longest {
+        let words = lengths.iter().copied().fold(table, usize::saturating_add);
+        if words > self.longest {
             return Err(Error::TooLong);
         }
         Ok(Some(lengths))

@@ -26,7 +26,7 @@ struct Found {
     /// Where its header is, in words from the start of the ring.
     at: usize,
     /// The consumer's index just past it.
-    end: usize,
+    end: u32,
 }
 
 impl Consumer {
@@ -129,7 +129,7 @@ impl Consumer {
         let consumed = mine.consumed.load(Ordering::Relaxed);
         let produced = theirs.produced.load(Ordering::Acquire);
 
-        let available = produced.wrapping_sub(consumed);
+        let available = produced.wrapping_sub(consumed) as usize;
         if available == 0 {
             return Ok(None);
         }
@@ -139,7 +139,7 @@ impl Consumer {
         }
 
         // Each header word is read once, then checked.
-        let at = consumed % capacity;
+        let at = consumed as usize % capacity;
         // SAFETY: `at` and `at + 1` are inside the ring: this side's index
         // is even, and so is the capacity. Volatile, as in `try_recv`.
         let (first, id) = unsafe {
@@ -161,12 +161,12 @@ impl Consumer {
         Ok(Some(Found {
             record,
             at,
-            end: consumed.wrapping_add(words),
+            end: consumed.wrapping_add(words as u32),
         }))
     }
 
     /// Give records up to `end` back to the producer.
-    fn release(&mut self, end: usize) {
+    fn release(&mut self, end: u32) {
         let (theirs, mine) = self.pages();
         mine.consumed.store(end, Ordering::Release);
         fence(Ordering::SeqCst);

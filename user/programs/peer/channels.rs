@@ -2,7 +2,7 @@
 //! parent made and mapped in both processes before starting it.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use capnp::message::{Builder, Reader, ReaderOptions, SegmentArray, SingleSegmentAllocator};
 use sap_channel::{Capabilities, Channel, End, Give, MAX_CAPABILITIES};
@@ -362,13 +362,13 @@ pub fn misbehave(peer: Peer) {
     // The outbound ring's producer page and data, written by hand.
     let (_, outbound) = layouts(peer);
     // SAFETY: this process's own producer page of the outbound ring.
-    let produced = unsafe { &*mapped::<AtomicUsize>(outbound.base) };
+    let produced = unsafe { &*mapped::<AtomicU32>(outbound.base) };
     let at = produced.load(Ordering::Relaxed);
     let capacity = peer.data_pages * PAGE / 8;
     // A header claiming a 1 KiB body, but only the header is published.
     // SAFETY: inside the outbound ring's data pages, which this side writes.
     unsafe {
-        mapped::<u64>(outbound.base + PAGE + (at % capacity) * 8)
+        mapped::<u64>(outbound.base + PAGE + (at as usize % capacity) * 8)
             .write_volatile((u64::from(REPLY) << 32) | 1024)
     };
     produced.store(at + 2, Ordering::Release);
