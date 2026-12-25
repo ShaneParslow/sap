@@ -61,6 +61,14 @@ extern "C" fn riscv_start(hart_id: usize, dtb: usize, image_pa: usize) -> ! {
     crate::kmain(boot, alloc)
 }
 
+/// Let the CPU execute what was just written to the `size` bytes of RAM at physical
+/// address `pa`: it may have fetched what was there before.
+pub fn sync_code(_pa: usize, _size: usize) {
+    // SAFETY: only orders instruction fetches after the writes before it. It is for this
+    // hart, the only one in use, and for all addresses.
+    unsafe { core::arch::asm!("fence.i", options(nostack)) };
+}
+
 /// Resume a thread in user mode with the registers in `context`.
 pub fn return_to_user(context: &mut UserContext) -> ! {
     trap::resume_user(context)

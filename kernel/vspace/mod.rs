@@ -22,7 +22,7 @@ use sap_abi::args::{asid_pool_assign, frame_get_address, frame_map, page_table_m
 use sap_abi::{attr, error, label, rights};
 
 use crate::arch::paging::{activate as activate_root, flush_asid, flush_page};
-use crate::arch::{USER_END, phys_to_virt};
+use crate::arch::{self, USER_END, phys_to_virt};
 use crate::cap::Cap;
 use crate::global::Global;
 use crate::invocation::{Message, Result};
@@ -274,8 +274,9 @@ unsafe fn map_frame(slot: *mut Slot, frame: FrameCap, m: &mut Message) -> Result
 
     let mut perms = Perms::READ;
     perms.set(Perms::WRITE, granted & rights::WRITE != 0);
-    perms.set(Perms::EXECUTE, attributes & attr::EXECUTE_NEVER == 0);
-    // Registers can't hold capabilities, whatever the mapper asks.
+    // Registers aren't code, and can't hold capabilities, whatever the mapper asks.
+    let executable = attributes & attr::EXECUTE_NEVER == 0 && !frame.device;
+    perms.set(Perms::EXECUTE, executable);
     let capabilities = attributes & attr::CAPABILITIES != 0 && !frame.device;
     perms.set(Perms::CAPABILITIES, capabilities);
     perms.set(Perms::DEVICE, frame.device);
@@ -286,6 +287,12 @@ unsafe fn map_frame(slot: *mut Slot, frame: FrameCap, m: &mut Message) -> Result
         MapError::Occupied => error::DELETE_FIRST,
     })?;
 
+    if executable {
+        // Whoever maps code has written it before.
+        // TODO: a way to say that it was written later, once a program makes code
+        // while it runs.
+        arch::sync_code(frame.pa, size);
+    }
     flush_page(asid, va);
     // SAFETY: slot holds the frame's capability (caller's guarantee).
     unsafe { set_cap(slot, FrameCap { asid, va, ..frame }.cap()) };

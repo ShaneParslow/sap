@@ -68,6 +68,7 @@ pub fn start(boot: &boot::BootInfo, mut alloc: BootAllocator) {
 
     let image = load_image(&segments, alloc);
     let relocations = relocate(&elf, image.bytes);
+    arch::sync_code(image.pa, image.bytes.len());
     let space = address_space(&segments, image.pa, alloc);
 
     let cnode = root_cnode(alloc);
