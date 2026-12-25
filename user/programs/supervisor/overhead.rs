@@ -36,6 +36,7 @@ use sap_rt::cnode::SlotRef;
 use sap_rt::{account, slots};
 
 use crate::channels;
+use crate::launch::routes;
 use crate::objects::{drop_slot, make_room, new_object, new_slot, slot};
 use crate::supervisor::{StartError, Supervisor};
 
@@ -46,8 +47,10 @@ pub struct Given {
     pub cnode: usize,
     /// log2 of its slots.
     pub radix: usize,
-    /// How many of the capabilities are imports.
+    /// How many of the capabilities are imports, and whether there is one more, to read
+    /// the image with.
     pub imports: usize,
+    pub has_image: bool,
 }
 
 impl Given {
@@ -88,8 +91,8 @@ fn records_of(name: &str, component: component::Reader) -> Result<usize, StartEr
 
     // Twice, while it starts.
     let descriptions = 2 * 8 * component.total_size()?.word_count as usize;
-    let entries = component.get_imports()?.len() + component.get_exports()?.len();
-    let entries = entries as usize * (EACH + name.len());
+    let entries = routes(component)?.count() + component.get_exports()?.len() as usize;
+    let entries = entries * (EACH + name.len());
     Ok(COMPONENT + 4 * name.len() + 2 * descriptions + entries)
 }
 
@@ -118,24 +121,27 @@ pub struct Overhead {
 }
 
 impl Overhead {
-    /// An account for the overhead of `component`, which has `imports` imports, and
-    /// about which the supervisor writes down `records` bytes: a child of the account
-    /// whose control is in slot `payer`, or of the supervisor's own.
+    /// An account for the overhead of `component`, whose full name is `name`, and about
+    /// which the supervisor writes down `records` bytes: a child of the account whose
+    /// control is in slot `payer`, or of the supervisor's own.
     fn new(
         id: usize,
-        component: &str,
-        imports: usize,
+        name: &str,
+        component: component::Reader,
         records: usize,
         payer: Option<usize>,
     ) -> Result<Overhead, StartError> {
-        // The account's own capability, then its control's.
-        let caps = slots::alloc_range(2).ok_or(StartError::Full)?;
-        let radix = (Given::OWN + imports).next_power_of_two().ilog2() as usize;
+        let imports = component.get_imports()?.len() as usize;
+        let given = Given::OWN + routes(component)?.count();
+        let radix = given.next_power_of_two().ilog2() as usize;
         let fixed_bits = fixed_bits(radix, records);
         let fixed = 1 << fixed_bits;
         // One of the channels may be to the supervisor.
         let own = 1 << channels::RECORDS_BITS;
         let limit = fixed + (CHANNELS << channels::CHUNK_BITS) + own;
+
+        // The account's own capability, then its control's.
+        let caps = slots::alloc_range(2).ok_or(StartError::Full)?;
         let made = match payer {
             Some(payer) => account::child_by_control(payer, fixed, limit, slot(caps)),
             None => account::child(process_slot::ACCOUNT, fixed, limit, slot(caps)),
@@ -147,7 +153,7 @@ impl Overhead {
 
         let mut overhead = Overhead {
             id,
-            component: Some(component.into()),
+            component: Some(name.into()),
             account: caps,
             control: caps + 1,
             fixed: None,
@@ -155,6 +161,7 @@ impl Overhead {
                 cnode: 0,
                 radix,
                 imports,
+                has_image: component.has_image(),
             },
             served_with: Vec::new(),
             notification: None,
@@ -270,11 +277,10 @@ impl Supervisor {
         component: component::Reader,
         payer: Option<usize>,
     ) -> Result<(), StartError> {
-        let imports = component.get_imports()?.len() as usize;
         let records = records_of(name, component)?;
         make_room(records)?;
 
-        let overhead = Overhead::new(self.next_overhead, name, imports, records, payer)?;
+        let overhead = Overhead::new(self.next_overhead, name, component, records, payer)?;
         self.next_overhead += 1;
         self.overheads.push(overhead);
         Ok(())

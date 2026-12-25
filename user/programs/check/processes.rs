@@ -15,7 +15,7 @@ use sap_interfaces::methods::restartable;
 use sap_interfaces::native_capnp::{self, native};
 use sap_interfaces::restartable_capnp::restartable::count_results;
 use sap_interfaces::rpc::{compositions, instance, log, supervisor};
-use sap_interfaces::supervisor_capnp::{OnEnd, component, end};
+use sap_interfaces::supervisor_capnp::{OnEnd, component, end, route};
 use sap_interfaces::words;
 use sap_loader::{self as loader, Give, LAUNCH, Launch, LoadError, Parent, Slots};
 use sap_process::{parent, process_slot};
@@ -338,11 +338,14 @@ pub enum To<'a> {
 
 /// A component to start through the Supervisor interface: `program` in an account of
 /// 2 MiB, unless it says otherwise, built from 1 MiB of it.
+#[derive(Clone, Copy)]
 pub struct Component<'a> {
     pub name: &'a str,
     pub program: &'a [u8],
     pub bootstrap: &'a [u8],
     pub routes: &'a [To<'a>],
+    /// Where its image comes from, if the loader doesn't have it.
+    pub image: Option<To<'a>>,
     pub exports: &'a [&'a str],
     /// Whether its clients may open channels to it.
     pub takes_channels: bool,
@@ -367,6 +370,7 @@ impl<'a> Component<'a> {
             program,
             bootstrap,
             routes: &[],
+            image: None,
             exports: &[],
             takes_channels: false,
             finishes: false,
@@ -407,20 +411,26 @@ pub fn fill(mut c: component::Builder, component: &Component) {
         let mut native: native::Builder = parameters.init_as();
         native.set_stack_pages(component.stack_pages);
     }
+    if let Some(to) = component.image {
+        fill_route(c.reborrow().init_image(), to);
+    }
     let mut routes = c.init_imports(component.routes.len() as u32);
     for (i, &to) in component.routes.iter().enumerate() {
-        let mut route = routes.reborrow().get(i as u32);
-        match to {
-            To::Passed(n) => route.set_passed(n),
-            To::Client(c, n) => {
-                let mut client = route.init_client();
-                client.set_component(c);
-                client.set_name(n);
-            }
-            To::Serve => route.set_serve(()),
-            To::Held(n) => route.init_held().set_name(n),
-            To::Supervisor => route.set_supervisor(()),
+        fill_route(routes.reborrow().get(i as u32), to);
+    }
+}
+
+fn fill_route(mut route: route::Builder, to: To) {
+    match to {
+        To::Passed(n) => route.set_passed(n),
+        To::Client(c, n) => {
+            let mut client = route.init_client();
+            client.set_component(c);
+            client.set_name(n);
         }
+        To::Serve => route.set_serve(()),
+        To::Held(n) => route.init_held().set_name(n),
+        To::Supervisor => route.set_supervisor(()),
     }
 }
 

@@ -24,6 +24,7 @@ mod attacks;
 mod channels;
 mod cheri;
 mod disk;
+mod images;
 mod launcher;
 mod processes;
 mod resolver;
@@ -78,6 +79,7 @@ use channels::{
 use cheri::check_cheri;
 use components::check_capnp::{Part, check_bootstrap};
 use disk::check_disk;
+use images::check_images;
 use launcher::check_launcher;
 use processes::{
     check_compose, check_finish, check_instances, check_log, check_process, check_restart,
@@ -296,6 +298,7 @@ fn check_runtime(info: &Env) {
 fn check_services(mut env: Env) {
     (env.store, env.temporary) = start_store(&env);
     check_store(&env);
+    check_images(&env);
     check_launcher(&env);
     check_disk(&env);
     check_saved(&env);

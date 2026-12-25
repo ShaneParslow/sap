@@ -44,6 +44,7 @@ use sap_rt::cnode::SlotRef;
 use sap_rt::endpoint::Give;
 use sap_rt::{account, notification, slots, untyped};
 
+use crate::instance::Instance;
 use crate::objects::{drop_slot, make_room, new_badged, slot};
 use crate::serve::Reply;
 use crate::supervisor::{
@@ -107,6 +108,9 @@ pub struct Channel {
     /// start: it is yet to accept it.
     client: String,
     client_open: bool,
+    /// If the client is still being loaded, by this load: the loader uses the end, to read
+    /// the client's image.
+    load: Option<u64>,
     server: Option<String>,
     server_open: bool,
     accepted: bool,
@@ -144,6 +148,12 @@ impl Channel {
         self.server_open &= self.accepted;
     }
 
+    /// The client is to let go of its end, as its process, or what that was to be, is
+    /// gone.
+    fn hang_up_client(&self) {
+        let _ = notification::signal(self.slots + CLIENT_HANG_UP);
+    }
+
     /// The server doesn't use its end any more, or never will.
     fn close_server(&mut self) {
         if !self.server_open {
@@ -151,7 +161,7 @@ impl Channel {
         }
         self.server_open = false;
         if self.client_open {
-            let _ = notification::signal(self.slots + CLIENT_HANG_UP);
+            self.hang_up_client();
         }
     }
 
@@ -295,7 +305,8 @@ impl Supervisor {
     /// `caps` capabilities: a channel to the server that the first of them
     /// calls, if it takes any and has none with this client yet.
     pub fn open_channel(&mut self, index: usize, caps: usize) -> Reply {
-        let asker = self.instance(index).name.clone();
+        let Instance { name, load, .. } = self.instance(index);
+        let (asker, load) = (name.clone(), *load);
         if caps != 1 || make_room(RECORD + (1 << RECORDS_BITS)).is_err() {
             return refused();
         }
@@ -304,14 +315,15 @@ impl Supervisor {
         };
         let mut channels = self.channels.iter();
         let has_one = channels.any(|channel| {
-            channel.client_open && channel.client == asker && channel.server == called.server
+            let is_askers = channel.client == asker && channel.load == load;
+            channel.client_open && is_askers && channel.server == called.server
         });
         if called.server.as_ref() == Some(&asker) || has_one {
             return refused();
         }
 
         let (endpoint, notification) = (called.endpoint, called.notification);
-        let Some(channel) = self.new_channel(asker, called) else {
+        let Some(channel) = self.new_channel(asker, load, called) else {
             return refused();
         };
         let (id, badge) = (channel.id, channel.badge());
@@ -378,9 +390,14 @@ impl Supervisor {
         }
     }
 
-    /// A channel from component `client` to the server `called`; none if the client has
-    /// as many as it may, or memory or slots are missing.
-    fn new_channel(&mut self, client: String, called: Called) -> Option<Channel> {
+    /// A channel from component `client`, or from the loader for its `load`, to the server
+    /// `called`; none if the client has as many as it may, or memory or slots are missing.
+    fn new_channel(
+        &mut self,
+        client: String,
+        load: Option<u64>,
+        called: Called,
+    ) -> Option<Channel> {
         let Called {
             server,
             notification,
@@ -410,6 +427,7 @@ impl Supervisor {
             id: self.next_channel,
             client,
             client_open: true,
+            load,
             server,
             server_open: true,
             accepted: false,
@@ -578,17 +596,31 @@ impl Supervisor {
         Reply::label(0)
     }
 
-    /// Component `name`'s process is gone, and with it its end of every
-    /// channel. If it `restarts`, the next one may still accept those the
+    /// Component `name`'s process is gone, and with it its end of every channel. If it
+    /// was still being loaded, the loader has the end, and hears that it is to let go. If
+    /// the component `restarts`, the next process may still accept the channels that the
     /// last one hadn't.
     pub fn close_channels_of(&mut self, name: &str, restarts: bool) {
         for channel in &mut self.channels {
             if channel.client == name {
-                channel.close_client();
+                match channel.load {
+                    Some(_) => channel.hang_up_client(),
+                    None => channel.close_client(),
+                }
             }
             let is_server = channel.server.as_deref() == Some(name);
             if is_server && (channel.accepted || !restarts) {
                 channel.close_server();
+            }
+        }
+        self.free_channels();
+    }
+
+    /// The loader is done with load `number`, and uses the end of its channel no more.
+    pub fn close_channels_for(&mut self, number: u64) {
+        for channel in &mut self.channels {
+            if channel.load == Some(number) {
+                channel.close_client();
             }
         }
         self.free_channels();

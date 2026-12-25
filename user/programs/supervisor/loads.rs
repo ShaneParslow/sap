@@ -7,6 +7,9 @@
 //! to fill it. So that memory can't be taken back meanwhile, or the loader would fault,
 //! and nothing would start any more. The memory of a component that is stopped while it
 //! loads, and of whoever started it if that ends too, waits for the loader (`Ending`).
+//! So does the memory of the channel that the loader reads the image on, if there is one:
+//! the loader opens it as the component, and hears by it that the component was stopped
+//! (`crate::channels`).
 //! Once handed over, a component is the supervisor's alone.
 
 use alloc::string::String;
@@ -46,10 +49,11 @@ pub struct Load {
     /// Whether the loader has it.
     is_taken: bool,
     /// The originals of what the loader gets: the CNode with the component's
-    /// capabilities, of which there are `imports` besides the first two, and its
-    /// `Running`.
+    /// capabilities, of which there are `imports` besides the first two and the image's,
+    /// and its `Running`.
     capabilities: usize,
     imports: usize,
+    has_image: bool,
     running: usize,
 }
 
@@ -95,6 +99,7 @@ impl Supervisor {
             is_taken: false,
             capabilities,
             imports: given.imports,
+            has_image: given.has_image,
             running,
         });
         notification::signal(self.loader).expect("supervisor: signal the loader");
@@ -159,6 +164,7 @@ impl Supervisor {
             return;
         };
         self.loads.remove(place).end();
+        self.close_channels_for(number);
 
         match (self.loading(number), made) {
             (Some(index), made) => self.finish_start(index, made),
@@ -213,6 +219,7 @@ impl Supervisor {
         run.give_running(gives, Give::copy(load.running));
         run.give_capabilities(gives, Give::copy(load.capabilities));
         run.set_imports(load.imports as u32);
+        run.set_has_image(load.has_image);
 
         let index = self.loading(number).ok_or(StartError::BadComponent)?;
         self.instance(index).component.read(|component| {

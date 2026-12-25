@@ -19,6 +19,7 @@ use sap_rt::abi::fault;
 use sap_rt::sys::time;
 use sap_rt::{exit, println};
 
+use crate::launch::routes;
 use crate::memory::Memory;
 use crate::message::{Kept, text};
 use crate::objects::{drop_original, drop_slot, free_place, new_badged, slot};
@@ -119,7 +120,7 @@ impl Supervisor {
         let name = text(component.get_name())?.into();
         if component.get_on_end()? == OnEnd::Restart {
             // A moved capability would be gone for the next instance.
-            for route in component.get_imports()? {
+            for route in routes(component)? {
                 if let Ok(route::Held(Ok(held))) = route.which()
                     && held.get_move()
                 {

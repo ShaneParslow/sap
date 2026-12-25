@@ -6,8 +6,9 @@
 //! The root task starts it, beside the supervisor, which has it as its first instance: its
 //! end is the supervisor's, as nothing could be started without it.
 //!
-//! Its threads (`worker`) each take one component after the other, so a large program
-//! doesn't keep the others waiting.
+//! Its threads (`worker`, `pool`) each take one component after the other, so a large
+//! program, or one whose image comes from a slow source (`source`), doesn't keep the
+//! others waiting.
 //!
 //! Its output goes to the debug console: it runs before the log.
 
@@ -19,7 +20,9 @@
 
 extern crate alloc;
 
+mod pool;
 mod programs;
+mod source;
 mod worker;
 
 /// Generated from the component schema of `loader` (`loader.capnp`).
@@ -39,26 +42,15 @@ use sap_loader::{Parent, Slots};
 use sap_process::{Startup, process_slot};
 use sap_rt::runtime::{self, Memory, Resources};
 use sap_rt::slots::{self, slot};
-use sap_rt::threads::Threads;
+use sap_rt::sync::Mutex;
 use sap_rt::{account, startup};
 
+use crate::pool::{Pool, SCRATCH};
 use crate::programs::Programs;
-use crate::worker::{Shared, Worker};
+use crate::worker::Shared;
 
-/// Where the heap grows, and where the stacks of the threads are.
+/// Where the heap grows. `pool` says what the threads have.
 const HEAP: core::ops::Range<usize> = 0x08_0000_0000..0x08_4000_0000;
-const STACKS: usize = 0x3c_0000_0000;
-/// How large each of those is.
-const STACK_PAGES: usize = 8;
-/// The priority that all threads have, which the root task gave the first.
-const PRIORITY: usize = 255;
-/// Where the threads fill pages, one page each.
-const SCRATCH: usize = 0x38_0000_0000;
-const PAGE: usize = 4096;
-
-/// How many threads load.
-/// TODO: one for each core, once the kernel runs on several and says how many.
-const WORKERS: usize = 2;
 
 /// The loader's entry point: start the other threads, and be one.
 #[unsafe(no_mangle)]
@@ -84,17 +76,11 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
         asid_pool: import(bootstrap.get_asid_pool()),
         timer_hz: startup.timer_hz,
         flags: startup.flags,
+        pool: Mutex::new(Pool::new()),
     });
 
     prepare_scratch(&shared);
-    let worker = |number| Worker::new(shared.clone(), SCRATCH + number * PAGE);
-    let mut threads = Threads::new(STACKS, STACK_PAGES, PRIORITY);
-    for number in 1..WORKERS {
-        let another = worker(number);
-        let started = threads.start(Box::new(move || another.run()));
-        started.expect("loader: a thread");
-    }
-    worker(0).run()
+    pool::start(&shared).run()
 }
 
 /// Its bootstrap message, read in place: it holds every program's image.

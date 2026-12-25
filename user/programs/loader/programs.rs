@@ -18,6 +18,12 @@ impl core::fmt::Display for Hash {
     }
 }
 
+impl core::fmt::Debug for Hash {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        core::fmt::Display::fmt(self, f)
+    }
+}
+
 /// A program the loader can start.
 struct Program {
     hash: Hash,

@@ -21,6 +21,7 @@ use sap_rpc::{Exception, Gives, Request};
 use sap_rt::abi::message::MAX_EXTRA_CAPS;
 
 use crate::exports::ExportId;
+use crate::launch::routes;
 use crate::memory::Memory;
 use crate::message::{Kept, text};
 use crate::objects::{free_place, new_badged};
@@ -100,7 +101,7 @@ impl Supervisor {
 
         check_length(component, length)?;
         self.check_end_and_memory(scope, &name, component)?;
-        for route in component.get_imports()? {
+        for route in routes(component)? {
             if !self.may_route(scope, &name, component, route)? {
                 return Err(StartError::BadComponent);
             }
@@ -264,7 +265,7 @@ impl Supervisor {
     /// Whether every client route of `component`, a member of composition
     /// `c`, names a member's export or one the caller imports itself.
     fn clients_resolve(&self, c: usize, component: component::Reader) -> Result<bool, StartError> {
-        for route in component.get_imports()? {
+        for route in routes(component)? {
             if let Ok(route::Client(export)) = route.which() {
                 let export = export?;
                 let component = text(export.get_component())?;

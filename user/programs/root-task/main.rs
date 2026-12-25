@@ -66,7 +66,7 @@ const MEMORY_SPARE_BITS: usize = 20;
 /// log2 of the memory the supervisor's process is made from.
 const SUPERVISOR_BITS: u8 = 20;
 /// log2 of the memory the loader's process is made from, which is mostly its bootstrap
-/// message's; and what its account has, for its heap too.
+/// message's; and what its account has at least, for its heap too.
 const LOADER_BITS: u8 = 23;
 const LOADER_MEMORY: u64 = 10 << 20;
 
@@ -146,7 +146,9 @@ fn sap_main(boot_info: usize, _: usize, _: usize) -> ! {
         loader: new_object(own, object::NOTIFICATION, 0),
         account: slots::alloc_range(2).expect("root task: slots for an account"),
     };
-    let made = account::child(account, LOADER_MEMORY, LOADER_MEMORY, slot(between.account));
+    // More threads, if programs come from sources that don't answer (`loader/pool.rs`).
+    let usage = account::usage(account).expect("root task: the root account");
+    let made = account::child(account, LOADER_MEMORY, usage.limit, slot(between.account));
     made.expect("root task: an account for the loader");
     start_supervisor(&parent, account, [status, machine], &between, ends);
     start_loader(&parent, &between);

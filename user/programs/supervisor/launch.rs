@@ -1,10 +1,11 @@
 //! Launching: finding what a component is given, and having the loader make it run
-//! (`crate::loads`). Every import its description routes is found first, among what the
+//! (`crate::loads`). All that its description routes is found first, among what the
 //! supervisor holds, the exports and what a caller passed. Then its capabilities go into
 //! a CNode, for the loader to take from.
 
 use alloc::vec::Vec;
 
+use capnp::Error;
 use sap_interfaces::supervisor_capnp::{component, export_ref, held, route};
 use sap_rt::abi::rights;
 
@@ -15,7 +16,14 @@ use crate::objects::{drop_slot, slot};
 use crate::overhead::Given;
 use crate::supervisor::{StartError, Supervisor};
 
-/// Where a capability for one import comes from.
+/// The routes of all that `component` is given: its imports, and then the image that the
+/// loader reads, if it isn't one of the loader's own.
+pub fn routes(component: component::Reader) -> Result<impl Iterator<Item = route::Reader>, Error> {
+    let image = component.has_image().then(|| component.get_image());
+    Ok(component.get_imports()?.iter().chain(image.transpose()?))
+}
+
+/// Where a capability for one route comes from.
 enum Source {
     /// One the supervisor holds, moved: it gives its own up.
     Move(usize),
@@ -42,8 +50,9 @@ impl Supervisor {
             return Err(StartError::BadComponent);
         }
 
-        // Find every import before making anything.
-        let sources = self.find_imports(component, instance)?;
+        // Find everything before making anything.
+        let sources = routes(component)?.map(|route| self.find(route, instance));
+        let sources = sources.collect::<Result<_, _>>()?;
         let given = self.overhead(&instance.name)?.given;
         self.give(&given, sources, instance)?;
         self.add_load(&instance.name, given)
@@ -82,22 +91,8 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Where each import of `component` comes from, for `instance`, in
-    /// order.
-    fn find_imports(
-        &self,
-        component: component::Reader,
-        instance: &Instance,
-    ) -> Result<Vec<Source>, StartError> {
-        let routes = component.get_imports()?;
-        routes
-            .iter()
-            .map(|route| self.find_import(route, instance))
-            .collect()
-    }
-
-    /// Where the import `route` describes comes from, for `instance`.
-    fn find_import(&self, route: route::Reader, instance: &Instance) -> Result<Source, StartError> {
+    /// Where what `route` describes comes from, for `instance`.
+    fn find(&self, route: route::Reader, instance: &Instance) -> Result<Source, StartError> {
         match route.which()? {
             route::Held(held) => self.find_held(held?),
             route::Client(export) => self.find_export(export?, instance),

@@ -19,9 +19,12 @@ use sap_rt::abi::error;
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::cnode::SlotRef;
 use sap_rt::slots::{self, slot};
+use sap_rt::sync::Mutex;
 use sap_rt::{account, notification, println, sys, tcb};
 
+use crate::pool::{self, Pool};
 use crate::programs::{Hash, Programs};
+use crate::source::{self, Source};
 
 /// Memory for the messages of one call.
 const WORDS: [u64; MAX_MESSAGE_LENGTH] = [0; MAX_MESSAGE_LENGTH];
@@ -36,6 +39,7 @@ pub struct Shared {
     /// For the startup records of processes.
     pub timer_hz: u64,
     pub flags: usize,
+    pub pool: Mutex<Pool>,
 }
 
 impl Shared {
@@ -66,8 +70,10 @@ mod place {
     pub const PARENT: usize = 4;
     pub const ACCOUNT: usize = 5;
     pub const MEMORY: usize = 6;
+    /// What its image is read from.
+    pub const IMAGE: usize = 7;
     /// For the objects of its process.
-    pub const OBJECTS: usize = 7;
+    pub const OBJECTS: usize = 8;
     pub const COUNT: usize = OBJECTS + 16;
 }
 
@@ -76,6 +82,8 @@ pub struct Worker {
     shared: Arc<Shared>,
     /// Where it fills pages.
     scratch: usize,
+    /// Where it reads images (`source::ADDRESSES`).
+    images: usize,
     /// The first of its `place::COUNT` slots.
     slots: usize,
 }
@@ -89,6 +97,8 @@ struct Run {
     imports: usize,
 
     program: Hash,
+    /// Whether its image is read from a source.
+    has_image: bool,
     bootstrap_size: usize,
     /// How to start it, if its program is native.
     native: Option<Native>,
@@ -108,6 +118,7 @@ struct Native {
 enum Failure {
     NoSuchProgram,
     UnknownFormat,
+    Source(source::Error),
     /// Its account doesn't have the memory for its process.
     Account,
     Load(LoadError),
@@ -133,7 +144,10 @@ impl Failure {
         match self {
             Failure::NoSuchProgram => StartFailure::NoSuchProgram,
             Failure::UnknownFormat => StartFailure::UnknownFormat,
-            Failure::Account => StartFailure::TooLittleMemory,
+            Failure::Account | Failure::Source(source::Error::Account(_)) => {
+                StartFailure::TooLittleMemory
+            }
+            Failure::Source(_) => StartFailure::BadSource,
             Failure::Load(LoadError::BadImage(_) | LoadError::BadLaunch(_)) => {
                 StartFailure::BadProgram
             }
@@ -146,11 +160,12 @@ impl Failure {
 }
 
 impl Worker {
-    /// One that fills pages at `scratch`.
-    pub fn new(shared: Arc<Shared>, scratch: usize) -> Worker {
+    /// One that fills pages at `scratch`, and reads images from `images` on.
+    pub fn new(shared: Arc<Shared>, scratch: usize, images: usize) -> Worker {
         Worker {
             shared,
             scratch,
+            images,
             slots: slots::alloc_range(place::COUNT).expect("loader: slots"),
         }
     }
@@ -213,6 +228,7 @@ impl Worker {
             capabilities: self.keep(run.capabilities_slot(&capabilities), place::CAPABILITIES),
             imports: run.get_imports() as usize,
             program: Hash(program.expect("loader: a program's hash")),
+            has_image: run.get_has_image(),
             bootstrap_size: run.get_bootstrap_size() as usize,
             native: read_native(run),
             priority: run.get_priority() as usize,
@@ -233,10 +249,6 @@ impl Worker {
     /// Build the process of `run`, hand it over, and start it.
     fn load(&self, run: &Run) -> Result<(), Failure> {
         let native = run.native.as_ref().ok_or(Failure::UnknownFormat)?;
-        let image = self.shared.programs.find(&run.program);
-        let image = image.ok_or(Failure::NoSuchProgram)?;
-        let bootstrap = read_bootstrap(run)?;
-
         let [parent_cap, account, memory] =
             [place::PARENT, place::ACCOUNT, place::MEMORY].map(|place| self.slots + place);
         let given = |index| SlotRef::new(run.capabilities, index);
@@ -244,6 +256,29 @@ impl Worker {
         slot(account).move_from(given(1))?;
         let imports = (0..run.imports).map(|index| (given(2 + index), Give::Move));
         let imports: Vec<_> = imports.collect();
+
+        // As long as the process is built from it.
+        let image_read = if run.has_image {
+            let blob = self.slots + place::IMAGE;
+            slot(blob).move_from(given(2 + run.imports))?;
+            let source = Source {
+                blob,
+                parent: parent_cap,
+                account,
+            };
+            let read = || source::Image::read(&source, &run.program, self.images);
+            Some(pool::while_waiting(&self.shared, read).map_err(Failure::Source)?)
+        } else {
+            None
+        };
+        let image = match &image_read {
+            Some(image) => image.bytes(),
+            None => {
+                let image = self.shared.programs.find(&run.program);
+                image.ok_or(Failure::NoSuchProgram)?
+            }
+        };
+        let bootstrap = read_bootstrap(run)?;
 
         let allocated = account::allocate(account, native.process_bits, slot(memory));
         allocated.map_err(|_| Failure::Account)?;
@@ -269,6 +304,7 @@ impl Worker {
         };
         let process = loader::load(image, &parent, &mut objects, &launch)?;
         tcb::set_fault_handler(process.tcb, Some(parent_cap))?;
+        drop(image_read);
 
         // Before it runs, so that the supervisor hears of its end after this.
         let mut words = WORDS;

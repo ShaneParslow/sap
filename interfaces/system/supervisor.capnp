@@ -32,8 +32,12 @@ struct Composition {
 struct Component {
   # Unique within the composition; used in logs and, later, routes.
   name @0 :Text;
-  # The BLAKE3 hash of the program's image.
+  # The BLAKE3 hash of the program's image, and where that is read from each time the
+  # component starts: a `Blob` (`blob.capnp`), whose server takes channels. Nothing else
+  # than what has the hash is started, so it needn't be trusted. Without one, the program
+  # is one of those that came with the machine's boot image.
   program @1 :Data;
+  image @11 :Route;
   # The program's bootstrap message: a single-segment Cap'n Proto message
   # whose root is its imports struct, naming imports by index in `imports`.
   bootstrap @2 :Data;
@@ -158,8 +162,9 @@ interface Instance {
   # Have it end in good order, for good. A program that says it can (`Component.finishes`)
   # is asked to: it saves what it wants to keep, and exits. Any other is stopped. In a
   # composition, those that use a member's exports end before that member (in a circle, the
-  # first one added does), and what was added and not started never is. Answered at once: `wait` says when and how it ended.
-  # There is no limit to how long it takes; whoever has waited long enough has `stop`.
+  # first one added does), and what was added and not started never is. Answered at once:
+  # `wait` says when and how it ended. There is no limit to how long it
+  # takes; whoever has waited long enough has `stop`.
   finish @2 () -> ();
 }
 

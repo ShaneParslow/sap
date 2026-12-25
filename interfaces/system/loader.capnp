@@ -22,7 +22,6 @@ struct Job {
   union {
     nothing @0 :Void;
     run @1 :Run;
-    # TODO: stop loading one, once images come from sources that may take long.
   }
 }
 
@@ -34,7 +33,7 @@ struct Run {
   running @1 :Running;
 
   # The BLAKE3 hash of the program's image. The loader starts nothing with another.
-  # TODO: of its image and manifest together, and where to read them (`Image`).
+  # TODO: of its image and manifest together.
   program @2 :Data;
   # The image's format, and what is for its loader alone (`Component.Manifest`). The
   # supervisor passes it on unread.
@@ -46,8 +45,15 @@ struct Run {
   # A CNode with its capabilities, which are for the component alone. A slot's number is
   # its address in it: the one to its parent (`sap_process::parent`), its memory account,
   # and then its imports, as many as `imports`.
+  #
+  # If it `hasImage`, the next one is for the loader: the `Blob` to read its image from.
+  # Without, the loader has the program itself. The loader opens the channel for that with
+  # the component's parent capability, so the component pays for it, as for one of its own,
+  # and is the client. When the component is stopped meanwhile, the channel is hung up. So
+  # the loader hears of that even if it waits for a source that never answers.
   capabilities @5 :Capability;
   imports @6 :UInt32;
+  hasImage @10 :Bool;
 
   # Its thread's priority, and the highest it may give its own threads.
   priority @7 :UInt8;
@@ -81,6 +87,9 @@ enum StartFailure {
   failed @3;
   # Nothing here loads programs of its format.
   unknownFormat @4;
+  # Where its image was to come from didn't give it, or gave something else than what has
+  # the program's hash.
+  badSource @5;
 }
 
 # The badges of the first loader's capabilities to its supervisor, which whoever starts
