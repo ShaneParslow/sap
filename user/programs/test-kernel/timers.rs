@@ -202,10 +202,15 @@ pub fn many(info: &BootInfo) {
         (deadlines, took)
     });
 
-    // Watch them signal.
+    // Watch them signal, and for a while whether one does that shouldn't. The emulator may
+    // not have run for most of that while, so those still missing get longer.
     let mut signalled = [false; TIMERS];
     let end = start + info.timer_hz / 10;
-    while sys::time() < end {
+    let is_missing = |signalled: &[bool; TIMERS]| {
+        let mut all = deadlines.iter().zip(signalled);
+        all.any(|(deadline, &signalled)| deadline.is_some() && !signalled)
+    };
+    while sys::time() < end || (is_missing(&signalled) && sys::time() < end + info.timer_hz) {
         for n in 0..NOTIFICATIONS {
             let bits = ok("poll", notification::poll(notifications + n)).unwrap_or(0);
             let now = sys::time();
