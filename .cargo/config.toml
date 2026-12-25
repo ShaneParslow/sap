@@ -3,3 +3,6 @@ target = "riscv64gc-unknown-none-elf"
 
 [target.riscv64gc-unknown-none-elf]
 runner = "tools/qemu.sh"
+
+[target.armv7a-none-eabi]
+runner = "tools/qemu.sh"

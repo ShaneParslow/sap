@@ -5,6 +5,8 @@
 #
 #   tools/qemu.sh [--cheri] <kernel image>
 #
+# The image says for which architecture it is: 64-bit RISC-V, or 32-bit Arm, which gets
+# a Cortex-A7.
 # --cheri uses CHERI-QEMU (toolchain/build.sh), with its own firmware.
 #
 # SAP_DISK is the file with the disk's contents, target/disk.img by default. If
@@ -13,7 +15,7 @@
 # path, which QEMU makes: what programs on this computer talk to sap through
 # (boot/linux.capnp).
 # SAP_QEMU_MEMORY gives the machine that much memory (QEMU's -m, e.g. 1G);
-# plain QEMU's default is 128 MiB, CHERI-QEMU's here 1 GiB.
+# the default is 128 MiB, and 1 GiB for CHERI-QEMU.
 set -euo pipefail
 
 root=$(dirname "$(dirname "$(readlink -f "$0")")")
@@ -22,13 +24,24 @@ if [ "${1:-}" = --cheri ]; then
   shift
   qemu=("$root/toolchain/out/qemu/bin/qemu-system-riscv64y" -m "${SAP_QEMU_MEMORY:-1G}"
     -bios "$root/toolchain/out/opensbi/share/opensbi/l64pc128/generic/firmware/fw_jump.bin")
-else
-  # QEMU's bundled OpenSBI runs in M-mode and enters the kernel in S-mode.
-  qemu=(qemu-system-riscv64 -m "${SAP_QEMU_MEMORY:-128M}" -bios default)
 fi
 if [ $# != 1 ]; then
   echo "usage: $0 [--cheri] <kernel image>" >&2
   exit 2
+fi
+
+if [ -z "${qemu:-}" ]; then
+  memory=${SAP_QEMU_MEMORY:-128M}
+  # The machine an ELF file is for: 2 bytes from byte 18 on.
+  case $(od -An -tu2 -j18 -N2 "$1" | tr -d ' ') in
+    40) qemu=(qemu-system-arm -cpu cortex-a7 -m "$memory") ;;
+    # QEMU's bundled OpenSBI runs in M-mode and enters the kernel in S-mode.
+    243) qemu=(qemu-system-riscv64 -m "$memory" -bios default) ;;
+    *)
+      echo "$0: $1 is for no machine that sap runs on" >&2
+      exit 2
+      ;;
+  esac
 fi
 
 disk=${SAP_DISK:-$root/target/disk.img}
