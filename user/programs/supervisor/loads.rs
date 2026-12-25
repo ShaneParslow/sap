@@ -223,10 +223,9 @@ impl Supervisor {
             run.set_priority(limits.get_priority());
             run.set_max_priority(limits.get_max_priority());
 
-            let mut native = run.init_native();
-            native.set_process_bits(limits.get_memory()?.get_process_bits());
-            native.set_cnode_bits(limits.get_cnode_bits());
-            native.set_stack_pages(limits.get_stack_pages());
+            run.set_format(component.get_format());
+            let mut parameters = run.init_parameters();
+            parameters.set_as(component.get_parameters())?;
             Ok(())
         })
     }
@@ -290,9 +289,10 @@ impl rpc::running::Server for Loading<'_> {
         &mut self,
         _: &Request<'_>,
         params: failed_params::Reader<'_>,
-        _: failed_results::Builder<'_>,
+        mut results: failed_results::Builder<'_>,
         _: &mut Gives,
     ) -> Result<(), Exception> {
+        results.set_was_stopped(self.supervisor.loading(self.number).is_none());
         let why = params.get_why().unwrap_or(StartFailure::Failed);
         self.supervisor.finish_load(self.number, Err(why));
         Ok(())

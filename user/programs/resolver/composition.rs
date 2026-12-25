@@ -179,8 +179,8 @@ fn most_words(planned: &Planned, bootstrap: &[u8]) -> usize {
     FIXED + bootstrap.len().div_ceil(8) + NAME + entries * (EACH + 2 * NAME)
 }
 
-/// Fill in `component` for `planned[index]`: its limits and exports are what
-/// its manifest declares, its imports what the plan binds them to. Fails if
+/// Fill in `component` for `planned[index]`: its limits, format and exports are
+/// what its manifest declares, its imports what the plan binds them to. Fails if
 /// the manifest can't be read.
 fn describe(
     mut component: component::Builder,
@@ -197,6 +197,9 @@ fn describe(
     component.set_on_end(this.on_end);
     component.set_limits(manifest.get_limits()?)?;
     component.set_takes_channels(manifest.get_takes_channels());
+    component.set_format(manifest.get_format());
+    let mut parameters = component.reborrow().init_parameters();
+    parameters.set_as(manifest.get_parameters())?;
 
     let declared = manifest.get_exports()?;
     let mut exports = component.reborrow().init_exports(declared.len());

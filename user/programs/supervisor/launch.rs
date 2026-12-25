@@ -35,7 +35,10 @@ impl Supervisor {
         instance: &Instance,
     ) -> Result<u64, StartError> {
         const HASH: usize = 32;
-        if component.get_program()?.len() != HASH {
+        /// As many words of parameters as fit in the message to the loader.
+        const PARAMETERS: u64 = 32;
+        let parameters = component.get_parameters().target_size()?;
+        if component.get_program()?.len() != HASH || parameters.word_count > PARAMETERS {
             return Err(StartError::BadComponent);
         }
 

@@ -2,7 +2,7 @@
 # Between a supervisor and the loader (design/loader.md in sap-docs). The supervisor
 # makes what a component is to others: its name, account, capabilities, exports and
 # restarts. The loader makes it run. Nothing here says how: no pages, addresses, threads
-# or image formats, but for `Native`.
+# or image formats.
 #
 # The supervisor waits for nobody, so it doesn't call the loader. It signals the loader's
 # notification when there is something to do, and the loader takes what there is.
@@ -36,7 +36,10 @@ struct Run {
   # The BLAKE3 hash of the program's image. The loader starts nothing with another.
   # TODO: of its image and manifest together, and where to read them (`Image`).
   program @2 :Data;
-  native @3 :Native;
+  # The image's format, and what is for its loader alone (`Component.Manifest`). The
+  # supervisor passes it on unread.
+  format @3 :UInt64;
+  parameters @9 :AnyPointer;
 
   # How long its bootstrap message is, in bytes (`Running.bootstrap`).
   bootstrapSize @4 :UInt32;
@@ -51,17 +54,6 @@ struct Run {
   maxPriority @8 :UInt8;
 }
 
-# What only the loader of native programs needs to know.
-# TODO: from the program's manifest, with the format of its image, instead of the limits
-# its supervisor enforces (`Component.Limits`).
-struct Native {
-  # log2 of the memory its process is built from, in bytes, and of its CNode's slots, and
-  # the pages of its stack.
-  processBits @0 :UInt8;
-  cnodeBits @1 :UInt8;
-  stackPages @2 :UInt16;
-}
-
 # One component, to the loader. It is the loader's until it was handed over or failed;
 # after that, this answers no more.
 interface Running {
@@ -70,8 +62,8 @@ interface Running {
   # component's account. The supervisor doesn't look inside. It ends the component by
   # ending the account.
   handOver @0 (parts :Capability) -> ();
-  # It couldn't be started.
-  failed @1 (why :StartFailure) -> ();
+  # It couldn't be started; no wonder if it was stopped meanwhile.
+  failed @1 (why :StartFailure) -> (wasStopped :Bool);
   # Its bootstrap message from byte `offset` on, as much as an answer has room for.
   bootstrap @2 (offset :UInt32) -> (data :Data);
 }
@@ -87,6 +79,8 @@ enum StartFailure {
   tooLittleMemory @2;
   # Something else, which the loader prints.
   failed @3;
+  # Nothing here loads programs of its format.
+  unknownFormat @4;
 }
 
 # The badges of the first loader's capabilities to its supervisor, which whoever starts

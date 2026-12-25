@@ -12,12 +12,14 @@
 # line that one trusts carries this (design/network.md in sap-docs).
 
 using Component = import "/system/component.capnp";
+using Native = import "/system/native.capnp";
 
 # Its bootstrap message. A capability is the index of one of its imports.
 struct BridgeBootstrap $Component.program("bridge")
     $Component.exports([(name = "remote", interface = "")])
-    $Component.defaultLimits((memory = (reservation = 2097152, limit = 8388608, processBits = 20),
-                              priority = 255, maxPriority = 255, cnodeBits = 8, stackPages = 16)) {
+    $Component.defaultLimits((memory = (reservation = 2097152, limit = 8388608),
+                              priority = 255, maxPriority = 255))
+    $Native.parameters(()) {
   # What the other end is given.
   object @0 :UInt32 $Component.argument("");
   # The machine's devices, for its first serial port.

@@ -5,6 +5,7 @@
 # composition; then it serves `Resolver` for anyone's composition.
 
 using Component = import "/system/component.capnp";
+using Native = import "/system/native.capnp";
 using Resolver = import "/system/resolver.capnp";
 
 # Its bootstrap message: every program its supervisor can start, and the
@@ -12,8 +13,8 @@ using Resolver = import "/system/resolver.capnp";
 struct ResolverBootstrap $Component.program("resolver")
     $Component.exports([(name = "resolver", interface = "system/resolver.capnp:Resolver")])
     $Component.takesChannels
-    $Component.defaultLimits((memory = (reservation = 4194304, limit = 4194304, processBits = 21),
-                              priority = 255, cnodeBits = 8, stackPages = 16)) {
+    $Component.defaultLimits((memory = (reservation = 4194304, limit = 4194304), priority = 255))
+    $Native.parameters((processBits = 21)) {
   programs @0 :List(Resolver.CatalogEntry);
   request @1 :Resolver.Request;
   # Its capability to add components to its supervisor's own composition.

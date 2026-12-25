@@ -12,6 +12,7 @@ use capnp::message::{Builder, Reader, ReaderOptions, SegmentArray, SingleSegment
 use sap_interfaces::loader_capnp::StartFailure;
 use sap_interfaces::log_capnp::log::{write_params, write_results};
 use sap_interfaces::methods::restartable;
+use sap_interfaces::native_capnp::{self, native};
 use sap_interfaces::restartable_capnp::restartable::count_results;
 use sap_interfaces::rpc::{compositions, instance, log, supervisor};
 use sap_interfaces::supervisor_capnp::{OnEnd, component, end};
@@ -345,6 +346,9 @@ pub struct Component<'a> {
     pub reservation: u64,
     pub limit: u64,
     /// What the program's own schema declares: only the resolver reads that.
+    pub format: u64,
+    /// This many bytes for its loader, instead of what a native program has, if any.
+    pub parameters: u32,
     pub stack_pages: u16,
     /// The highest priority it may give its threads.
     pub max_priority: u8,
@@ -362,6 +366,8 @@ impl<'a> Component<'a> {
             on_end: OnEnd::Forget,
             reservation: 2 << 20,
             limit: 2 << 20,
+            format: native_capnp::FORMAT,
+            parameters: 0,
             stack_pages: 4,
             max_priority: 0,
         }
@@ -383,11 +389,16 @@ pub fn fill(mut c: component::Builder, component: &Component) {
     let mut terms = limits.reborrow().init_memory();
     terms.set_reservation(component.reservation);
     terms.set_limit(component.limit.max(component.reservation));
-    terms.set_process_bits(20);
     limits.set_priority(255);
     limits.set_max_priority(component.max_priority);
-    limits.set_cnode_bits(8);
-    limits.set_stack_pages(component.stack_pages);
+    c.set_format(component.format);
+    let parameters = c.reborrow().init_parameters();
+    if component.parameters > 0 {
+        parameters.initn_as::<capnp::data::Builder>(component.parameters);
+    } else {
+        let mut native: native::Builder = parameters.init_as();
+        native.set_stack_pages(component.stack_pages);
+    }
     let mut routes = c.init_imports(component.routes.len() as u32);
     for (i, &to) in component.routes.iter().enumerate() {
         let mut route = routes.reborrow().get(i as u32);
@@ -407,7 +418,8 @@ pub fn fill(mut c: component::Builder, component: &Component) {
 
 /// The description of `component`, as a message.
 pub fn describe(component: &Component) -> Vec<u64> {
-    let mut scratch = vec![0; 128 + component.bootstrap.len() / 8];
+    let data = component.bootstrap.len() + component.parameters as usize;
+    let mut scratch = vec![0; 128 + data / 8];
     let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
     let mut message = Builder::new(&mut allocator);
     fill(message.init_root(), component);
@@ -885,6 +897,11 @@ pub fn check_instances(info: &Env) {
         bad,
         "a short hash"
     );
+    // As many as would leave no room in the supervisor's message to the loader.
+    for parameters in [33 * 8, 900, 4000] {
+        let long = Component { parameters, ..base };
+        assert_eq!(try_start(&long), bad, "long parameters for its loader");
+    }
     assert_eq!(
         try_start(&Component {
             routes: &[To::Client("memory", "account")],
@@ -1073,8 +1090,10 @@ fn check_unstartable(info: &Env) {
         stack_pages: u16::MAX,
         ..base
     };
+    let foreign = Component { format: 1, ..base };
     for (component, why) in [
         (unknown, StartFailure::NoSuchProgram),
+        (foreign, StartFailure::UnknownFormat),
         (small, StartFailure::TooLittleMemory),
         (large_stack, StartFailure::TooLittleMemory),
     ] {

@@ -115,6 +115,9 @@ fn fill_resolver(mut out: component::Builder, resolver: &Program, bootstrap: &[u
         out.set_limits(manifest.get_limits().unwrap()).unwrap();
         out.set_exports(manifest.get_exports().unwrap()).unwrap();
         out.set_takes_channels(manifest.get_takes_channels());
+        out.set_format(manifest.get_format());
+        let mut parameters = out.reborrow().init_parameters();
+        parameters.set_as(manifest.get_parameters()).unwrap();
     });
 
     // In the order `resolver_bootstrap` numbers them.

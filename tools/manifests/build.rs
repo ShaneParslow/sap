@@ -7,10 +7,11 @@
 use std::path::Path;
 
 /// The system's schemas, under `interfaces/`.
-const SYSTEM: [&str; 5] = [
+const SYSTEM: [&str; 6] = [
     "system/component.capnp",
     "system/loader.capnp",
     "system/memory.capnp",
+    "system/native.capnp",
     "system/resolver.capnp",
     "system/supervisor.capnp",
 ];

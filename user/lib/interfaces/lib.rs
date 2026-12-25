@@ -113,6 +113,15 @@ pub mod memory_capnp {
     include!(concat!(env!("OUT_DIR"), "/system/memory_capnp.rs"));
 }
 
+/// Native programs, the format of the images that `user/programs/loader` starts.
+#[allow(clippy::all)]
+pub mod native_capnp {
+    include!(concat!(env!("OUT_DIR"), "/system/native_capnp.rs"));
+
+    /// The format's id.
+    pub const FORMAT: u64 = <native::Reader as capnp::traits::HasTypeId>::TYPE_ID;
+}
+
 #[allow(clippy::all)]
 pub mod resolver_capnp {
     include!(concat!(env!("OUT_DIR"), "/system/resolver_capnp.rs"));

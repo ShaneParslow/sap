@@ -11,6 +11,7 @@ use alloc::{format, vec};
 use capnp::message::{Builder, SingleSegmentAllocator};
 use capnp::traits::Owned;
 use sap_interfaces::component_capnp::limits;
+use sap_interfaces::native_capnp;
 use sap_interfaces::rpc::supervisor;
 use sap_interfaces::supervisor_capnp::{OnEnd, component};
 use sap_interfaces::{block_capnp, log_capnp, serial_capnp};
@@ -175,6 +176,8 @@ impl Driver<'_> {
         component.set_on_end(OnEnd::Restart);
         component.set_takes_channels(self.takes_channels);
         set_limits(component.reborrow().init_limits());
+        // With the parameters that a native program has unless it says otherwise.
+        component.set_format(native_capnp::FORMAT);
         component.set_bootstrap(&self.bootstrap);
 
         let mut export = component.reborrow().init_exports(1).get(0);
@@ -197,10 +200,7 @@ impl Driver<'_> {
 
 fn set_limits(mut limits: limits::Builder) {
     limits.set_priority(255);
-    limits.set_cnode_bits(8);
-    limits.set_stack_pages(16);
     let mut memory = limits.init_memory();
     memory.set_reservation(MEMORY);
     memory.set_limit(MEMORY);
-    memory.set_process_bits(20);
 }

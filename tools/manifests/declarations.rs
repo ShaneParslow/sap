@@ -1,18 +1,20 @@
 //! Reading what programs declare about themselves: the annotations of
-//! `interfaces/system/component.capnp` on each program's bootstrap struct,
-//! made into its manifest (`Manifest` there), which the resolver reads.
+//! `interfaces/system/component.capnp`, and of `native.capnp`, on each program's bootstrap
+//! struct, made into its manifest (`Manifest` there), which the resolver reads.
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use capnp::message::{Builder, HeapAllocator, ReaderOptions};
 use capnp::schema_capnp::{code_generator_request, field, node, type_, value};
+use capnp::traits::HasTypeId;
 
 use crate::component_capnp::{declared_export, limits, manifest};
 use crate::flat;
+use crate::native_capnp::native;
 
-/// What the display name of each annotation of `component.capnp` starts with.
-const ANNOTATIONS: &str = "system/component.capnp:";
+/// What the display names of declarations start with: the annotations of these files.
+const ANNOTATIONS: [&str; 2] = ["system/component.capnp:", "system/native.capnp:"];
 
 /// What the schema compiler knows: every declaration of the schemas it was
 /// given.
@@ -21,7 +23,7 @@ struct Schemas<'a> {
     /// Each declaration's id, by its display name
     /// ("system/log.capnp:Log").
     ids: HashMap<&'a str, u64>,
-    /// The names of the annotations of `component.capnp`, by id.
+    /// The names of the annotations that are declarations, by id.
     annotations: HashMap<u64, &'a str>,
 }
 
@@ -36,7 +38,8 @@ impl<'a> Schemas<'a> {
             .iter()
             .filter(|node| matches!(node.which(), Ok(node::Annotation(_))))
             .filter_map(|node| {
-                let name = display_name(node).strip_prefix(ANNOTATIONS)?;
+                let mut files = ANNOTATIONS.iter();
+                let name = files.find_map(|file| display_name(node).strip_prefix(file))?;
                 Some((node.get_id(), name))
             })
             .collect();
@@ -140,6 +143,15 @@ fn manifest(
                 };
                 let limits = limits.get_as::<limits::Reader>().unwrap();
                 manifest.set_limits(limits).unwrap();
+            }
+            "parameters" => {
+                let Ok(value::Struct(parameters)) = value.which() else {
+                    panic!("{display}: how to start it")
+                };
+                manifest.set_format(native::Reader::TYPE_ID);
+                let parameters = parameters.get_as::<native::Reader>().unwrap();
+                let mut to = manifest.reborrow().init_parameters();
+                to.set_as(parameters).unwrap();
             }
             "exports" => write_exports(schemas, display, *value, manifest.reborrow()),
             "takesChannels" => manifest.set_takes_channels(true),

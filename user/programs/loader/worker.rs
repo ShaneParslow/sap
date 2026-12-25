@@ -9,7 +9,8 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use sap_interfaces::loader_capnp::{StartFailure, job};
+use sap_interfaces::loader_capnp::{StartFailure, job, run};
+use sap_interfaces::native_capnp::{self, native};
 use sap_interfaces::rpc::{loading, running};
 use sap_loader::{self as loader, Give, Launch, LoadError, Parent, Slots};
 use sap_process::process_slot;
@@ -89,17 +90,24 @@ struct Run {
 
     program: Hash,
     bootstrap_size: usize,
+    /// How to start it, if its program is native.
+    native: Option<Native>,
+    priority: usize,
+    max_priority: usize,
+}
+
+/// What `Native` in `native.capnp` says.
+struct Native {
     process_bits: u8,
     cnode_radix: usize,
     stack_pages: usize,
-    priority: usize,
-    max_priority: usize,
 }
 
 /// Why something couldn't be loaded.
 #[derive(Debug)]
 enum Failure {
     NoSuchProgram,
+    UnknownFormat,
     /// Its account doesn't have the memory for its process.
     Account,
     Load(LoadError),
@@ -124,6 +132,7 @@ impl Failure {
     fn reason(&self) -> StartFailure {
         match self {
             Failure::NoSuchProgram => StartFailure::NoSuchProgram,
+            Failure::UnknownFormat => StartFailure::UnknownFormat,
             Failure::Account => StartFailure::TooLittleMemory,
             Failure::Load(LoadError::BadImage(_) | LoadError::BadLaunch(_)) => {
                 StartFailure::BadProgram
@@ -157,16 +166,7 @@ impl Worker {
             notification::signal(signal).expect("loader: signal another thread");
 
             if let Err(failure) = self.load(&run) {
-                println!(
-                    "loader: {} ({}) couldn't be loaded: {failure:?}",
-                    run.name, run.program
-                );
-                let mut words = WORDS;
-                let mut running = running::Client(Object::new(run.running));
-                let told = running.failed(&mut words, |mut params, _| {
-                    params.set_why(failure.reason());
-                });
-                told.expect("loader: tell the supervisor");
+                report(&run, &failure);
             }
             for place in 0..place::COUNT {
                 let _ = slot(self.slots + place).delete();
@@ -205,7 +205,6 @@ impl Worker {
         };
 
         let capabilities = answer.capabilities();
-        let native = run.get_native().expect("loader: how to run it");
         let name = run.get_name().ok().and_then(|name| name.to_str().ok());
         let program = run.get_program().ok().and_then(|hash| hash.try_into().ok());
         Some(Run {
@@ -215,9 +214,7 @@ impl Worker {
             imports: run.get_imports() as usize,
             program: Hash(program.expect("loader: a program's hash")),
             bootstrap_size: run.get_bootstrap_size() as usize,
-            process_bits: native.get_process_bits(),
-            cnode_radix: native.get_cnode_bits() as usize,
-            stack_pages: native.get_stack_pages() as usize,
+            native: read_native(run),
             priority: run.get_priority() as usize,
             max_priority: run.get_max_priority() as usize,
         })
@@ -235,6 +232,7 @@ impl Worker {
 
     /// Build the process of `run`, hand it over, and start it.
     fn load(&self, run: &Run) -> Result<(), Failure> {
+        let native = run.native.as_ref().ok_or(Failure::UnknownFormat)?;
         let image = self.shared.programs.find(&run.program);
         let image = image.ok_or(Failure::NoSuchProgram)?;
         let bootstrap = read_bootstrap(run)?;
@@ -247,7 +245,7 @@ impl Worker {
         let imports = (0..run.imports).map(|index| (given(2 + index), Give::Move));
         let imports: Vec<_> = imports.collect();
 
-        let allocated = account::allocate(account, run.process_bits, slot(memory));
+        let allocated = account::allocate(account, native.process_bits, slot(memory));
         allocated.map_err(|_| Failure::Account)?;
         let parent = Parent {
             untyped: memory,
@@ -261,8 +259,8 @@ impl Worker {
             // The kernel holds priorities to this thread's own maximum.
             priority: run.priority,
             max_priority: run.max_priority,
-            cnode_radix: run.cnode_radix,
-            stack_pages: run.stack_pages,
+            cnode_radix: native.cnode_radix,
+            stack_pages: native.stack_pages,
             spare_bits: None,
             parent_endpoint: Some(parent_cap),
             account: Some(account),
@@ -283,6 +281,37 @@ impl Worker {
         let _ = process.start();
         Ok(())
     }
+}
+
+/// Tell the supervisor that the component of `run` couldn't be loaded, and print why
+/// unless it was stopped, which makes it fail anywhere.
+fn report(run: &Run, failure: &Failure) {
+    let mut words = WORDS;
+    let mut running = running::Client(Object::new(run.running));
+    let told = running.failed(&mut words, |mut params, _| {
+        params.set_why(failure.reason());
+    });
+    let told = told.expect("loader: tell the supervisor");
+    let results = told.get().expect("loader: the supervisor's answer");
+    if !results.get_was_stopped() {
+        println!(
+            "loader: {} ({}) couldn't be loaded: {failure:?}",
+            run.name, run.program
+        );
+    }
+}
+
+/// How to start the program of `run`, if it is native.
+fn read_native(run: run::Reader) -> Option<Native> {
+    if run.get_format() != native_capnp::FORMAT {
+        return None;
+    }
+    let native: native::Reader = run.get_parameters().get_as().ok()?;
+    Some(Native {
+        process_bits: native.get_process_bits(),
+        cnode_radix: native.get_cnode_bits() as usize,
+        stack_pages: native.get_stack_pages() as usize,
+    })
 }
 
 /// The bootstrap message of `run`, from the supervisor.

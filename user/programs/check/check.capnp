@@ -6,13 +6,15 @@
 # TODO: capability fields once RPC brings capability tables (M6).
 
 using Component = import "/system/component.capnp";
+using Native = import "/system/native.capnp";
 
 # Its bootstrap message. A capability is the index of one of its imports. The stack is
 # large because the checks have their messages there, and the compiler puts several of
 # them in one frame.
 struct CheckBootstrap $Component.program("check")
-    $Component.defaultLimits((memory = (reservation = 41943040, limit = 58720256, processBits = 22),
-                              priority = 255, maxPriority = 255, cnodeBits = 12, stackPages = 32)) {
+    $Component.defaultLimits((memory = (reservation = 41943040, limit = 58720256),
+                              priority = 255, maxPriority = 255))
+    $Native.parameters((processBits = 22, cnodeBits = 12, stackPages = 32)) {
   # The ASID pool, for address spaces of the processes the checks start.
   asidPool @0 :UInt32 $Component.held("asidPool");
   # The Supervisor interface, and the hash of `peer`, for starting it

@@ -4,12 +4,13 @@
 # count, or with 0 if the store refuses.
 
 using Component = import "/system/component.capnp";
+using Native = import "/system/native.capnp";
 using Store = import "/system/store.capnp";
 
 # Its bootstrap message. A capability is the index of one of its imports.
 struct TallyBootstrap $Component.program("tally")
-    $Component.defaultLimits((memory = (reservation = 1048576, limit = 1048576, processBits = 20),
-                              priority = 255, cnodeBits = 6, stackPages = 8)) {
+    $Component.defaultLimits((memory = (reservation = 1048576, limit = 1048576), priority = 255))
+    $Native.parameters((cnodeBits = 6, stackPages = 8)) {
   # Where it keeps the count.
   state @0 :UInt32 $Component.argument("system/store.capnp:StorageAccount");
   # Where its output goes.

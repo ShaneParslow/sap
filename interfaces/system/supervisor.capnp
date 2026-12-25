@@ -47,6 +47,10 @@ struct Component {
   exports @6 :List(Export);
   # Whether its clients may open channels to it (`component.capnp`).
   takesChannels @7 :Bool;
+  # The format of the program's image, and what is for its loader alone, as in
+  # `component.capnp`'s `Manifest`: at most 32 words.
+  format @8 :UInt64;
+  parameters @9 :AnyPointer;
 }
 
 # Where one import comes from.

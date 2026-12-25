@@ -7,13 +7,15 @@
 # machine's devices back first.
 
 using Component = import "/system/component.capnp";
+using Native = import "/system/native.capnp";
 
 # Its bootstrap message. A capability is the index of one of its imports.
 # Its reservation covers the drivers of a few devices.
 struct DevicesBootstrap $Component.program("devices")
     $Component.exports([(name = "devices", interface = "system/devices.capnp:Devices")])
-    $Component.defaultLimits((memory = (reservation = 10485760, limit = 33554432, processBits = 20),
-                              priority = 255, maxPriority = 255, cnodeBits = 9, stackPages = 16)) {
+    $Component.defaultLimits((memory = (reservation = 10485760, limit = 33554432),
+                              priority = 255, maxPriority = 255))
+    $Native.parameters((cnodeBits = 9)) {
   # Where the calls on its export arrive.
   endpoint @0 :UInt32 $Component.serves;
   # The machine's devices (`machine.capnp`).

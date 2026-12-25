@@ -65,22 +65,16 @@ struct Limits {
   # instance is ending the account.
   memory @0 :AccountTerms;
   # Its thread's priority and the highest it may give its own threads,
-  # both held to the supervisor's own by the kernel.
+  # both held to the loader's own by the kernel.
   # TODO: a scheduling context, once the kernel has them.
   priority @1 :UInt8;
   maxPriority @2 :UInt8;
-  # log2 of its CNode's slots, and its stack in pages.
-  cnodeBits @3 :UInt8;
-  stackPages @4 :UInt16;
 }
 
 struct AccountTerms {
   # In bytes: what the account is guaranteed, and what it may hold at most.
   reservation @0 :UInt64;
   limit @1 :UInt64;
-  # log2 of the chunk the instance is built from: its image, CNode, stack and page
-  # tables, and 64 bytes for each of these.
-  processBits @2 :UInt8;
 }
 
 # An export, as a program declares it: its interface by name, or "" for unchecked. The
@@ -106,6 +100,11 @@ struct Manifest {
   programHashes @6 :List(HashField);
   # Whether its clients may open channels to it.
   takesChannels @7 :Bool;
+  # The format of its image, by the type id of a struct, which `parameters` is. Only what
+  # loads that format reads it. The build writes this for native programs (`native.capnp`).
+  # TODO: the resolver finds what loads a format as it does what serves an interface.
+  format @8 :UInt64;
+  parameters @9 :AnyPointer;
 }
 
 struct HashField {

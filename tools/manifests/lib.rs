@@ -36,6 +36,10 @@ pub mod memory_capnp {
     include!(concat!(env!("OUT_DIR"), "/system/memory_capnp.rs"));
 }
 #[allow(dead_code, clippy::all)]
+pub mod native_capnp {
+    include!(concat!(env!("OUT_DIR"), "/system/native_capnp.rs"));
+}
+#[allow(dead_code, clippy::all)]
 pub mod resolver_capnp {
     include!(concat!(env!("OUT_DIR"), "/system/resolver_capnp.rs"));
 }

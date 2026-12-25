@@ -12,13 +12,15 @@
 # TODO: other arguments and routes, kept in the entry.
 
 using Component = import "/system/component.capnp";
+using Native = import "/system/native.capnp";
 using Store = import "/system/store.capnp";
 
 # Its bootstrap message. A capability is the index of one of its imports.
 struct LauncherBootstrap $Component.program("launcher")
     $Component.exports([(name = "launcher", interface = "system/launcher.capnp:Launcher")])
-    $Component.defaultLimits((memory = (reservation = 25165824, limit = 25165824, processBits = 20),
-                              priority = 255, maxPriority = 255, cnodeBits = 8, stackPages = 16)) {
+    $Component.defaultLimits((memory = (reservation = 25165824, limit = 25165824),
+                              priority = 255, maxPriority = 255))
+    $Native.parameters(()) {
   # Where the calls on its export arrive.
   endpoint @0 :UInt32 $Component.serves;
   # What it starts programs with.

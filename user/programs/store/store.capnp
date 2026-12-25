@@ -9,14 +9,15 @@
 # TODO: say so in a declaration, once stores aren't the only such program.
 
 using Component = import "/system/component.capnp";
+using Native = import "/system/native.capnp";
 
 # Its bootstrap message. A capability is the index of one of its imports.
 struct StoreBootstrap $Component.program("store")
     $Component.exports([(name = "lasting", interface = "system/store.capnp:StorageAccount"),
                          (name = "temporary", interface = "system/store.capnp:StorageAccount")])
     $Component.takesChannels
-    $Component.defaultLimits((memory = (reservation = 8388608, limit = 8388608, processBits = 20),
-                              priority = 255, cnodeBits = 8, stackPages = 16)) {
+    $Component.defaultLimits((memory = (reservation = 8388608, limit = 8388608), priority = 255))
+    $Native.parameters(()) {
   # Where the calls on its exports arrive.
   endpoint @0 :UInt32 $Component.serves;
   # What all lasting accounts together may hold, in bytes: with the temporary
