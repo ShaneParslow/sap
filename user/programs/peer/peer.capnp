@@ -79,6 +79,11 @@ struct PeerBootstrap $Component.program("peer")
     # As a component: serve `Calls` on `endpoint`, its export, and call the objects it
     # is given, and `remote`, to answer (`others.rs`).
     askOthers @27 :Void;
+    # As a component: serve `Gate` (`interfaces/test/gate.capnp`) on `endpoint`, its
+    # export, by itself, or with the answers of the one that the next import calls
+    # (`gates.rs`).
+    serveGate @32 :Void;
+    relayGate @33 :Void;
   }
 
   # For the channel modes: two rings of `dataPages` data pages each, this

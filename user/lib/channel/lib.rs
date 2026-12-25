@@ -431,6 +431,22 @@ impl<'b> Channel<'b> {
         empty || !self.has_room(len)
     }
 
+    /// The same for an end that takes messages whether or not it has room to send: it
+    /// sleeps until there is a message, or room to send one of `wanted` bytes, if it wants
+    /// to.
+    pub fn prepare_to_receive(&mut self, wanted: Option<usize>) -> bool {
+        if self.hung_up {
+            return false;
+        }
+        if let Some(len) = wanted
+            && !self.has_room(len)
+        {
+            self.outbound.prepare_to_wait(Space::Record(len));
+        }
+        let empty = self.inbound.prepare_to_wait();
+        empty && !wanted.is_some_and(|len| self.has_room(len))
+    }
+
     /// Say that this end is awake.
     pub fn woke(&mut self) {
         self.outbound.done_waiting();

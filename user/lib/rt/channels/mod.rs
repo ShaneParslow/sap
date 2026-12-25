@@ -1,6 +1,7 @@
 //! Channels to the servers a program calls, and to its own clients, made by
 //! the program's parent (`sap_process::parent::OPEN_CHANNEL`): the client
-//! opens one with any capability it has to call the server (`Room::open`),
+//! opens one with any capability it has to call the server (`Room::open`, or
+//! `Room::open_asker` for a thread that listens to other things too),
 //! and the server accepts it (`Acceptor`, for a `sap_rpc::Listener`). Each gets
 //! its end's capabilities and maps the rings; when a channel is dropped, its place
 //! is empty again and the parent hears of it.
@@ -22,7 +23,7 @@ use sap_process::channel::{
 };
 use sap_process::{parent, process_slot};
 use sap_ring::Layout;
-use sap_rpc::{Connection, Object, Stash, Window, label};
+use sap_rpc::{Asker, Connection, Object, Stash, Window, label};
 use sap_sys::abi::{attr, rights};
 use sap_sys::endpoint::{self, Give};
 use sap_sys::{sys, vspace};
@@ -93,11 +94,22 @@ pub struct Room {
 pub struct Opened<'r> {
     pub channel: Channel<'r>,
     pub server: usize,
-    /// The notification that the channel's end waits on.
+    /// The notification that the channel's end waits on, and its signal that says that the
+    /// server is gone.
     notification: usize,
+    hang_up: u64,
 }
 
 impl<'r> Opened<'r> {
+    /// Itself once the server has taken the channel, which this waits for.
+    fn taken(self) -> Result<Self, Error> {
+        let taken = endpoint::call(self.server, label::IN_RING, &[], &[], &mut [])?;
+        match taken.info.label() {
+            label::IN_RING => Ok(self),
+            _ => Err(Error::Refused),
+        }
+    }
+
     /// With a timer, for deadlines (`Channel::set_deadline`).
     pub fn timed(self) -> Result<Self, timers::Error> {
         let timer = Timer::new(self.notification, signal::OWN)?;
@@ -148,11 +160,27 @@ impl Room {
         buffer: &'r mut [u64],
     ) -> Result<Opened<'r>, Error> {
         let opened = self.open_for(process_slot::PARENT, place, server, buffer)?;
-        let taken = endpoint::call(opened.server, label::IN_RING, &[], &[], &mut [])?;
-        match taken.info.label() {
-            label::IN_RING => Ok(opened),
-            _ => Err(Error::Refused),
-        }
+        opened.taken()
+    }
+
+    /// The same for a thread that waits on the program's notification for everything, as a
+    /// server's does (`Acceptor::hear_parent`). The capabilities in answers arrive in
+    /// `window`.
+    pub fn open_asker<'r>(
+        &'r self,
+        place: usize,
+        server: usize,
+        window: Window,
+        buffer: &'r mut [u64],
+    ) -> Result<Asker<'r>, Error> {
+        let own = parent::ON_NOTIFICATION;
+        let opened = self.open_on(process_slot::PARENT, own, place, server, buffer)?;
+        let opened = opened.taken()?;
+        let server = Object {
+            capability: opened.server,
+            window,
+        };
+        Ok(Asker::new(opened.channel, server, opened.hang_up))
     }
 
     /// The same without waiting for the server, which may never take it. If it can't, or
@@ -168,12 +196,25 @@ impl Room {
         server: usize,
         buffer: &'r mut [u64],
     ) -> Result<Opened<'r>, Error> {
+        self.open_on(asker, 0, place, server, buffer)
+    }
+
+    /// The same with an end that waits on what `waits_on` says (`parent::OPEN_CHANNEL`).
+    fn open_on<'r>(
+        &'r self,
+        asker: usize,
+        waits_on: u64,
+        place: usize,
+        server: usize,
+        buffer: &'r mut [u64],
+    ) -> Result<Opened<'r>, Error> {
         let first = self.place(place);
         let (on_channel, own_parent) = (first + SERVER, first + PARENT);
         slot(own_parent).copy_from(slot(asker), rights::ALL)?;
         let gives = [Give::copy(server)];
-        let asked = call_at(own_parent, parent::OPEN_CHANNEL, &[], &gives, on_channel, 1);
-        let ([id, _], caps) = asked.inspect_err(|_| {
+        let open = parent::OPEN_CHANNEL;
+        let asked = call_at(own_parent, open, &[waits_on], &gives, on_channel, 1);
+        let ([id, hang_up], caps) = asked.inspect_err(|_| {
             let _ = slot(own_parent).delete();
         })?;
         let release = Release {
@@ -198,6 +239,7 @@ impl Room {
             channel,
             server: on_channel,
             notification: end.notification,
+            hang_up,
         })
     }
 }

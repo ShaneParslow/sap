@@ -54,6 +54,8 @@ pub enum Mode {
     TellExports,
     CallWhenAsked,
     CrashWhenAsked,
+    ServeGate,
+    RelayGate,
 }
 
 /// A peer's bootstrap message and its length, built in a buffer of its
@@ -88,6 +90,8 @@ pub fn peer_bootstrap(mode: Mode, data_pages: usize) -> ([u8; 256], usize) {
         Mode::TellExports => m.set_tell_exports(()),
         Mode::CallWhenAsked => m.set_call_when_asked(()),
         Mode::CrashWhenAsked => m.set_crash_when_asked(()),
+        Mode::ServeGate => m.set_serve_gate(()),
+        Mode::RelayGate => m.set_relay_gate(()),
     }
     let mut channel = bootstrap.init_channel();
     channel.set_data_pages(data_pages as u32);

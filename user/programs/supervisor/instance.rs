@@ -241,7 +241,7 @@ impl Supervisor {
         let name = &self.instance(index).name;
         let end = match label {
             parent::CLIENT => return Some(self.name_client(index, first)),
-            parent::OPEN_CHANNEL => return Some(self.open_channel(index, caps)),
+            parent::OPEN_CHANNEL => return Some(self.open_channel(index, first, caps)),
             parent::TAKE_END => return Some(self.take_end(index, first)),
             parent::NEXT_CHANNEL => return Some(self.next_channel(index)),
             parent::ACCEPT_CHANNEL => return Some(self.accept_channel(index, first)),

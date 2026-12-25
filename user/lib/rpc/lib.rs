@@ -21,8 +21,11 @@
 //!   their answers, for messages of any length and several calls at once; a
 //!   short one goes in the kernel's CALL all the same when the caller waits
 //!   for it anyway.
+//! - `asker` is the same for a program that waits for other things too, and never for an
+//!   answer.
 //! - `listener` is the server's side of both, and `objects` what each number is
 //!   that a connection's client uses instead of a capability.
+//! - `waiting` is calls that a server answers later.
 //!
 //! What differs from Cap'n Proto RPC between machines, all of it allowed by
 //! the protocol: a kernel capability in a message is a descriptor of kind
@@ -38,6 +41,7 @@
 // Pointers come from `sap_sys::address::mapped`, never from integer casts.
 #![deny(implicit_provenance_casts, integer_to_ptr_transmutes)]
 
+mod asker;
 mod capabilities;
 mod connection;
 mod direct;
@@ -45,6 +49,7 @@ mod few;
 mod listener;
 mod message;
 mod objects;
+mod waiting;
 
 /// Generated from `interfaces/system/connection.capnp`.
 #[allow(clippy::all, dead_code)]
@@ -52,6 +57,7 @@ mod connection_capnp {
     include!(concat!(env!("OUT_DIR"), "/connection_capnp.rs"));
 }
 
+pub use asker::{Arrival, Asker, OnAsker};
 pub use capabilities::{Capabilities, Field, Gives, Sent, Window};
 pub use connection::{Connection, Import, OPEN_CALLS, OnConnection, Question, Stash};
 pub use direct::{Object, label};
@@ -63,6 +69,7 @@ pub use objects::{Entry, MAX_OBJECTS, Objects};
 pub use sap_channel::{Give, MAX_CAPABILITIES};
 pub use sap_message::value::place as place_opaque;
 pub use sap_message::{Exception, Kind, Method, reader_options};
+pub use waiting::{Answers, Waiting};
 
 use capnp::traits::Owned;
 
@@ -86,6 +93,9 @@ pub enum Error {
     NoTimer,
     /// As many calls as a connection takes are open (`OPEN_CALLS`).
     TooManyOpen,
+    /// The server has too much to read yet for another call, and this end doesn't wait
+    /// (`Asker`).
+    NoRoom,
 }
 
 /// What can be called: an object, whichever way calls reach it.

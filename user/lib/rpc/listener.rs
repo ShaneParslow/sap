@@ -7,7 +7,7 @@
 //! A client can't hold the server up: while there is no room for an answer
 //! in a client's ring, the client's calls stay where they are.
 //!
-//! A server may also answer a call later (`Request::postpone`), and take messages on
+//! A server may also answer a call later (`crate::waiting`), and take messages on
 //! its endpoint that aren't calls, such as the kernel's about faults
 //! (`Serve::message`).
 //!
@@ -30,6 +30,7 @@ use crate::connection::KIND;
 use crate::direct::{TARGET, label};
 use crate::message::{Answer, Answered, RETURN_WORDS, Request, as_words, released};
 use crate::objects::{Hosting, INTERFACE, Objects};
+use crate::waiting::Answers;
 
 /// A server's endpoint, and what serving it takes.
 #[derive(Clone, Copy, Debug)]
@@ -127,6 +128,17 @@ pub trait Serve {
     /// that was replaced since.
     fn signalled(&mut self);
 
+    /// The thread is about to sleep: whether the server has nothing of its own to do before
+    /// that. If it has, `signalled` follows. A server that asks others while it serves
+    /// (`Asker`) has them say so.
+    fn sleeps(&mut self) -> bool {
+        true
+    }
+
+    /// The thread is awake, because of `signals` if any: every bit that the notification
+    /// had.
+    fn woke(&mut self, _signals: u64) {}
+
     /// The server is to save what it wants to keep and exit, now or after more calls. Only
     /// one that says it can finish (`Component.finishes`) hears this.
     fn finish(&mut self) {}
@@ -139,8 +151,21 @@ pub trait Serve {
         false
     }
 
-    /// A reply object for the calls to come, after an answer was postponed
-    /// (`Request::postpone`), which keeps the last one.
+    /// The client with the channel that `Request::client` told by `badge` is gone.
+    fn client_ended(&mut self, _badge: u64) {}
+
+    /// Whether there are answers to calls that wait (`Request::wait`), as far as the server
+    /// knows: their clients may have no room for them yet.
+    fn has_answers(&self) -> bool {
+        false
+    }
+
+    /// Answer calls that wait, as many as there are answers for. Asked only when there are
+    /// some, and again as long as there are.
+    fn answer_waiting(&mut self, _answers: &mut Answers<'_, '_, '_>) {}
+
+    /// A reply object for the calls to come, after the answer to one by the kernel was
+    /// postponed, which keeps the last one.
     fn next_reply(&mut self) -> usize {
         unreachable!("a server that postpones answers has more reply objects")
     }
@@ -216,11 +241,25 @@ impl Listener {
         let mut waiting: Option<ToReply> = None;
         let mut reply_object = self.reply;
         loop {
+            if serve.has_answers() {
+                // They are written over the last one.
+                if let Some(reply) = waiting.take() {
+                    self.reply(reply, reply_object, answer);
+                }
+                serve.answer_waiting(&mut Answers {
+                    listener: self,
+                    clients: channels.clients(),
+                    memory: answer,
+                });
+            }
+
             let len = answer.size();
             let mut is_idle = true;
             for client in channels.clients().iter_mut().flatten() {
                 is_idle &= client.channel.prepare_to_sleep(len);
             }
+            let has_own = !serve.sleeps();
+            is_idle &= !has_own;
             let received = match (is_idle, waiting.take()) {
                 (true, Some(reply)) => {
                     self.reply_and_receive(reply, reply_object, answer, &mut words)
@@ -238,6 +277,13 @@ impl Listener {
             };
             for client in channels.clients().iter_mut().flatten() {
                 client.channel.woke();
+            }
+            serve.woke(match &received {
+                Ok(message) if message.source == recv_source::NOTIFICATION => message.badge,
+                _ => 0,
+            });
+            if has_own {
+                serve.signalled();
             }
 
             let message = match received {
@@ -306,7 +352,9 @@ impl Listener {
         if served == Served::Ended
             && let Some(client) = channels.clients()[place].take()
         {
+            let badge = client.badge;
             channels.ended(place, client);
+            serve.client_ended(badge);
         }
         served
     }
@@ -334,6 +382,7 @@ impl Listener {
             words: as_words(body),
             received: message.capabilities,
             object: client.object,
+            channel: Some(client.badge),
         });
         if let Some(incoming) = &incoming
             && let Some(number) = released(incoming.words)
@@ -351,7 +400,10 @@ impl Listener {
             serve,
         );
 
-        let sent = self.send(client, answer, answered);
+        let sent = match answered.is_postponed {
+            true => Ok(()),
+            false => self.send(client, answer, answered),
+        };
         // Only now, since the answer may give what arrived with the call.
         client.channel.delete_capabilities();
         match sent {
@@ -362,7 +414,7 @@ impl Listener {
 
     /// Put `answered`, which is in `answer`, into a client's ring. There is room,
     /// so this doesn't wait.
-    fn send(
+    pub(crate) fn send(
         &self,
         client: &mut ClientChannel<'_>,
         answer: &Memory<'_>,
@@ -429,6 +481,7 @@ impl Listener {
                     words: call.words,
                     received: call.arrived.received(),
                     object: client.as_ref().map_or(Some(call.badge), |c| c.object),
+                    channel: client.as_ref().map(|client| client.badge),
                 };
                 let incoming = (other == label::MESSAGE).then_some(incoming);
 
@@ -476,6 +529,7 @@ impl Listener {
         let endpoint = self.endpoint;
         let hosting = Hosting::new(endpoint, self.space, self.outgoing, objects.as_deref());
         let object = incoming.as_ref().and_then(|incoming| incoming.object);
+        let channel = incoming.as_ref().and_then(|incoming| incoming.channel);
         let request = incoming.map(|incoming| Request::read(incoming.words, incoming.received));
 
         let readable = request.as_ref().and_then(Option::as_ref);
@@ -515,6 +569,7 @@ impl Listener {
             return answer.exception(&Exception::failed("not an object of the connection's"));
         };
         request.badge = badge;
+        request.channel = channel;
         if let Asked::ByKernel(reply) = asked {
             request.reply = Some(reply);
         }
@@ -576,7 +631,7 @@ impl Listener {
 
     /// Delete the capabilities an answer should have moved and couldn't: the
     /// client had no room for them.
-    fn delete_moved(&self, answer: &Memory<'_>) {
+    pub(crate) fn delete_moved(&self, answer: &Memory<'_>) {
         let gives = answer.gives.as_slice().iter();
         for give in gives.filter(|give| give.moved) {
             let _ = SlotRef::new(self.space, give.cptr).delete();
@@ -586,14 +641,14 @@ impl Listener {
 
 /// Where the answer being given is: its message, and the capabilities to send
 /// with it. The next one is written over it.
-struct Memory<'a> {
-    words: &'a mut [u64],
-    gives: Gives,
+pub(crate) struct Memory<'a> {
+    pub words: &'a mut [u64],
+    pub gives: Gives,
 }
 
 impl Memory<'_> {
     /// The longest answer, in bytes.
-    fn size(&self) -> usize {
+    pub fn size(&self) -> usize {
         size_of_val(self.words)
     }
 }
@@ -604,6 +659,8 @@ struct Incoming<'m> {
     received: Received,
     /// The badge of the object that number 0 is, if it is one.
     object: Option<u64>,
+    /// The badge of its client's channel, if it has one.
+    channel: Option<u64>,
 }
 
 /// How a call was made, and with that where its answer goes.

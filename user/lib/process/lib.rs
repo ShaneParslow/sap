@@ -73,10 +73,15 @@ pub mod parent {
     /// on this channel, which gives access to nothing else; or its label is
     /// `NO_CHANNEL`, if the parent won't make one, or not a second one.
     ///
+    /// The process's end waits on a notification of its own, or, if word 0 is
+    /// `ON_NOTIFICATION`, on the process's (`NOTIFICATION`), like all that a server listens
+    /// to. Word 1 of the reply is the signal that says that the server is gone, there.
+    ///
     /// The process then takes its end (`TAKE_END`) and can use it. The server hears of
     /// the channel by a signal (`sap_channel::signal::OPENED`), or by a call on that
     /// capability (`sap_rpc::label::IN_RING`), whose answer says whether it took it.
     pub const OPEN_CHANNEL: usize = 0x102;
+    pub const ON_NOTIFICATION: u64 = 1;
     /// A call for the process's end of the channel it opened, whose number is
     /// word 0. The reply's label is 0, its word 0 that number, and its
     /// capabilities the end (`channel`); or its label is `NO_CHANNEL`.

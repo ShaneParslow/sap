@@ -19,8 +19,12 @@
 //! only the supervisor can free it, once neither end uses it any more: were
 //! it the client's to free, the client could take the pages from under the
 //! server, and its end would. An end is done when its process says so
-//! (`parent::CLOSE_CHANNEL`) or is gone; the other then hears of it, by the
-//! signal `HANG_UP`.
+//! (`parent::CLOSE_CHANNEL`) or is gone; the other then hears of it, by a signal.
+//!
+//! The client's end waits on a notification of the channel's, or on the component's own,
+//! which its threads may wait on for everything (`parent::ON_NOTIFICATION`). A server's
+//! always does the latter. On one that is shared, each channel has another signal to say
+//! that the other end is gone.
 //!
 //! The supervisor is a server, too, of its own interfaces, and takes channels to itself
 //! (`OwnEnds`): a component's description may be longer than a call through the kernel.
@@ -114,10 +118,11 @@ pub struct Channel {
     server: Option<String>,
     server_open: bool,
     accepted: bool,
-    /// The server's notification, and the bit of it that says that the client
-    /// is gone, different for each channel of a server.
+    /// The server's notification, and the bit of it that says that the client is gone.
     notification: usize,
     hang_up: u64,
+    /// The same for the client, if its end waits on the component's.
+    client_waits: Option<(usize, u64)>,
     /// The number of the overhead that pays for it, its client's, and the
     /// memory it is made from.
     pub payer: usize,
@@ -146,6 +151,14 @@ impl Channel {
         }
         // One it never accepted is none of its business.
         self.server_open &= self.accepted;
+    }
+
+    /// The signals it has of `notification`, one of a component's.
+    fn signals_of(&self, notification: usize) -> u64 {
+        let is_servers = self.server_open && self.notification == notification;
+        let clients = self.client_waits.filter(|_| self.client_open);
+        let is_clients = clients.filter(|(own, _)| *own == notification);
+        (if is_servers { self.hang_up } else { 0 }) | is_clients.map_or(0, |(_, hang_up)| hang_up)
     }
 
     /// The client is to let go of its end, as its process, or what that was to be, is
@@ -268,22 +281,33 @@ impl Ends for OwnEnds {
 
 /// Make a channel's objects from the untyped memory in slot `chunk`, into the
 /// `SLOTS` slots from `first`, for a server that waits on `notification` and
-/// tells its clients apart by `hang_up`.
+/// tells its clients apart by `hang_up`. `client_waits` is the same for the client, if its
+/// end waits on the component's notification.
 fn make_objects(
     chunk: usize,
     first: usize,
     notification: usize,
     hang_up: u64,
+    client_waits: Option<(usize, u64)>,
 ) -> Result<(), sap_rt::sys::Error> {
     let make = |object_type, size_bits, place, count| {
         untyped::retype(chunk, object_type, size_bits, slot(first + place), count)
     };
     make(object::FRAME_4K, 0, FRAMES, PAGES)?;
     make(object::CNODE, SLOT_BITS, TO_CLIENT, 2)?;
-    make(object::NOTIFICATION, 0, NOTIFICATION, 1)?;
 
     let clients = slot(first + NOTIFICATION);
-    slot(first + CLIENT_HANG_UP).mint_from(clients, rights::WRITE, signal::HANG_UP)?;
+    let client_hang_up = match client_waits {
+        Some((own, hang_up)) => {
+            clients.copy_from(slot(own), READ_WRITE)?;
+            hang_up
+        }
+        None => {
+            make(object::NOTIFICATION, 0, NOTIFICATION, 1)?;
+            signal::HANG_UP
+        }
+    };
+    slot(first + CLIENT_HANG_UP).mint_from(clients, rights::WRITE, client_hang_up)?;
     slot(first + SERVER_HANG_UP).mint_from(slot(notification), rights::WRITE, hang_up)
 }
 
@@ -303,8 +327,9 @@ fn refused() -> Reply {
 impl Supervisor {
     /// Answer instance `index`'s `parent::OPEN_CHANNEL`, which came with
     /// `caps` capabilities: a channel to the server that the first of them
-    /// calls, if it takes any and has none with this client yet.
-    pub fn open_channel(&mut self, index: usize, caps: usize) -> Reply {
+    /// calls, if it takes any and has none with this client yet. `waits_on` says which
+    /// notification the client's end is to wait on.
+    pub fn open_channel(&mut self, index: usize, waits_on: u64, caps: usize) -> Reply {
         let Instance { name, load, .. } = self.instance(index);
         let (asker, load) = (name.clone(), *load);
         if caps != 1 || make_room(RECORD + (1 << RECORDS_BITS)).is_err() {
@@ -322,18 +347,29 @@ impl Supervisor {
             return refused();
         }
 
+        let own = match waits_on {
+            parent::ON_NOTIFICATION => match self.notification_of(index) {
+                Ok(own) => Some(own),
+                Err(_) => return refused(),
+            },
+            _ => None,
+        };
+
         let (endpoint, notification) = (called.endpoint, called.notification);
-        let Some(channel) = self.new_channel(asker, load, called) else {
+        let Some(channel) = self.new_channel(asker, load, called, own) else {
             return refused();
         };
         let (id, badge) = (channel.id, channel.badge());
+        let hang_up = channel
+            .client_waits
+            .map_or(signal::HANG_UP, |(_, hang_up)| hang_up);
         self.channels.push(channel);
         match new_badged(endpoint, CLIENT_RIGHTS, badge) {
             Ok(server) => {
                 // If it can't, the server hears of the channel by a call.
                 let _ = signal_opened(notification);
                 Reply {
-                    words: vec![id],
+                    words: vec![id, hang_up],
                     gives: vec![Give::moved(server)],
                     ..Reply::label(0)
                 }
@@ -390,30 +426,37 @@ impl Supervisor {
         }
     }
 
+    /// A signal of `notification`, one of a component's, that means nothing else: none if
+    /// there is none left.
+    fn unused_signal(&self, notification: usize) -> Option<u64> {
+        let others = signal::DOORBELL | signal::OWN | signal::FINISH | signal::OPENED;
+        let channels = self.channels.iter();
+        let used = channels.fold(others, |used, channel| {
+            used | channel.signals_of(notification)
+        });
+        1u64.checked_shl(used.trailing_ones())
+    }
+
     /// A channel from component `client`, or from the loader for its `load`, to the server
     /// `called`; none if the client has as many as it may, or memory or slots are missing.
+    /// The client's end waits on `own`, the component's notification, if that is given.
     fn new_channel(
         &mut self,
         client: String,
         load: Option<u64>,
         called: Called,
+        own: Option<usize>,
     ) -> Option<Channel> {
         let Called {
             server,
             notification,
             ..
         } = called;
-        // Of the server's channels, those it may still hear about; and what else
-        // signals mean.
-        let used = self.channels.iter().fold(
-            signal::DOORBELL | signal::OWN | signal::FINISH | signal::OPENED,
-            |used, channel| {
-                let is_its = channel.server == server && channel.server_open;
-                used | if is_its { channel.hang_up } else { 0 }
-            },
-        );
-        // None if the server's notification has no bit left.
-        let hang_up = 1u64.checked_shl(used.trailing_ones())?;
+        let hang_up = self.unused_signal(notification)?;
+        let client_waits = match own {
+            Some(own) => Some((own, self.unused_signal(own)?)),
+            None => None,
+        };
 
         let overhead = self.overhead(&client).ok()?;
         let (payer, account) = (overhead.id, overhead.account);
@@ -433,6 +476,7 @@ impl Supervisor {
             accepted: false,
             notification,
             hang_up,
+            client_waits,
             payer,
             chunk,
             records: None,
@@ -442,7 +486,13 @@ impl Supervisor {
         if is_own {
             channel.records = Chunk::new(account, RECORDS_BITS);
         }
-        let made = make_objects(channel.chunk.slot, first, notification, hang_up);
+        let made = make_objects(
+            channel.chunk.slot,
+            first,
+            notification,
+            hang_up,
+            client_waits,
+        );
         if made.is_err() || (is_own && channel.records.is_none()) {
             channel.free(account);
             return None;

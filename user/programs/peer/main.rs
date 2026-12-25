@@ -5,6 +5,7 @@
 //! - `echoWords`, `serveEcho`, `misbehave`, `sumBytes`, `echoMessages`,
 //!   `exchange`, `answerThenCrash`: the other end of a channel (`channels`);
 //! - `serveCalls`, `serveOpened`: a server of `Calls` (`calls`);
+//! - `serveGate`, `relayGate`: servers of `Gate`, which answers calls later (`gates`);
 //! - `openAndCrash`: a client that faults with calls on their way;
 //! - `exit` and `crash`: exit with a code, or fault, for checking how a
 //!   process manager hears of either;
@@ -21,6 +22,8 @@
 // Pointers come from `sap_sys::address::mapped`, never from integer casts.
 #![deny(implicit_provenance_casts, integer_to_ptr_transmutes)]
 
+extern crate alloc;
+
 /// Generated from the component schemas of `peer`
 /// (`user/programs/<name>/<name>.capnp`).
 mod components {
@@ -32,6 +35,7 @@ mod components {
 
 mod calls;
 mod channels;
+mod gates;
 mod others;
 
 use capnp::message::{Builder, Reader, ReaderOptions, SegmentArray, SingleSegmentAllocator};
@@ -124,6 +128,8 @@ fn read<'a>(
         | Mode::OpenAndStay(())
         | Mode::CallWhenAsked(())
         | Mode::CrashWhenAsked(())
+        | Mode::ServeGate(())
+        | Mode::RelayGate(())
         | Mode::StartAndExit(_)
         | Mode::StartAndFail(_) => Peer {
             endpoint: import(bootstrap.get_endpoint())?,
@@ -204,6 +210,8 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
             let remote = startup::import(startup, bootstrap.get_remote());
             others::serve(peer, startup, remote.expect("peer: the remote object"))
         }
+        Mode::ServeGate(()) => gates::serve(peer, startup),
+        Mode::RelayGate(()) => gates::relay(peer, startup),
     }
     loop {
         let _ = tcb::suspend(process_slot::TCB);

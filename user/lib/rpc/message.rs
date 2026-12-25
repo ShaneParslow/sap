@@ -19,6 +19,7 @@ use crate::Error;
 use crate::capabilities::{Arrived, Capabilities, Field, Gives, Host, word_of};
 use crate::direct::label;
 use crate::objects::Hosting;
+use crate::waiting::Waiting;
 
 /// Words a call takes besides its params.
 pub const CALL_WORDS: usize = 13;
@@ -148,6 +149,8 @@ pub struct Request<'m> {
     pub(crate) host: Option<Host<'m>>,
     /// The reply object that the kernel answers it with, if it came that way.
     pub(crate) reply: Option<usize>,
+    /// The badge of its client's channel, if it has one.
+    pub(crate) channel: Option<u64>,
     question: u32,
     words: &'m [u64],
     reader: Reader<Words<'m>>,
@@ -175,6 +178,7 @@ impl<'m> Request<'m> {
             target,
             host: None,
             reply: None,
+            channel: None,
             question: call.get_question_id(),
             words,
             reader,
@@ -187,10 +191,24 @@ impl<'m> Request<'m> {
         self.words.len()
     }
 
-    /// What answers the call later. The server then ends this one with
-    /// `Answer::postponed`. None if the caller didn't wait for its answer
-    /// (`Start`), and the call has to be answered now.
-    /// TODO: those too, once somebody starts a call that takes long.
+    /// The badge of its client's channel, if it has one. No other client ever has that one,
+    /// so a server can keep by it what goes with the client (`Serve::client_ended`).
+    pub fn client(&self) -> Option<u64> {
+        self.channel
+    }
+
+    /// What answers the call later, when its listener asks for answers
+    /// (`crate::waiting`). The server then ends this one with `Answer::postponed`.
+    pub fn wait(&self) -> Waiting {
+        Waiting {
+            reply: self.reply,
+            channel: self.channel,
+            question: self.question,
+        }
+    }
+
+    /// The same for a call by the kernel, which can be answered at any time. None for one
+    /// on a channel.
     pub fn postpone(&self) -> Option<Postponed> {
         Some(Postponed {
             reply: self.reply?,
@@ -285,7 +303,7 @@ impl Answered {
     }
 }
 
-/// A call to be answered later, whose caller waits.
+/// A call by the kernel to be answered later, whose caller waits.
 pub struct Postponed {
     reply: usize,
     question: u32,
@@ -389,7 +407,13 @@ impl<'m> Answer<'m> {
         }
     }
 
-    /// There is no answer yet: the server gives it later (`Request::postpone`).
+    /// How many words the results may take, as `Request::room`.
+    pub fn room(&self) -> usize {
+        self.words.len() - RETURN_WORDS
+    }
+
+    /// There is no answer yet: the server gives it later (`Request::wait`,
+    /// `Request::postpone`).
     pub fn postponed(self) -> Answered {
         Answered {
             is_postponed: true,

@@ -82,7 +82,7 @@ use addresses::check_addresses;
 use attacks::check_attacks;
 use capnp::message::{Reader, ReaderOptions, SegmentArray};
 use channels::{
-    check_calls, check_capabilities, check_capnp, check_echo_service, check_hostile,
+    check_calls, check_capabilities, check_capnp, check_echo_service, check_hostile, check_later,
     check_many_clients, check_messages, check_opened, check_supervisor_channel, check_word_echo,
     measure_calls, measure_methods, measure_transfer,
 };
@@ -287,6 +287,7 @@ fn check_runtime(info: &Env) {
 
     check_instances(info);
     check_opened(info);
+    check_later(info);
     check_many_clients(info);
     check_supervisor_channel(info);
     check_compose(info);

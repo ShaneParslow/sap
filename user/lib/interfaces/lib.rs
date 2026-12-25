@@ -168,6 +168,11 @@ pub mod echo_capnp {
 }
 
 #[allow(clippy::all)]
+pub mod gate_capnp {
+    include!(concat!(env!("OUT_DIR"), "/test/gate_capnp.rs"));
+}
+
+#[allow(clippy::all)]
 pub mod restartable_capnp {
     include!(concat!(env!("OUT_DIR"), "/test/restartable_capnp.rs"));
 }

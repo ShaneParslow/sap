@@ -72,8 +72,8 @@ impl Stash<'_> {
 #[must_use = "a call stays open until it is waited for"]
 #[derive(Debug)]
 pub struct Question<R> {
-    number: u32,
-    results: PhantomData<R>,
+    pub(crate) number: u32,
+    pub(crate) results: PhantomData<R>,
 }
 
 /// An object of the server's that this end of a connection may use, by its
