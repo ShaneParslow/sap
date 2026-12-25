@@ -172,8 +172,9 @@ struct Env {
 
 /// The chunks of untyped memory the checks use, by size, from the account:
 /// each check takes the first that is large enough. The runtime takes
-/// chunks of its own.
-const CHUNKS: [u8; 3] = [16, 18, 20];
+/// chunks of its own. In the largest there is room for two processes with the program
+/// `peer` at once, of up to half a MiB each on 32-bit Arm.
+const CHUNKS: [u8; 3] = [16, 18, 21];
 
 /// Read the bootstrap message into an `Env`, and take the chunks.
 fn env(startup: &'static Startup) -> Result<Env, capnp::Error> {

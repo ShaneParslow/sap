@@ -113,7 +113,7 @@ pub fn peer_bootstrap(mode: Mode, data_pages: usize) -> ([u8; 256], usize) {
 /// faults and is reported here.
 pub fn check_process(info: &Env) {
     let base = info.empty.start + 300;
-    let parent_untyped = untyped_at_least(info, 20);
+    let parent_untyped = untyped_at_least(info, 21);
     let (ep, reply, badged) = (base, base + 1, base + 2);
     expect(
         "retype endpoint",

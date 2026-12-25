@@ -300,7 +300,7 @@ fn channel_resources(info: &Env) -> Resources {
         vspace: process_slot::VSPACE,
         asid_pool: info.asid_pool,
         authority: process_slot::TCB,
-        untyped: untyped_at_least(info, 20),
+        untyped: untyped_at_least(info, 21),
         scratch: scratch.start(),
         user_end: info.user_end,
         timer_hz: info.timer_hz,
