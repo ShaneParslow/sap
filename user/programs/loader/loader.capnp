@@ -12,14 +12,14 @@ struct LoaderBootstrap $Component.program("loader") {
   # The authority to give address spaces their identifiers.
   asidPool @2 :UInt32 $Component.held("asidPool");
   # The programs it can start.
-  # TODO: read them from the store, by hash, all but those that takes.
+  # TODO: only what the store needs to run, and the rest in there.
   programs @3 :List(Program);
 }
 
 struct Program {
   # Its crate's name, for people.
   name @0 :Text;
-  # The BLAKE3 hash of its image, which names it.
+  # The BLAKE3 hash of its image, which names it here.
   hash @1 :Data;
   # Its executable: a static, position-independent ELF.
   image @2 :Data;

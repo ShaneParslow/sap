@@ -1,47 +1,135 @@
-//! The programs the resolver may run: each a hash and a manifest, what the
-//! program declares about itself (`interfaces/system/component.capnp`). The
-//! list came with the resolver's bootstrap, from its supervisor, so an entry
-//! that can't be read is a mistake in the build, and panics.
+//! The programs a request can be met with, each a manifest: what the program declares about
+//! itself (`interfaces/system/component.capnp`). Those that a call brings
+//! (`CatalogEntry` in `interfaces/system/resolver.capnp`) go before those that came with
+//! the boot image, which are in the resolver's bootstrap message.
+//!
+//! A call's are whatever the caller says, so nothing in them is relied on: what can't be
+//! read makes the request fail.
 
-use sap_interfaces::component_capnp::manifest;
+use alloc::vec::Vec;
+
+use sap_interfaces::component_capnp::{import, manifest};
 use sap_interfaces::resolver_capnp::catalog_entry;
+use sap_process::parent;
+use sap_rt::channels::MAX_CALL;
 
 use crate::{Refused, refused, text};
 
-/// What `program` declares: its imports, exports, limits and bootstrap
-/// struct.
-pub fn manifest_of<'a>(program: catalog_entry::Reader<'a>) -> manifest::Reader<'a> {
-    program
-        .get_manifest()
-        .expect("resolver: a program without a manifest")
+/// A program that can be planned.
+#[derive(Clone, Copy)]
+pub struct Program<'a> {
+    pub name: &'a str,
+    /// What it declares: its imports, exports, limits and bootstrap struct.
+    pub manifest: manifest::Reader<'a>,
+    /// Its image, by index among the capabilities passed for the composition; none if it
+    /// came with the boot image.
+    pub image: Option<u32>,
 }
 
-/// The name of `program`, its crate's.
-pub fn name_of<'a>(program: catalog_entry::Reader<'a>) -> &'a str {
-    text(manifest_of(program).get_name()).expect("resolver: a program without a name")
+impl<'a> Program<'a> {
+    /// None if `manifest` can't be read, or not be described to the supervisor: with names
+    /// longer than a request's, or more than fits a call.
+    fn new(manifest: capnp::Result<manifest::Reader<'a>>, image: Option<u32>) -> Option<Self> {
+        let manifest = manifest.ok()?;
+        let words = manifest.total_size().ok()?.word_count;
+        let is_name = |name: &str| name.len() <= parent::MAX_NAME;
+
+        let mut exports = manifest.get_exports().ok()?.iter();
+        let mut imports = manifest.get_imports().ok()?.iter();
+        let is_described = words <= MAX_CALL as u64
+            && exports.all(|export| text(export.get_name()).is_some_and(is_name))
+            && imports.all(|import| match import.which() {
+                Ok(import::Held(name)) => text(name).is_some_and(is_name),
+                import => import.is_ok(),
+            });
+
+        let name = text(manifest.get_name()).filter(|name| is_name(name))?;
+        is_described.then_some(Program {
+            name,
+            manifest,
+            image,
+        })
+    }
+
+    /// The names of its exports that serve `interface`.
+    pub fn exports_serving(self, interface: u64) -> impl Iterator<Item = &'a str> {
+        let exports = self.manifest.get_exports().ok().into_iter().flatten();
+        exports
+            .filter(move |export| export.get_interface() == interface)
+            .filter_map(|export| text(export.get_name()))
+    }
 }
 
-/// The program of `programs` named `name`.
-pub fn find<'a>(
-    programs: &[catalog_entry::Reader<'a>],
-    name: &str,
-) -> Result<catalog_entry::Reader<'a>, Refused> {
-    programs
-        .iter()
-        .copied()
-        .find(|&program| name_of(program) == name)
-        .ok_or_else(|| refused(alloc::format!("no program {name}")))
+/// All the programs there are for one request.
+pub struct Programs<'a> {
+    /// The call's.
+    given: Vec<Program<'a>>,
+    /// Those that came with the boot image.
+    boot: Vec<Program<'a>>,
 }
 
-/// The names of the exports of `program` that serve `interface`.
-pub fn exports_serving(
-    program: catalog_entry::Reader<'_>,
-    interface: u64,
-) -> impl Iterator<Item = &str> {
-    let exports = manifest_of(program).get_exports();
-    let exports = exports.expect("resolver: a manifest without exports");
-    exports
-        .iter()
-        .filter(move |export| export.get_interface() == interface)
-        .filter_map(|export| text(export.get_name()))
+impl<'a> Programs<'a> {
+    /// Those with `manifests`, which came with the boot image. They are from the build, so
+    /// one that can't be read is a mistake there, and panics.
+    pub fn boot(manifests: capnp::struct_list::Reader<'a, manifest::Owned>) -> Self {
+        let programs = manifests
+            .iter()
+            .map(|manifest| Program::new(Ok(manifest), None).expect("resolver: a manifest"));
+        Programs {
+            given: Vec::new(),
+            boot: programs.collect(),
+        }
+    }
+
+    /// With those of `entries` before them.
+    pub fn with<'b>(
+        &'b self,
+        entries: capnp::struct_list::Reader<'b, catalog_entry::Owned>,
+    ) -> Result<Programs<'b>, Refused> {
+        let given = entries
+            .iter()
+            .map(|entry| Program::new(entry.get_manifest(), Some(entry.get_image())))
+            .collect::<Option<_>>()
+            .ok_or_else(|| refused("malformed: a manifest, or too long a one"))?;
+        Ok(Programs {
+            given,
+            boot: self.boot.clone(),
+        })
+    }
+
+    /// The first one named `name`.
+    pub fn find(&self, name: &str) -> Result<Program<'a>, Refused> {
+        let mut programs = self.given.iter().chain(&self.boot);
+        let program = programs.find(|program| program.name == name);
+        program
+            .copied()
+            .ok_or_else(|| refused(alloc::format!("no program {name}")))
+    }
+
+    /// The one program that serves `interface`, and the name of its export that does: one of
+    /// the call's, or if none of them does, one that came with the boot image and has
+    /// another name than all of them. None if there is none, or more than one.
+    pub fn serving(&self, interface: u64) -> Result<(Program<'a>, &'a str), &'static str> {
+        let is_named = |name| self.given.iter().any(|program| program.name == name);
+        let serving = |program: Program<'a>| {
+            let exports = program.exports_serving(interface);
+            exports.map(move |export| (program, export))
+        };
+        let given = self.given.iter().copied().flat_map(serving);
+        let boot = self.boot.iter().copied();
+        let boot = boot.filter(|program| !is_named(program.name));
+
+        only(given)
+            .or_else(|| only(boot.flat_map(serving)))
+            .unwrap_or(Err("nothing serves it"))
+    }
+}
+
+/// The only one of `candidates`, or an error if there are several; none if there is none.
+fn only<T>(mut candidates: impl Iterator<Item = T>) -> Option<Result<T, &'static str>> {
+    let first = candidates.next()?;
+    Some(match candidates.next() {
+        None => Ok(first),
+        Some(_) => Err("several exports of programs serve it"),
+    })
 }

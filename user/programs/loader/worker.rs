@@ -96,7 +96,7 @@ struct Run {
     capabilities: usize,
     imports: usize,
 
-    program: Hash,
+    image: Hash,
     /// Whether its image is read from a source.
     has_image: bool,
     bootstrap_size: usize,
@@ -116,7 +116,7 @@ struct Native {
 /// Why something couldn't be loaded.
 #[derive(Debug)]
 enum Failure {
-    NoSuchProgram,
+    NoSuchImage,
     UnknownFormat,
     Source(source::Error),
     /// Its account doesn't have the memory for its process.
@@ -142,7 +142,7 @@ impl Failure {
     /// What the supervisor hears of it.
     fn reason(&self) -> StartFailure {
         match self {
-            Failure::NoSuchProgram => StartFailure::NoSuchProgram,
+            Failure::NoSuchImage => StartFailure::NoSuchImage,
             Failure::UnknownFormat => StartFailure::UnknownFormat,
             Failure::Account | Failure::Source(source::Error::Account(_)) => {
                 StartFailure::TooLittleMemory
@@ -221,13 +221,16 @@ impl Worker {
 
         let capabilities = answer.capabilities();
         let name = run.get_name().ok().and_then(|name| name.to_str().ok());
-        let program = run.get_program().ok().and_then(|hash| hash.try_into().ok());
+        let image = run
+            .get_image_hash()
+            .ok()
+            .and_then(|hash| hash.try_into().ok());
         Some(Run {
             name: name.unwrap_or_default().into(),
             running: self.keep(run.running_slot(&capabilities), place::RUNNING),
             capabilities: self.keep(run.capabilities_slot(&capabilities), place::CAPABILITIES),
             imports: run.get_imports() as usize,
-            program: Hash(program.expect("loader: a program's hash")),
+            image: Hash(image.expect("loader: an image's hash")),
             has_image: run.get_has_image(),
             bootstrap_size: run.get_bootstrap_size() as usize,
             native: read_native(run),
@@ -266,7 +269,7 @@ impl Worker {
                 parent: parent_cap,
                 account,
             };
-            let read = || source::Image::read(&source, &run.program, self.images);
+            let read = || source::Image::read(&source, &run.image, self.images);
             Some(pool::while_waiting(&self.shared, read).map_err(Failure::Source)?)
         } else {
             None
@@ -274,8 +277,8 @@ impl Worker {
         let image = match &image_read {
             Some(image) => image.bytes(),
             None => {
-                let image = self.shared.programs.find(&run.program);
-                image.ok_or(Failure::NoSuchProgram)?
+                let image = self.shared.programs.find(&run.image);
+                image.ok_or(Failure::NoSuchImage)?
             }
         };
         let bootstrap = read_bootstrap(run)?;
@@ -332,7 +335,7 @@ fn report(run: &Run, failure: &Failure) {
     if !results.get_was_stopped() {
         println!(
             "loader: {} ({}) couldn't be loaded: {failure:?}",
-            run.name, run.program
+            run.name, run.image
         );
     }
 }

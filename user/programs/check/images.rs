@@ -9,6 +9,7 @@ use sap_interfaces::supervisor_capnp::OnEnd;
 use sap_rt::{account, println, slots, sys};
 
 use crate::Env;
+use crate::catalogs::check_catalogs;
 use crate::channels::wait_until_used;
 use crate::processes::{Component, Ended, Mode, PEER, To, count, crash, peer_bootstrap};
 use crate::processes::{start, stop, wait};
@@ -17,7 +18,7 @@ use crate::store::Client;
 /// Where the image comes from in all of these: the first capability passed.
 const SOURCE: Option<To> = Some(To::Passed(0));
 
-/// A program in the store that the loader doesn't have.
+/// An image in the store that the loader doesn't have.
 struct Stored {
     blob: usize,
     hash: [u8; 32],
@@ -45,7 +46,7 @@ pub fn check_images(info: &Env) {
         ..Component::new("stored", &stored.hash, &bootstrap[..len])
     };
     let from_boot = Component {
-        program: &info.peer_hash,
+        image_hash: &info.peer_hash,
         image: None,
         ..exits
     };
@@ -61,7 +62,7 @@ pub fn check_images(info: &Env) {
         image: None,
         ..exits
     };
-    let without = StartFailure::NoSuchProgram;
+    let without = StartFailure::NoSuchImage;
     assert_eq!(ended(info, &unknown, &[]), Ended::NotStarted(without));
     wait_until_used(info, before);
 
@@ -71,6 +72,7 @@ pub fn check_images(info: &Env) {
     wait_until_used(info, before);
     check_stops(info, &stored);
     wait_until_used(info, before);
+    check_catalogs(info, stored.blob, &stored.hash);
 
     client.end(&control).expect("end");
     println!(
@@ -99,7 +101,7 @@ fn check_bad_sources(
 ) {
     let bad = Ended::NotStarted(StartFailure::BadSource);
     let other = Component {
-        program: &info.peer_hash,
+        image_hash: &info.peer_hash,
         ..*exits
     };
     let given = ended(info, &other, &[stored.blob]);
@@ -114,7 +116,7 @@ fn check_bad_sources(
     let empty = client.make_blob(storage, &[]);
     let hash = blake3::hash(&[]);
     let nothing = Component {
-        program: hash.as_bytes(),
+        image_hash: hash.as_bytes(),
         ..*exits
     };
     let given = ended(info, &nothing, &[empty.number()]);
@@ -156,12 +158,12 @@ fn check_silent_sources(info: &Env, stored: &Stored, exits: &Component) {
         handle
     });
 
-    for (program, image, passed) in [
+    for (image_hash, image, passed) in [
         (&info.peer_hash, None, &[][..]),
         (&stored.hash, SOURCE, &[stored.blob]),
     ] {
         let runs = Component {
-            program,
+            image_hash,
             image,
             ..*exits
         };

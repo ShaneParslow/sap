@@ -47,9 +47,9 @@ annotation argument(field) :Text;
 annotation optional(field) :Void;
 const noImport :UInt32 = 0xffffffff;
 
-# On a `Data` field, a setting: the hash of the program with this name,
+# On a `Data` field, a setting: the hash of the image of the program with this name,
 # which the resolver fills in from the programs it knows.
-annotation programHash(field) :Text;
+annotation imageHash(field) :Text;
 
 # Something a component serves.
 struct Export {
@@ -88,7 +88,9 @@ struct DeclaredExport {
   interface @1 :Text;
 }
 
-# What the build makes of a program's declarations.
+# What the build makes of a program's declarations. It says which image is the program's,
+# so it is all there is to know about a program, whoever has the image: a program's hash
+# is the BLAKE3 hash of its manifest, as a canonical message.
 struct Manifest {
   # The program, by crate name.
   name @0 :Text;
@@ -100,8 +102,8 @@ struct Manifest {
   # Its exports, each interface by type id.
   exports @4 :List(Export);
   limits @5 :Limits;
-  # `Data` fields to fill with a program's hash.
-  programHashes @6 :List(HashField);
+  # `Data` fields to fill with the hash of a program's image.
+  imageHashes @6 :List(HashField);
   # Whether its clients may open channels to it.
   takesChannels @7 :Bool;
   # The format of its image, by the type id of a struct, which `parameters` is. Only what
@@ -111,6 +113,8 @@ struct Manifest {
   parameters @9 :AnyPointer;
   # Whether it ends by itself when it is asked to.
   finishes @10 :Bool;
+  # The BLAKE3 hash of its image.
+  imageHash @11 :Data;
 }
 
 struct HashField {

@@ -8,7 +8,8 @@ using Supervisor = import "supervisor.capnp";
 using Component = import "component.capnp";
 
 interface Resolver {
-  # Plan what `request` wants and add it all to `compositions`, unstarted:
+  # Plan what `request` wants, from `programs` and those that came with the machine's boot
+  # image, and add it all to `compositions`, unstarted:
   # whoever holds `compositions` enacts it. The resolver keeps nothing of
   # the call: its authority is the capability passed, and the request's
   # grants mean nothing to a composition that isn't the supervisor's own.
@@ -17,7 +18,12 @@ interface Resolver {
   # program's struct, an argument is left out, nothing or more than one thing serves
   # an import, or the composition refuses a component: nothing after that one was
   # added. The exception says which.
-  resolve @0 (request :Request, compositions :Supervisor.Compositions) -> ();
+  #
+  # Of two programs with the same name, or that serve the same interface, one of
+  # `programs` goes before one that came with the boot image. Whoever calls answers for
+  # what the manifests say: the resolver doesn't know where they are from.
+  resolve @0 (request :Request, compositions :Supervisor.Compositions,
+              programs :List(CatalogEntry)) -> ();
 }
 
 # What to run: the components named here, and whatever serves what they
@@ -76,8 +82,10 @@ struct Grant {
   held @1 :Text;
 }
 
-# A program the resolver may run: its image's BLAKE3 hash and its manifest.
+# A program that didn't come with the boot image. Several of them are a catalog.
 struct CatalogEntry {
-  hash @0 :Data;
-  manifest @1 :Component.Manifest;
+  manifest @0 :Component.Manifest;
+  # Its image, a `Blob` (`blob.capnp`): the capability with this index among those passed
+  # for the composition, as in `Binding`.
+  image @1 :UInt32;
 }

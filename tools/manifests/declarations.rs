@@ -189,7 +189,7 @@ fn write_exports(
 }
 
 /// Write what the fields of `structure` declare into `manifest`: its imports,
-/// in field order, and the settings that are a program's hash.
+/// in field order, and the settings that are the hash of a program's image.
 fn write_fields(
     schemas: &Schemas,
     display: &str,
@@ -213,9 +213,9 @@ fn write_fields(
             if annotation == "optional" {
                 continue;
             }
-            if annotation == "programHash" {
+            if annotation == "imageHash" {
                 let is_data = matches!(kind, type_::Data(()));
-                assert!(is_data, "{display}.{name}: a program hash is Data");
+                assert!(is_data, "{display}.{name}: an image's hash is Data");
                 hashes.push((slot.get_offset(), text(value)));
             } else {
                 let is_index = matches!(kind, type_::Uint32(()));
@@ -251,7 +251,7 @@ fn write_fields(
         }
     }
 
-    let mut list = manifest.init_program_hashes(hashes.len() as u32);
+    let mut list = manifest.init_image_hashes(hashes.len() as u32);
     for (i, (pointer, program)) in hashes.iter().enumerate() {
         let mut out = list.reborrow().get(i as u32);
         out.set_pointer(*pointer as u16);

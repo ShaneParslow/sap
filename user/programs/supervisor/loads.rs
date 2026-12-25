@@ -223,7 +223,7 @@ impl Supervisor {
 
         let index = self.loading(number).ok_or(StartError::BadComponent)?;
         self.instance(index).component.read(|component| {
-            run.set_program(component.get_program()?);
+            run.set_image_hash(component.get_image_hash()?);
             run.set_bootstrap_size(component.get_bootstrap()?.len() as u32);
 
             let limits = component.get_limits()?;

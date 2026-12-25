@@ -24,7 +24,7 @@ struct DevicesBootstrap $Component.program("devices")
   supervisor @2 :UInt32 $Component.held("supervisor");
   log @3 :UInt32 $Component.interface("system/log.capnp:Log");
   # The driver of virtio block devices.
-  virtioBlock @4 :Data $Component.programHash("virtio-block");
+  virtioBlock @4 :Data $Component.imageHash("virtio-block");
   # And of virtio serial ports.
-  virtioSerial @5 :Data $Component.programHash("virtio-serial");
+  virtioSerial @5 :Data $Component.imageHash("virtio-serial");
 }

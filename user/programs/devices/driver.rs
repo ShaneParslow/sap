@@ -38,8 +38,8 @@ pub struct Driver<'a> {
     /// The kind (`sap_virtio::device`), and what it is called.
     pub kind: u32,
     pub name: &'static str,
-    /// The program's hash.
-    program: &'a [u8],
+    /// The hash of its image.
+    image_hash: &'a [u8],
     pages: usize,
     /// The id of the interface it serves the device with, and whether on channels too.
     interface: u64,
@@ -48,12 +48,12 @@ pub struct Driver<'a> {
     bootstrap: Vec<u8>,
 }
 
-/// The driver of virtio block devices, whose hash is `program`.
-pub fn block(program: &[u8]) -> Driver<'_> {
+/// The driver of virtio block devices, whose image has `image_hash`.
+pub fn block(image_hash: &[u8]) -> Driver<'_> {
     Driver {
         kind: device::BLOCK,
         name: "disk",
-        program,
+        image_hash,
         pages: 2,
         interface: block_capnp::block_device::TYPE_ID,
         takes_channels: true,
@@ -68,12 +68,12 @@ pub fn block(program: &[u8]) -> Driver<'_> {
     }
 }
 
-/// The driver of virtio serial ports, whose hash is `program`.
-pub fn serial(program: &[u8]) -> Driver<'_> {
+/// The driver of virtio serial ports, whose image has `image_hash`.
+pub fn serial(image_hash: &[u8]) -> Driver<'_> {
     Driver {
         kind: device::CONSOLE,
         name: "serial",
-        program,
+        image_hash,
         pages: 4,
         interface: serial_capnp::serial_port::TYPE_ID,
         takes_channels: false,
@@ -172,7 +172,7 @@ impl Driver<'_> {
     /// Write into `component` this driver for device `number` of its kind.
     fn describe(&self, mut component: component::Builder, number: usize) {
         component.set_name(format!("{}{number}", self.name));
-        component.set_program(self.program);
+        component.set_image_hash(self.image_hash);
         component.set_on_end(OnEnd::Restart);
         component.set_takes_channels(self.takes_channels);
         set_limits(component.reborrow().init_limits());

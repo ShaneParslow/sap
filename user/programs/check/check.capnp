@@ -20,13 +20,13 @@ struct CheckBootstrap $Component.program("check")
   # The Supervisor interface, and the hash of `peer`, for starting it
   # through the interface.
   supervisor @1 :UInt32 $Component.held("supervisor");
-  peerHash @2 :Data $Component.programHash("peer");
+  peerHash @2 :Data $Component.imageHash("peer");
   # The log, which the checks' output goes to.
   log @3 :UInt32 $Component.interface("system/log.capnp:Log");
   # A service its supervisor restarts when it fails.
   restartable @4 :UInt32 $Component.interface("test/restartable.capnp:Restartable");
   # The hash of `counter`, for composing with it.
-  counterHash @5 :Data $Component.programHash("counter");
+  counterHash @5 :Data $Component.imageHash("counter");
   # The resolver, to fill compositions.
   resolver @6 :UInt32 $Component.interface("system/resolver.capnp:Resolver");
   # A server that keeps the channels opened to it (`peer`'s `keepChannels`),
@@ -35,14 +35,14 @@ struct CheckBootstrap $Component.program("check")
   # What the machine's memory is used for (`MemoryStatus`).
   memoryStatus @8 :UInt32 $Component.held("memoryStatus");
   # The hash of `store`, for stores of its own.
-  storeHash @9 :Data $Component.programHash("store");
+  storeHash @9 :Data $Component.imageHash("store");
   # The hash of `launcher`, to start it with a state of check's.
-  launcherHash @10 :Data $Component.programHash("launcher");
+  launcherHash @10 :Data $Component.imageHash("launcher");
   # The machine's devices, for a device manager that check starts and stops, and
   # its hash and that of the driver it starts.
   machine @11 :UInt32 $Component.held("machine");
-  devicesHash @12 :Data $Component.programHash("devices");
-  virtioBlockHash @13 :Data $Component.programHash("virtio-block");
+  devicesHash @12 :Data $Component.imageHash("devices");
+  virtioBlockHash @13 :Data $Component.imageHash("virtio-block");
   # Which of the checks to run.
   part @14 :Part;
 }

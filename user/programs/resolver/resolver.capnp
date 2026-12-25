@@ -15,7 +15,7 @@ struct ResolverBootstrap $Component.program("resolver")
     $Component.takesChannels
     $Component.defaultLimits((memory = (reservation = 4194304, limit = 4194304), priority = 255))
     $Native.parameters((processBits = 21)) {
-  programs @0 :List(Resolver.CatalogEntry);
+  programs @0 :List(Component.Manifest);
   request @1 :Resolver.Request;
   # Its capability to add components to its supervisor's own composition.
   compositions @2 :UInt32 $Component.held("compositions");

@@ -34,9 +34,9 @@ struct Component {
   name @0 :Text;
   # The BLAKE3 hash of the program's image, and where that is read from each time the
   # component starts: a `Blob` (`blob.capnp`), whose server takes channels. Nothing else
-  # than what has the hash is started, so it needn't be trusted. Without one, the program
+  # than what has the hash is started, so it needn't be trusted. Without one, the image
   # is one of those that came with the machine's boot image.
-  program @1 :Data;
+  imageHash @1 :Data;
   image @11 :Route;
   # The program's bootstrap message: a single-segment Cap'n Proto message
   # whose root is its imports struct, naming imports by index in `imports`.

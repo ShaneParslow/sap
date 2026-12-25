@@ -21,7 +21,6 @@ use sap_rt::channels::{MAX_CALL, Room};
 use sap_rt::endpoint::{self, Give};
 use sap_rt::slots;
 
-use crate::catalog::manifest_of;
 use crate::plan::{Planned, Route};
 use crate::{Refused, refused};
 
@@ -164,19 +163,20 @@ impl Composition<'_> {
     }
 }
 
-/// More words than the description of `planned` with `bootstrap` can take.
+/// More words than the description of `planned` with `bootstrap` can take: no names in it
+/// are longer than `MAX_NAME` (`catalog`, `plan`).
 fn most_words(planned: &Planned, bootstrap: &[u8]) -> usize {
-    /// What there is one of, and for each export and route, its struct and those it
-    /// points to.
+    /// What there is one of, and for each route, its struct and those it points to.
     const FIXED: usize = 64;
     const EACH: usize = 8;
     /// A name, with the byte that ends it.
     const NAME: usize = parent::MAX_NAME / 8 + 1;
 
-    let exports = manifest_of(planned.program).get_exports();
-    let exports = exports.map_or(0, |exports| exports.len() as usize);
-    let entries = exports + planned.routes.len();
-    FIXED + bootstrap.len().div_ceil(8) + NAME + entries * (EACH + 2 * NAME)
+    // Its exports, parameters, limits and image's hash are copied from there.
+    let manifest = planned.program.manifest.total_size();
+    let manifest = manifest.map_or(0, |size| size.word_count as usize);
+    let routes = planned.routes.len() * (EACH + 2 * NAME);
+    FIXED + bootstrap.len().div_ceil(8) + NAME + manifest + routes
 }
 
 /// Fill in `component` for `planned[index]`: its limits, format and exports are
@@ -189,10 +189,13 @@ fn describe(
     bootstrap: &[u8],
 ) -> capnp::Result<()> {
     let this = &planned[index];
-    let manifest = manifest_of(this.program);
+    let manifest = this.program.manifest;
 
     component.set_name(this.name.as_str());
-    component.set_program(this.program.get_hash()?);
+    component.set_image_hash(manifest.get_image_hash()?);
+    if let Some(passed) = this.program.image {
+        component.reborrow().init_image().set_passed(passed);
+    }
     component.set_bootstrap(bootstrap);
     component.set_on_end(this.on_end);
     component.set_limits(manifest.get_limits()?)?;

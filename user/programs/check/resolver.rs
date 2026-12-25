@@ -2,13 +2,15 @@
 //! a composition from a request, with the arguments the request gives.
 
 use sap_interfaces::resolver_capnp::request;
+use sap_interfaces::resolver_capnp::resolver::resolve_params;
 use sap_interfaces::rpc::resolver;
 use sap_interfaces::supervisor_capnp::OnEnd;
-use sap_rpc::{Exception, Give, Object};
+use sap_rpc::{Exception, Give, Object, Window};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::{account, println};
 
 use crate::Env;
+use crate::channels::with_channel;
 use crate::processes::{Ended, compose, count, enact, refused, stop, wait};
 
 /// `Resolver.resolve` of the request that `describe` writes, into `compositions`, which
@@ -27,6 +29,27 @@ fn resolve(
     refused(resolved.map(drop))
 }
 
+/// The same with all params but the composition from `describe`, and on a channel, as they
+/// may be longer than a call through the kernel.
+pub fn resolve_with(
+    info: &Env,
+    compositions: usize,
+    describe: impl FnOnce(resolve_params::Builder),
+) -> Result<(), Exception> {
+    with_channel(
+        info.resolver,
+        Window::NONE,
+        |connection, on_resolver, words| {
+            let mut resolver = resolver::Client(connection.object(on_resolver));
+            let resolved = resolver.resolve(words, |mut params, gives| {
+                params.give_compositions(gives, Give::copy(compositions));
+                describe(params);
+            });
+            refused(resolved.map(drop))
+        },
+    )
+}
+
 /// `Resolver.resolve` of a request that asks for nothing.
 pub fn resolve_nothing(info: &Env, compositions: usize) -> Result<(), Exception> {
     resolve(info, compositions, |_| ())
@@ -43,7 +66,7 @@ fn resolve_named(info: &Env, compositions: usize, name: &str) -> Result<(), Exce
 
 /// What a request gives as `probe`'s argument, the service it calls.
 #[derive(Clone, Copy)]
-enum Service<'a> {
+pub enum Service<'a> {
     Nothing,
     /// The capability passed to the composition with this index.
     Passed(u32),
@@ -69,7 +92,7 @@ fn resolve_probe(
 }
 
 /// Write the request of `resolve_probe` into `request`.
-fn describe_probe(request: request::Builder, service: Service, with_server: bool) {
+pub fn describe_probe(request: request::Builder, service: Service, with_server: bool) {
     let mut components = request.init_components(1 + u32::from(with_server));
 
     let mut probe = components.reborrow().get(0);

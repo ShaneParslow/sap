@@ -17,17 +17,17 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use sap_interfaces::component_capnp::import;
-use sap_interfaces::resolver_capnp::{binding, catalog_entry, wanted};
+use sap_interfaces::resolver_capnp::{binding, wanted};
 use sap_interfaces::supervisor_capnp::OnEnd;
 use sap_process::parent;
 
-use crate::catalog::{self, exports_serving, manifest_of, name_of};
+use crate::catalog::{Program, Programs};
 use crate::{Refused, refused, text};
 
 /// A component the resolver will add to the composition.
 pub struct Planned<'a> {
     pub name: String,
-    pub program: catalog_entry::Reader<'a>,
+    pub program: Program<'a>,
     /// The settings the request gives it, a message of its bootstrap struct;
     /// empty for none.
     pub settings: &'a [u8],
@@ -119,7 +119,7 @@ fn name<'a>(field: capnp::Result<capnp::text::Reader<'a>>, what: &str) -> Result
 /// Plan the components of `wanted` and everything they need, which comes
 /// after them.
 pub fn plan<'a>(
-    programs: &[catalog_entry::Reader<'a>],
+    programs: &Programs<'a>,
     wanted: capnp::struct_list::Reader<'a, wanted::Owned>,
 ) -> Result<Vec<Planned<'a>>, Refused> {
     let mut planned = Vec::new();
@@ -138,10 +138,7 @@ pub fn plan<'a>(
 
 impl<'a> Planned<'a> {
     /// The component `wanted` describes, its imports not bound yet.
-    fn from_request(
-        programs: &[catalog_entry::Reader<'a>],
-        wanted: wanted::Reader<'a>,
-    ) -> Result<Self, Refused> {
+    fn from_request(programs: &Programs<'a>, wanted: wanted::Reader<'a>) -> Result<Self, Refused> {
         let mut bindings = Vec::new();
         for binding in wanted.get_routes().map_err(|_| malformed("routes"))? {
             bindings.push(Binding::from_request(binding)?);
@@ -151,7 +148,7 @@ impl<'a> Planned<'a> {
         let program = text(wanted.get_program()).ok_or_else(|| malformed("a program"))?;
         Ok(Planned {
             name: name.into(),
-            program: catalog::find(programs, program)?,
+            program: programs.find(program)?,
             settings: wanted.get_settings().unwrap_or(&[]),
             on_end: wanted.get_on_end().unwrap_or(OnEnd::Forget),
             bindings,
@@ -161,9 +158,9 @@ impl<'a> Planned<'a> {
 
     /// `program`, needed by a component of the plan: named after itself,
     /// with no settings, and restarted when it fails, as services are.
-    fn from_program(program: catalog_entry::Reader<'a>) -> Self {
+    fn from_program(program: Program<'a>) -> Self {
         Planned {
-            name: name_of(program).into(),
+            name: program.name.into(),
             program,
             settings: &[],
             on_end: OnEnd::Restart,
@@ -203,10 +200,11 @@ impl<'a> Planned<'a> {
 /// order. Components planned to serve them are added to `planned`.
 fn bind_imports<'a>(
     planned: &mut Vec<Planned<'a>>,
-    programs: &[catalog_entry::Reader<'a>],
+    programs: &Programs<'a>,
     index: usize,
 ) -> Result<Vec<Route>, Refused> {
-    let imports = manifest_of(planned[index].program)
+    let manifest = planned[index].program.manifest;
+    let imports = manifest
         .get_imports()
         .map_err(|_| malformed("a manifest"))?;
     planned[index].check_bindings(imports)?;
@@ -272,7 +270,7 @@ fn bind_by_hand(planned: &[Planned], index: usize, field: &str, interface: u64) 
 /// there.
 fn bind_interface<'a>(
     planned: &mut Vec<Planned<'a>>,
-    programs: &[catalog_entry::Reader<'a>],
+    programs: &Programs<'a>,
     index: usize,
     field: &str,
     interface: u64,
@@ -306,14 +304,14 @@ enum Provider<'a> {
     /// A component of the plan, by index.
     Planned(usize, &'a str),
     /// A program not in the plan.
-    Program(catalog_entry::Reader<'a>, &'a str),
+    Program(Program<'a>, &'a str),
 }
 
 /// Find the one export of a planned component that serves `interface`, other than
 /// the `asker`'s (by index), or if there is none, the one of any program.
 fn find_provider<'a>(
     planned: &[Planned<'a>],
-    programs: &[catalog_entry::Reader<'a>],
+    programs: &Programs<'a>,
     interface: u64,
     asker: usize,
 ) -> Result<Provider<'a>, &'static str> {
@@ -322,7 +320,7 @@ fn find_provider<'a>(
         .enumerate()
         .filter(|&(index, _)| index != asker)
         .flat_map(|(index, p)| {
-            let exports = exports_serving(p.program, interface);
+            let exports = p.program.exports_serving(interface);
             exports.map(move |export| Provider::Planned(index, export))
         });
     if let Some(instance) = instances.next() {
@@ -332,13 +330,6 @@ fn find_provider<'a>(
         };
     }
 
-    let mut candidates = programs.iter().flat_map(|&program| {
-        let exports = exports_serving(program, interface);
-        exports.map(move |export| Provider::Program(program, export))
-    });
-    match (candidates.next(), candidates.next()) {
-        (Some(program), None) => Ok(program),
-        (None, _) => Err("nothing serves it"),
-        (Some(_), Some(_)) => Err("several exports of programs serve it"),
-    }
+    let (program, export) = programs.serving(interface)?;
+    Ok(Provider::Program(program, export))
 }

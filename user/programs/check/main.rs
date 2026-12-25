@@ -21,6 +21,7 @@ extern crate alloc;
 
 mod accounts;
 mod attacks;
+mod catalogs;
 mod channels;
 mod cheri;
 mod disk;

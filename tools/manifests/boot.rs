@@ -23,10 +23,31 @@ pub struct Program {
     /// Its crate's name.
     pub name: String,
     /// The BLAKE3 hash of its image.
-    pub hash: [u8; 32],
+    pub image_hash: [u8; 32],
     pub image: Vec<u8>,
-    /// Its declarations (`declarations::manifests`).
+    /// What it declares, and which image is its, as a flat message in canonical form: its
+    /// hash is the program's.
     pub manifest: Vec<u8>,
+}
+
+impl Program {
+    /// The program `name`, whose image has `image_hash`, with what it declares
+    /// (`declarations::manifests`).
+    pub fn new(name: &str, image: Vec<u8>, image_hash: [u8; 32], declared: &[u8]) -> Program {
+        let mut message = builder(1 << 15);
+        read_flat(declared, |declared| {
+            let declared = declared.get_root::<manifest::Reader>().unwrap();
+            message.set_root(declared).unwrap();
+        });
+        let mut manifest = message.get_root::<manifest::Builder>().unwrap();
+        manifest.set_image_hash(&image_hash);
+        Program {
+            name: name.into(),
+            image_hash,
+            image,
+            manifest: canonical(&flat(&message, name)),
+        }
+    }
 }
 
 /// A builder whose message stays in one segment up to `bytes` long.
@@ -93,7 +114,7 @@ pub fn loader_bootstrap(programs: &[Program]) -> Vec<u8> {
     for (i, program) in programs.iter().enumerate() {
         let mut out = list.reborrow().get(i as u32);
         out.set_name(program.name.as_str());
-        out.set_hash(&program.hash);
+        out.set_hash(&program.image_hash);
         out.set_image(&program.image);
     }
     flat(&message, "the loader's bootstrap")
@@ -104,7 +125,7 @@ pub fn loader_bootstrap(programs: &[Program]) -> Vec<u8> {
 /// bootstrap message `bootstrap` counts on.
 fn fill_resolver(mut out: component::Builder, resolver: &Program, bootstrap: &[u8]) {
     out.set_name(RESOLVER);
-    out.set_program(&resolver.hash);
+    out.set_image_hash(&resolver.image_hash);
     out.set_bootstrap(bootstrap);
     // It serves for as long as the supervisor runs, but may fail without
     // ending it.
@@ -138,11 +159,9 @@ fn resolver_bootstrap(programs: &[Program], request: &Request) -> Vec<u8> {
 
     let mut list = root.reborrow().init_programs(programs.len() as u32);
     for (i, program) in programs.iter().enumerate() {
-        let mut out = list.reborrow().get(i as u32);
-        out.set_hash(&program.hash);
         read_flat(&program.manifest, |manifest| {
             let manifest = manifest.get_root::<manifest::Reader>().unwrap();
-            out.set_manifest(manifest).unwrap();
+            list.set_with_caveats(i as u32, manifest).unwrap();
         });
     }
 
@@ -237,8 +256,8 @@ fn evaluate(file: &Path, constant: &str, interfaces: &Path, user: &Path) -> Vec<
     segments.get_segment(0).unwrap().to_vec()
 }
 
-/// `message`, a flat message, in canonical form: the resolver reads
-/// settings only so (`Wanted.settings`).
+/// `message`, a flat message, in canonical form: the resolver reads settings only so
+/// (`Wanted.settings`), and what a manifest's hash is of has to be the same everywhere.
 fn canonical(message: &[u8]) -> Vec<u8> {
     let words = read_flat(message, |message| message.canonicalize().unwrap());
     capnp::Word::words_to_bytes(&words).to_vec()

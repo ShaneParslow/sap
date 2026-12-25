@@ -341,7 +341,7 @@ pub enum To<'a> {
 #[derive(Clone, Copy)]
 pub struct Component<'a> {
     pub name: &'a str,
-    pub program: &'a [u8],
+    pub image_hash: &'a [u8],
     pub bootstrap: &'a [u8],
     pub routes: &'a [To<'a>],
     /// Where its image comes from, if the loader doesn't have it.
@@ -364,10 +364,10 @@ pub struct Component<'a> {
 }
 
 impl<'a> Component<'a> {
-    pub fn new(name: &'a str, program: &'a [u8], bootstrap: &'a [u8]) -> Self {
+    pub fn new(name: &'a str, image_hash: &'a [u8], bootstrap: &'a [u8]) -> Self {
         Self {
             name,
-            program,
+            image_hash,
             bootstrap,
             routes: &[],
             image: None,
@@ -388,7 +388,7 @@ impl<'a> Component<'a> {
 /// Write `component` into `c`.
 pub fn fill(mut c: component::Builder, component: &Component) {
     c.set_name(component.name);
-    c.set_program(component.program);
+    c.set_image_hash(component.image_hash);
     c.set_bootstrap(component.bootstrap);
     c.set_on_end(component.on_end);
     c.set_takes_channels(component.takes_channels);
@@ -1056,7 +1056,7 @@ pub fn check_instances(info: &Env) {
     let base = Component::new("refused", &peer, &bootstrap[..len]);
     assert_eq!(
         try_start(&Component {
-            program: &peer[..31],
+            image_hash: &peer[..31],
             ..base
         }),
         bad,
@@ -1242,7 +1242,7 @@ fn check_unstartable(info: &Env) {
         ..Component::new("unstartable", &info.peer_hash, &bootstrap[..len])
     };
     let unknown = Component {
-        program: &[0; 32],
+        image_hash: &[0; 32],
         ..base
     };
     // With nothing of its account left for its process.
@@ -1257,7 +1257,7 @@ fn check_unstartable(info: &Env) {
     };
     let foreign = Component { format: 1, ..base };
     for (component, why) in [
-        (unknown, StartFailure::NoSuchProgram),
+        (unknown, StartFailure::NoSuchImage),
         (foreign, StartFailure::UnknownFormat),
         (small, StartFailure::TooLittleMemory),
         (large_stack, StartFailure::TooLittleMemory),

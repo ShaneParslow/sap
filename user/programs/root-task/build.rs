@@ -100,13 +100,10 @@ fn main() {
     let programs = PROGRAMS.map(|name| {
         let elf = build_user_program(&user, name);
         let image = std::fs::read(&elf).unwrap();
-        let manifest = manifests.remove(name);
-        Program {
-            name: name.into(),
-            hash: *blake3::hash(&image).as_bytes(),
-            image,
-            manifest: manifest.unwrap_or_else(|| panic!("{name} declares no bootstrap struct")),
-        }
+        let hash = *blake3::hash(&image).as_bytes();
+        let declared = manifests.remove(name);
+        let declared = declared.unwrap_or_else(|| panic!("{name} declares no bootstrap struct"));
+        Program::new(name, image, hash, &declared)
     });
     let request = boot_request(&user.join("../boot"), &interfaces, &user);
 

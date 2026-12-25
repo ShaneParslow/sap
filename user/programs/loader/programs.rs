@@ -7,12 +7,12 @@ use sap_rt::println;
 
 use crate::components::loader_capnp::program;
 
-/// A program's name: the BLAKE3 hash of its image.
+/// The BLAKE3 hash of a program's image, which names it here.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Hash(pub [u8; 32]);
 
 impl core::fmt::Display for Hash {
-    /// The first eight bytes in hex, enough to tell programs apart in a log.
+    /// The first eight bytes in hex, enough to tell images apart in a log.
     fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
         self.0[..8].iter().try_for_each(|b| write!(f, "{b:02x}"))
     }
@@ -42,7 +42,7 @@ impl Programs {
         let mut programs = Vec::new();
         for program in list {
             let hash = program.get_hash()?.try_into();
-            let hash = Hash(hash.expect("loader: a program's hash is 32 bytes"));
+            let hash = Hash(hash.expect("loader: a hash is 32 bytes"));
             let image = program.get_image()?;
 
             let name = program.get_name()?.to_str()?;
@@ -53,8 +53,7 @@ impl Programs {
         Ok(Programs(programs))
     }
 
-    /// The image of the program named `hash`, if there is one and its bytes
-    /// still hash to that name.
+    /// The image with `hash`, if there is one and its bytes still have that hash.
     pub fn find(&self, hash: &Hash) -> Option<&'static [u8]> {
         let program = self.0.iter().find(|program| program.hash == *hash)?;
         (blake3::hash(program.image).as_bytes() == &hash.0).then_some(program.image)

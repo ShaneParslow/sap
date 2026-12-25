@@ -33,8 +33,7 @@ struct Run {
   running @1 :Running;
 
   # The BLAKE3 hash of the program's image. The loader starts nothing with another.
-  # TODO: of its image and manifest together.
-  program @2 :Data;
+  imageHash @2 :Data;
   # The image's format, and what is for its loader alone (`Component.Manifest`). The
   # supervisor passes it on unread.
   format @3 :UInt64;
@@ -76,8 +75,8 @@ interface Running {
 
 # Why a component couldn't be started.
 enum StartFailure {
-  # The loader has no program with this hash.
-  noSuchProgram @0;
+  # The loader has no image with this hash.
+  noSuchImage @0;
   # Its image isn't one that the loader can run, or not as its description says: too many
   # imports, or too large a stack.
   badProgram @1;
@@ -88,7 +87,7 @@ enum StartFailure {
   # Nothing here loads programs of its format.
   unknownFormat @4;
   # Where its image was to come from didn't give it, or gave something else than what has
-  # the program's hash.
+  # the hash.
   badSource @5;
 }
 

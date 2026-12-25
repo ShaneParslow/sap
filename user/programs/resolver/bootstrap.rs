@@ -1,6 +1,6 @@
 //! Building a component's bootstrap message: the Cap'n Proto struct a
 //! program starts from, with the settings the request gives it, the index of
-//! each of its imports, and the hashes of the programs it names.
+//! each of its imports, and the hashes of the images of the programs it names.
 //!
 //! The resolver knows a program's bootstrap struct only from its manifest
 //! (sizes, and which fields are imports and hashes), not from generated
@@ -24,9 +24,9 @@ use core::ops::Range;
 
 use capnp::message::{Reader, ReaderOptions, SegmentArray};
 use sap_interfaces::component_capnp::{NO_IMPORT, manifest};
-use sap_interfaces::resolver_capnp::catalog_entry;
+use sap_rt::channels::MAX_CALL;
 
-use crate::catalog::{self, manifest_of};
+use crate::catalog::Programs;
 use crate::plan::{Planned, Route};
 use crate::{Refused, refused, text};
 
@@ -41,11 +41,11 @@ const LIST_OF_BYTES: u64 = 2 << 32;
 const LIST_LENGTH_SHIFT: u32 = 35;
 
 /// The bootstrap message of `planned`: its settings, with every import field
-/// set to the import's index and every program-hash field to that program's
-/// hash. Its imports are the routes the resolver gives it, in the manifest's
+/// set to the import's index and every image-hash field to the hash of that
+/// program's image. Its imports are the routes the resolver gives it, in the manifest's
 /// order, without those that are none.
-pub fn build(planned: &Planned, programs: &[catalog_entry::Reader]) -> Result<Vec<u8>, Refused> {
-    let manifest = manifest_of(planned.program);
+pub fn build(planned: &Planned, programs: &Programs) -> Result<Vec<u8>, Refused> {
+    let manifest = planned.program.manifest;
     let size = StructSize {
         data: manifest.get_data_words() as usize,
         pointers: manifest.get_pointers() as usize,
@@ -54,6 +54,14 @@ pub fn build(planned: &Planned, programs: &[catalog_entry::Reader]) -> Result<Ve
         let why = format!("{}: settings {why}", planned.name);
         refused(why)
     };
+    // Before there is memory for it: a manifest can say anything. Its description wouldn't
+    // fit a call on the composition.
+    if size.data + size.pointers > MAX_CALL {
+        return Err(refused(format!(
+            "{}: too large a bootstrap struct",
+            planned.name
+        )));
+    }
 
     let mut message = if planned.settings.is_empty() {
         vec![0; 1 + size.data + size.pointers]
@@ -64,18 +72,22 @@ pub fn build(planned: &Planned, programs: &[catalog_entry::Reader]) -> Result<Ve
 
     set_imports(&mut message, manifest, &planned.routes, &size).map_err(bad)?;
 
-    // Program hashes, after everything else.
+    // Hashes, after everything else.
     let hashes = manifest
-        .get_program_hashes()
+        .get_image_hashes()
         .map_err(|_| bad("with a malformed manifest"))?;
     for field in hashes {
         let name = text(field.get_program()).ok_or_else(|| bad("with a malformed manifest"))?;
-        let program = catalog::find(programs, name)?;
+        let program = programs.find(name)?;
         let hash = program
-            .get_hash()
-            .map_err(|_| bad("with a malformed catalog"))?;
-        let pointer = 1 + size.data + field.get_pointer() as usize;
-        append_bytes(&mut message, pointer, hash);
+            .manifest
+            .get_image_hash()
+            .map_err(|_| bad("with a malformed manifest"))?;
+        let pointer = field.get_pointer() as usize;
+        if pointer >= size.pointers {
+            return Err(bad("with a hash outside the struct"));
+        }
+        append_bytes(&mut message, 1 + size.data + pointer, hash);
     }
 
     Ok(message.iter().flat_map(|word| word.to_le_bytes()).collect())
