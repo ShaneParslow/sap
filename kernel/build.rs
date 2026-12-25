@@ -5,11 +5,15 @@ include!("../user/build_program.rs");
 fn main() {
     let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap();
-    if arch == "riscv64" {
-        let script = dir.join("arch/riscv/linker.ld");
-        println!("cargo:rustc-link-arg-bins=-T{}", script.display());
-        println!("cargo:rerun-if-changed=arch/riscv/linker.ld");
-    }
+    let own = match arch.as_str() {
+        "arm" => "arm",
+        "riscv64" => "riscv",
+        _ => panic!("the kernel doesn't run on {arch}"),
+    };
+    let script = dir.join("arch").join(own).join("linker.ld");
+    println!("cargo:rustc-link-arg-bins=-T{}", script.display());
+    println!("cargo:rerun-if-changed={}", script.display());
+
     // How often the audit runs, with the `audit` feature: every Nth return
     // to user mode (audit.rs).
     println!("cargo:rerun-if-env-changed=SAP_AUDIT_INTERVAL");

@@ -2,7 +2,7 @@
 //! seL4 does. User programs load every other one (`user/lib/loader`), so this
 //! is the only ELF loader in the kernel and it handles only what the user
 //! build produces (`user/programs/root-task`, or `test-kernel` with
-//! `SAP_ROOT`): a static, position-independent RISC-V
+//! `SAP_ROOT`): a static, position-independent
 //! executable whose only relocations are relative ones.
 //!
 //! The kernel also gives the root task all the authority there is, as
@@ -13,13 +13,13 @@
 //! interrupts. Its boot-info page says where each is.
 
 use elf::ElfBytes;
-use elf::abi::{EM_RISCV, ET_DYN, PF_R, PF_W, PF_X, PT_LOAD, R_RISCV_RELATIVE};
+use elf::abi::{ET_DYN, PF_R, PF_W, PF_X, PT_LOAD};
 use elf::endian::LittleEndian;
 use elf::segment::{ProgramHeader, SegmentTable};
 use sap_abi::root_task::{BootInfo, MAX_BOOT_UNTYPED, UntypedDesc, slot};
 use sap_abi::{AddressRange, SlotRange, rights};
 
-use crate::arch::{self, PHYSMAP_SIZE, USER_END, UserContext};
+use crate::arch::{self, DEVICES_END, USER_END, UserContext};
 use crate::boot::{self, Bytes, Region, Regions};
 use crate::cap::Cap;
 use crate::mm::{self, BootAllocator, PAGE_SIZE, Perms};
@@ -59,10 +59,10 @@ type Segments = SegmentTable<'static, LittleEndian>;
 pub fn start(boot: &boot::BootInfo, mut alloc: BootAllocator) {
     let alloc = &mut alloc;
     let elf = Elf::minimal_parse(IMAGE).expect("root task: not an ELF file");
-    let is_pie = elf.ehdr.e_machine == EM_RISCV && elf.ehdr.e_type == ET_DYN;
+    let is_pie = elf.ehdr.e_machine == arch::program::MACHINE && elf.ehdr.e_type == ET_DYN;
     assert!(
         is_pie,
-        "root task: not a position-independent RISC-V executable"
+        "root task: not a position-independent executable for this machine"
     );
     let segments = elf.segments().expect("root task: no program headers");
 
@@ -199,13 +199,13 @@ fn relocate(elf: &Elf, image: &mut [u8]) -> usize {
         let relas = elf.section_data_as_relas(&header);
         for rela in relas.expect("root task: bad relocations") {
             assert!(
-                rela.r_type == R_RISCV_RELATIVE,
+                rela.r_type == arch::program::RELATIVE,
                 "root task: unsupported relocation {}",
                 rela.r_type
             );
             let at = rela.r_offset as usize;
-            let value = (LOAD_BASE as i64 + rela.r_addend) as u64;
-            image[at..at + 8].copy_from_slice(&value.to_le_bytes());
+            let value = (LOAD_BASE as i64 + rela.r_addend) as usize;
+            image[at..at + size_of::<usize>()].copy_from_slice(&value.to_le_bytes());
             relocations += 1;
         }
     }
@@ -426,12 +426,9 @@ fn device_tree_caps(caps: &mut RootCaps, blob: Option<Region>) -> SlotRange {
 /// The machine's device memory: every physical address that is neither RAM
 /// nor registers the kernel uses, whether or not a device is there. Firmware
 /// keeps what is its own from user mode itself (on RISC-V, with PMP).
-///
-/// TODO: addresses beyond the direct map's size, once a board has devices
-/// there.
 fn device_memory(boot: &boot::BootInfo) -> Regions {
     let mut all = Regions::new();
-    let (start, size) = (0, PHYSMAP_SIZE);
+    let (start, size) = (0, DEVICES_END);
     let kept = all.push(Region { start, size });
     assert!(kept, "root task: no room for a region");
 
@@ -505,7 +502,7 @@ fn fill_boot_info(
 ) {
     info.node_id = 0;
     info.num_nodes = 1;
-    info.timer_hz = crate::arch::timer::timebase_hz();
+    info.timer_hz = crate::clock::frequency();
     info.cheri = cfg!(feature = "cheri") as usize;
     info.ipc_buffer = IPC_BUFFER_VA;
     info.cnode_radix = CNODE_RADIX;

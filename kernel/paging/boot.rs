@@ -8,8 +8,8 @@ use core::sync::atomic::Ordering;
 
 use super::table::{LEVELS, clear_table, entry, index, level_size, set_entry};
 use super::{KERNEL_ROOT, make_root};
-use crate::arch::paging::{self, Entry, KERNEL_VBASE, device_to_virt};
-use crate::arch::{PHYSMAP_SIZE, USER_END, phys_to_virt, virt_to_phys};
+use crate::arch::paging::{self, Entry, KERNEL_VBASE, device_to_virt, is_in_reach};
+use crate::arch::{USER_END, phys_to_virt, virt_to_phys};
 use crate::boot::{BootInfo, Region};
 use crate::mm::{BootAllocator, PAGE_SIZE, Perms};
 
@@ -87,8 +87,10 @@ fn map_direct(space: &mut AddressSpace, boot: &BootInfo, alloc: &mut BootAllocat
     // PMP protects anyway) once the device-tree parser records the flag.
     for ram in boot.memory.iter() {
         assert!(
-            ram.end() <= PHYSMAP_SIZE,
-            "paging: RAM above {PHYSMAP_SIZE:#x} is out of the kernel's reach"
+            is_in_reach(ram.start, ram.end()),
+            "paging: RAM at {:#x}..{:#x} is out of the kernel's reach",
+            ram.start,
+            ram.end()
         );
         let at = phys_to_virt(ram.start);
         space.map_kernel(at, ram.start, ram.size, READ_WRITE, alloc);

@@ -24,8 +24,8 @@
 //! So arming and disarming take at most `KEY_BITS` steps, however many timers
 //! other programs have armed.
 //!
-//! `crate::arch::timer` has the machine's one hardware timer, which it shares
-//! between the scheduler's ticks and these: it is told of deadlines earlier
+//! `crate::clock` shares the machine's one hardware timer between the
+//! scheduler's ticks and these: it is told of deadlines earlier
 //! than what it is set to (`expect`), and calls `fire_due` when one may have
 //! passed.
 
@@ -33,8 +33,8 @@ use core::ptr;
 
 use sap_abi::{error, rights};
 
-use crate::arch::timer as clock;
 use crate::cap::Cap;
+use crate::clock;
 use crate::global::Global;
 use crate::notification;
 use crate::slots::{self, Slot};

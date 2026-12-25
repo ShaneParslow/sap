@@ -3,12 +3,13 @@
 mod entry;
 pub mod interrupts;
 pub mod paging;
+pub mod program;
 mod sbi;
 mod test_device;
 pub mod timer;
 pub mod trap;
 
-pub use paging::{PHYSMAP_SIZE, USER_END, phys_to_virt, virt_to_phys};
+pub use paging::{DEVICES_END, PHYSMAP_SIZE, USER_END, phys_to_virt, virt_to_phys};
 pub use trap::UserContext;
 
 use core::sync::atomic::{AtomicU8, Ordering};
@@ -34,6 +35,10 @@ extern "C" fn riscv_start(hart_id: usize, dtb: usize, image_pa: usize) -> ! {
         test_device::init(address);
     }
 
+    let tree = devicetree::open(dtb);
+    crate::clock::init(timer::frequency(&tree));
+    timer::init();
+
     let mut boot = devicetree::parse(dtb, hart_id);
     let reserved = boot.reserved.push(crate::paging::kernel_image());
     assert!(reserved, "boot: no room to reserve the kernel image");
@@ -42,7 +47,7 @@ extern "C" fn riscv_start(hart_id: usize, dtb: usize, image_pa: usize) -> ! {
         let kept = boot.kernel_devices.push(Region { start, size });
         assert!(kept, "boot: no room for the test device");
     }
-    if let Some(registers) = interrupts::find(&devicetree::open(dtb), hart_id) {
+    if let Some(registers) = interrupts::find(&tree, hart_id) {
         let kept = boot.kernel_devices.push(registers);
         assert!(kept, "boot: no room for the interrupt controller");
     }
@@ -53,7 +58,6 @@ extern "C" fn riscv_start(hart_id: usize, dtb: usize, image_pa: usize) -> ! {
     #[cfg(feature = "cheri")]
     trap::enable_cheri();
 
-    timer::init(boot.timer_hz);
     crate::kmain(boot, alloc)
 }
 

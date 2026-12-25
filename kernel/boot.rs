@@ -73,8 +73,6 @@ pub struct BootInfo {
     /// The CPU that booted the kernel (the hart id on RISC-V).
     pub boot_cpu: usize,
     pub cpus: usize,
-    /// Frequency of the architecture's timer counter.
-    pub timer_hz: u64,
     /// RAM.
     pub memory: Regions,
     /// Memory the kernel must never allocate: firmware, the firmware tables
@@ -90,7 +88,7 @@ pub struct BootInfo {
 
 impl BootInfo {
     pub fn log(&self) {
-        let (cpu, cpus, hz) = (self.boot_cpu, self.cpus, self.timer_hz);
+        let (cpu, cpus, hz) = (self.boot_cpu, self.cpus, crate::clock::frequency());
         crate::info!("boot: cpu {cpu} of {cpus}, timer {hz} Hz");
         if let Some(blob) = self.devicetree {
             log_region("device tree", blob);

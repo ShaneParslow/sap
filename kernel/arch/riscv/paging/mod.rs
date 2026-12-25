@@ -38,6 +38,10 @@ pub const USER_END: usize = 1 << 38;
 /// window. Sv39 can't direct-map RAM above 254 GiB; a machine with more
 /// would need Sv48. The boot page table maps the whole window (entry.rs).
 pub const PHYSMAP_SIZE: usize = 254 << 30;
+/// The physical addresses that devices may be at are below this.
+///
+/// TODO: those beyond the direct map, once a board has devices there.
+pub const DEVICES_END: usize = PHYSMAP_SIZE;
 
 /// The entries of a root table that are for user addresses: the lower half.
 pub const USER_ROOT_ENTRIES: usize = 256;
@@ -60,6 +64,11 @@ pub fn set_kernel_pbase(pa: usize) {
 /// The kernel virtual address of physical address `pa`, in the direct map.
 pub fn phys_to_virt(pa: usize) -> usize {
     PHYSMAP_BASE + pa
+}
+
+/// Whether the direct map has room for the physical memory at `start..end`.
+pub fn is_in_reach(_start: usize, end: usize) -> bool {
+    end <= PHYSMAP_SIZE
 }
 
 /// The kernel virtual address of the registers of a device it uses, at physical address

@@ -26,8 +26,6 @@ use riscv::interrupt::Trap;
 use riscv::interrupt::supervisor::{Exception, Interrupt};
 use riscv::register::{scause, stval, stvec};
 
-use super::timer;
-
 /// One saved register. Without CHERI it is a word. With the `cheri`
 /// feature it is a capability's 16 bytes: the address, which is all the
 /// kernel's Rust code reads or writes, then the metadata. The tag lives in
@@ -506,7 +504,7 @@ pub fn resume_user(context: &mut UserContext) -> ! {
 extern "C" fn user_trap(context: *mut UserContext) -> ! {
     let cause = scause::read().cause();
     match cause.try_into::<Interrupt, Exception>() {
-        Ok(Trap::Interrupt(Interrupt::SupervisorTimer)) => timer::on_interrupt(),
+        Ok(Trap::Interrupt(Interrupt::SupervisorTimer)) => crate::clock::on_interrupt(),
         Ok(Trap::Interrupt(Interrupt::SupervisorExternal)) => crate::interrupt::on_interrupt(),
 
         Ok(Trap::Exception(Exception::UserEnvCall)) => {
@@ -569,7 +567,7 @@ fn fault_kind(trap: riscv::result::Result<Trap<Interrupt, Exception>>) -> usize 
 extern "C" fn kernel_trap(frame: &mut UserContext) {
     let cause = scause::read().cause();
     match cause.try_into::<Interrupt, Exception>() {
-        Ok(Trap::Interrupt(Interrupt::SupervisorTimer)) => timer::on_interrupt(),
+        Ok(Trap::Interrupt(Interrupt::SupervisorTimer)) => crate::clock::on_interrupt(),
         Ok(Trap::Interrupt(Interrupt::SupervisorExternal)) => crate::interrupt::on_interrupt(),
 
         Ok(Trap::Exception(Exception::Breakpoint)) => {

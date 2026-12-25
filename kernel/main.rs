@@ -6,6 +6,7 @@ mod arch;
 mod audit;
 mod boot;
 mod cap;
+mod clock;
 mod console;
 mod cspace;
 mod devicetree;
@@ -40,7 +41,7 @@ pub fn kmain(boot: BootInfo, mut alloc: BootAllocator) -> ! {
     info!("sap: sapabilities online");
     boot.log();
     mm::log_free(alloc.free());
-    arch::timer::start(TICK_HZ);
+    clock::start(TICK_HZ);
     boot_checks();
     info!("boot checks passed");
 
@@ -61,12 +62,12 @@ fn boot_checks() {
     arch::trap::breakpoint();
     info!("trap: breakpoint handled and returned");
 
-    let first = arch::timer::ticks();
-    let start = arch::timer::now();
-    while arch::timer::ticks() < first + 10 {
+    let first = clock::ticks();
+    let start = clock::now();
+    while clock::ticks() < first + 10 {
         arch::idle_once();
     }
-    let elapsed_us = arch::timer::to_micros(arch::timer::now() - start);
+    let elapsed_us = clock::to_micros(clock::now() - start);
     info!("timer: 10 ticks at {TICK_HZ} Hz in {elapsed_us} us");
 }
 

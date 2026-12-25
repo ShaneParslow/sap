@@ -28,6 +28,8 @@ const SUPERVISOR_EXTERNAL: u32 = 9;
 
 /// The most lines a PLIC can have, line 0, which is none, included.
 const MAX_LINES: usize = 1024;
+/// The first line that a device can have: the controller says "none" with 0.
+pub const FIRST_LINE: usize = 1;
 
 // Where the registers are, all 32 bits: each line's priority; a bit per line
 // for each context, set if it may interrupt it; and each context's priority

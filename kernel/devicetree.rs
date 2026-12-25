@@ -1,4 +1,4 @@
-//! Boot information from a flattened device tree (RISC-V, and Arm later).
+//! Boot information from a flattened device tree.
 //!
 //! The kernel reads only what it needs to run; finding devices belongs to
 //! userspace, which gets the blob itself (`sap_abi::root_task::BootInfo`).
@@ -61,27 +61,9 @@ pub fn parse(dtb: usize, boot_cpu: usize) -> BootInfo {
     }
     reserve(blob);
 
-    let mut cpus = 0;
-    let mut timer_hz = 0;
-    for cpu in fdt.cpus() {
-        cpus += 1;
-        let hz = cpu.timebase_frequency() as u64;
-        if timer_hz == 0 {
-            timer_hz = hz;
-        } else if hz != timer_hz {
-            // On RISC-V the `time` counter is platform-wide, so every hart
-            // should report the same frequency.
-            crate::warn!(
-                "devicetree: cpus disagree on timebase ({hz} vs {timer_hz} Hz), \
-                 using {timer_hz}"
-            );
-        }
-    }
-
     BootInfo {
         boot_cpu,
-        cpus,
-        timer_hz,
+        cpus: fdt.cpus().count(),
         memory,
         reserved,
         kernel_devices: Regions::new(),

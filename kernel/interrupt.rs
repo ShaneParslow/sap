@@ -85,8 +85,7 @@ fn line(number: usize) -> Option<*mut Line> {
         let lines = LINES.get();
         (lines.first, lines.count)
     };
-    // Line 0 is no line: the controller says "none" with it.
-    let exists = (1..count).contains(&number);
+    let exists = (controller::FIRST_LINE..count).contains(&number);
     exists.then(|| first.wrapping_add(number))
 }
 
