@@ -1,14 +1,15 @@
 //! The kernel's first instructions. They run with the MMU off at the image's physical
 //! address, so they find things relative to the program counter.
 //!
-//! What starts the kernel does it as for Linux: in supervisor mode, with interrupts, the
-//! MMU and the data cache off, and the device tree's physical address in `r2`. QEMU does
-//! that for an ELF image too, but leaves `r2` 0 and has the device tree at the start of
-//! RAM.
+//! What starts the kernel does it as for Linux: in supervisor or hypervisor mode, with
+//! interrupts, the MMU and the data cache off, and the device tree's physical address in `r2`.
+//! QEMU does that for an ELF image too, but leaves `r2` 0 and has the device tree at the start
+//! of RAM. If it is in secure state, the kernel can't tell, and stays there; what starts it
+//! then has to set the virtual counter's offset (see `super::timer`).
 //!
-//! The code zeroes .bss, builds boot page tables (`super::paging` says how addresses are
-//! laid out), turns on the MMU and the caches, and jumps to the kernel's linked address,
-//! where it calls `arm_start`. The boot tables map:
+//! The code leaves hypervisor mode, empties the data caches, zeroes .bss, builds boot page
+//! tables (`super::paging` says how addresses are laid out), turns on the MMU and the caches,
+//! and jumps to the kernel's linked address, where it calls `arm_start`. The boot tables map:
 //! - through TTBR0, the 1 GiB around the image at its physical address, so that the
 //!   instructions right after the MMU goes on still have a mapping;
 //! - through TTBR1, the direct map of 1.75 GiB from the 512 MiB boundary at or below the
@@ -17,10 +18,6 @@
 //!
 //! `paging::init` then replaces these with tables that have permissions for each section
 //! and map only RAM and known devices.
-//!
-//! TODO: invalidate the caches first, once a boot loader on a board leaves something in
-//! them: until the MMU is on, what is written here goes past them.
-//! TODO: leave hypervisor mode, if a boot loader starts the kernel in it.
 
 use super::paging::{KERNEL_VBASE, MEMORY_ATTRIBUTES, PHYSMAP_BASE, RAM_ALIGN, TRANSLATION};
 
@@ -54,10 +51,83 @@ core::arch::global_asm!(
     r#"
     .section .text.entry, "ax"
     .arm
+    .arch_extension virt
     .globl _start
 _start:
-    cpsid   aif, #0x13              @ supervisor mode, as it should be
+    cpsid   aif
     mov     r11, r2                 @ the device tree, if it is one
+
+    mrs     r0, cpsr
+    and     r1, r0, #0x1f
+    cmp     r1, #0x1a
+    bne     .Lnot_hypervisor
+
+    @ From hypervisor mode, which is to keep nothing for itself: no second translation and
+    @ no traps (HCR, HSTR, HCPTR), the timers left to the kernel (CNTHCTL), its virtual
+    @ counter the same as the physical one (CNTVOFF), and the CPU's own identity.
+    mov     r1, #0
+    mcr     p15, 4, r1, c1, c1, 0
+    mcr     p15, 4, r1, c1, c1, 3
+    ldr     r2, =0x33ff             @ bits that are always 1
+    mcr     p15, 4, r2, c1, c1, 2
+    mov     r2, #3
+    mcr     p15, 4, r2, c14, c1, 0
+    mcrr    p15, 4, r1, r1, c14
+    mrc     p15, 0, r2, c0, c0, 0
+    mcr     p15, 4, r2, c0, c0, 0
+    mrc     p15, 0, r2, c0, c0, 5
+    mcr     p15, 4, r2, c0, c0, 5
+    bic     r0, r0, #0x1f
+    orr     r0, r0, #0x13
+    msr     spsr_cxsf, r0
+    adr     r1, .Lsupervisor
+    msr     elr_hyp, r1
+    eret
+
+.Lnot_hypervisor:
+    cps     #0x13                   @ supervisor mode, as it should be
+.Lsupervisor:
+
+    @ TODO: try this after a boot loader that leaves its caches on, once a board has one: so
+    @ far there was nothing in them (QEMU has none, the DongshanPi One's are off).
+    @
+    @ Write back and empty the data caches, level by level (CLIDR) and line by line
+    @ (DCCISW). The boot loader may have left something: of the image, which has to get to
+    @ RAM, or what would hide what is written here, or overwrite it later. The caches are
+    @ off until the MMU is on, so they stay empty.
+    dmb     sy
+    mrc     p15, 1, r0, c0, c0, 1   @ CLIDR
+    mov     r10, #0                 @ the level, times 2
+.Llevel:
+    add     r2, r10, r10, lsr #1
+    lsr     r1, r0, r2
+    and     r1, r1, #7
+    cmp     r1, #2                  @ no data in it below that
+    blo     .Lnext_level
+    mcr     p15, 2, r10, c0, c0, 0  @ choose it (CSSELR)
+    isb
+    mrc     p15, 1, r1, c0, c0, 0   @ its geometry (CCSIDR)
+    and     r2, r1, #7
+    add     r2, r2, #4              @ log2 of a line's bytes
+    ubfx    r5, r1, #3, #10         @ the last way
+    clz     r6, r5                  @ where the way goes
+    ubfx    r7, r1, #13, #15        @ the last set
+.Lset:
+    mov     r9, r5
+.Lway:
+    orr     r8, r10, r9, lsl r6
+    orr     r8, r8, r7, lsl r2
+    mcr     p15, 0, r8, c7, c14, 2  @ DCCISW
+    subs    r9, r9, #1
+    bge     .Lway
+    subs    r7, r7, #1
+    bge     .Lset
+.Lnext_level:
+    add     r10, r10, #2
+    cmp     r10, #14                @ seven levels at most
+    blo     .Llevel
+    dsb     sy
+    isb
 
     adr     r4, _start              @ the image's physical address
     ldr     r5, =_start

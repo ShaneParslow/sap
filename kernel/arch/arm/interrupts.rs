@@ -12,6 +12,11 @@
 //! here a claimed line is turned off and the controller told at once that it is dealt
 //! with.
 //!
+//! The controller puts each line in a group, 0 or 1. In secure state, where every line is
+//! in group 0 from the start and that raises ordinary interrupts (IRQ), `CONTROL` and
+//! `INTERFACE_CONTROL` turn on group 0. Without it, the same bits are group 1's, and
+//! firmware has put the lines there. So nothing here depends on the state.
+//!
 //! TODO: the other CPUs' interfaces (SMP).
 
 use core::sync::atomic::{AtomicUsize, Ordering};
