@@ -134,7 +134,7 @@ impl Consumer {
             return Ok(None);
         }
         // Records are an even number of words, header included.
-        if available > capacity || available % 2 != 0 {
+        if available > capacity || !available.is_multiple_of(2) {
             return Err(RingError::Corrupt);
         }
 

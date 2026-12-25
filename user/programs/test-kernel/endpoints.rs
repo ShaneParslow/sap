@@ -19,7 +19,7 @@ const SEND_LABEL: usize = 5;
 /// badge as the label; count plain sends and bound-notification signals.
 /// When receiving fails, record why and suspend itself (`me`).
 extern "C" fn server(ep: usize, reply: usize, me: usize) -> ! {
-    let mut words = [0usize; 8];
+    let mut words = [0; 8];
     let mut received = endpoint::recv(ep, reply, &mut words);
 
     loop {
@@ -31,7 +31,7 @@ extern "C" fn server(ep: usize, reply: usize, me: usize) -> ! {
             }
 
             Ok(m) if m.source == recv_source::NOTIFICATION => {
-                SIGNALS.fetch_add(m.badge, Ordering::Relaxed);
+                SIGNALS.fetch_add(m.badge as usize, Ordering::Relaxed);
                 endpoint::recv(ep, reply, &mut words)
             }
 
@@ -41,13 +41,13 @@ extern "C" fn server(ep: usize, reply: usize, me: usize) -> ! {
                 }
 
                 let n = m.info.length();
-                let mut answer = [0usize; 8];
+                let mut answer = [0; 8];
                 for (a, w) in answer.iter_mut().zip(&words[..n]) {
                     *a = w + 1;
                 }
 
                 // Replying to a plain send finds no caller and does nothing.
-                endpoint::reply_recv(ep, reply, m.badge, &answer[..n], &[], &mut words)
+                endpoint::reply_recv(ep, reply, m.badge as usize, &answer[..n], &[], &mut words)
             }
         };
     }
@@ -123,7 +123,7 @@ pub fn calls(info: &BootInfo) {
     sys::yield_now(); // the server runs and waits in RECV
 
     // A call with six words: two travel through the IPC buffers each way.
-    let mut out = [0usize; 8];
+    let mut out = [0; 8];
     let r = ok(
         "call",
         endpoint::call(badged, 42, &[1, 2, 3, 4, 5, 6], &[], &mut out),

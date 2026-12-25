@@ -17,7 +17,7 @@ use sap_sys::endpoint;
 
 use crate::Error;
 use crate::capabilities::{Arrived, Capabilities, Field, Gives, Host, word_of};
-use crate::direct::{as_kernel_words, label};
+use crate::direct::label;
 use crate::objects::Hosting;
 
 /// Words a call takes besides its params.
@@ -136,7 +136,7 @@ impl ReaderSegments for Words<'_> {
 pub struct Request<'m> {
     /// Which object the call is on, and for which client, by the badge the
     /// server gave the capability to it.
-    pub badge: usize,
+    pub badge: u64,
     pub method: Method,
     /// How many words its results may take, with `CAPABILITY_WORDS` more per
     /// capability: a call by the kernel can't be answered at the length that one
@@ -342,7 +342,7 @@ impl Postponed {
         let answered = write(answer);
 
         // Nobody hears it if the caller is gone.
-        let message = &as_kernel_words(words)[..answered.len];
+        let message = &words[..answered.len];
         let _ = endpoint::reply(self.reply, label::MESSAGE, message, gives.as_slice());
         self.reply
     }

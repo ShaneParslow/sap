@@ -27,7 +27,7 @@ use sap_sys::sys::Error;
 use crate::Exception;
 use crate::capabilities::{Arrived, Gives, Host, Window};
 use crate::connection::KIND;
-use crate::direct::{TARGET, as_kernel_words, label};
+use crate::direct::{TARGET, label};
 use crate::message::{Answer, Answered, RETURN_WORDS, Request, as_words, released};
 use crate::objects::{Hosting, INTERFACE, Objects};
 
@@ -53,16 +53,16 @@ pub struct Listener {
 pub struct ClientChannel<'b> {
     /// The badge of the capability the client calls the server with, on this
     /// channel.
-    pub badge: usize,
+    pub badge: u64,
     pub channel: Channel<'b>,
     /// The badge of the object the channel was made for, if it was made for
     /// one, and the others that the client uses.
-    pub object: Option<usize>,
+    pub object: Option<u64>,
     pub objects: Objects<'b>,
     /// The bit of the server's notification that says that the client is
     /// gone. Its doorbell may be any other: the server looks at every channel
     /// when it wakes.
-    pub hang_up: usize,
+    pub hang_up: u64,
 }
 
 /// A server's channels, and where they come from and go to.
@@ -73,7 +73,7 @@ pub trait Channels<'b> {
 
     /// Add the channel that the client with `badge` says it opened: whether there is
     /// one and it could be taken.
-    fn accept(&mut self, badge: usize) -> bool;
+    fn accept(&mut self, badge: u64) -> bool;
 
     /// The channel `client`, which was in place `place`, ended: its client is gone, or
     /// broke its rules.
@@ -88,7 +88,7 @@ impl Channels<'static> for NoChannels {
         &mut []
     }
 
-    fn accept(&mut self, _: usize) -> bool {
+    fn accept(&mut self, _: u64) -> bool {
         false
     }
 
@@ -103,7 +103,7 @@ impl<'b> Channels<'b> for OneChannel<'b> {
         core::slice::from_mut(&mut self.0)
     }
 
-    fn accept(&mut self, _: usize) -> bool {
+    fn accept(&mut self, _: u64) -> bool {
         false
     }
 
@@ -137,9 +137,9 @@ pub trait Serve {
 /// A message received on the endpoint, as the kernel delivers it.
 pub struct Message<'m> {
     /// The badge of the capability it was sent with.
-    pub badge: usize,
+    pub badge: u64,
     pub label: usize,
-    pub words: &'m [usize],
+    pub words: &'m [u64],
     /// How many capabilities came with it.
     pub capabilities: usize,
 }
@@ -212,9 +212,7 @@ impl Listener {
                 (true, Some(reply)) => {
                     self.reply_and_receive(reply, reply_object, answer, &mut words)
                 }
-                (true, None) => {
-                    endpoint::recv(self.endpoint, reply_object, as_kernel_words(&mut words))
-                }
+                (true, None) => endpoint::recv(self.endpoint, reply_object, &mut words),
                 (false, reply) => {
                     if let Some(reply) = reply {
                         self.reply(reply, reply_object, answer);
@@ -222,7 +220,7 @@ impl Listener {
                     for place in 0..channels.clients().len() {
                         self.serve_channel(place, channels, answer, serve);
                     }
-                    endpoint::nb_recv(self.endpoint, reply_object, as_kernel_words(&mut words))
+                    endpoint::nb_recv(self.endpoint, reply_object, &mut words)
                 }
             };
             for client in channels.clients().iter_mut().flatten() {
@@ -239,7 +237,7 @@ impl Listener {
                     let received = Message {
                         badge: message.badge,
                         label: message.info.label(),
-                        words: &as_kernel_words(&mut words)[..message.info.length()],
+                        words: &words[..message.info.length()],
                         capabilities: arrived.received().len(),
                     };
                     if serve.message(&received, reply_object) {
@@ -532,18 +530,18 @@ impl Listener {
                 self.endpoint,
                 reply_object,
                 reply.label,
-                &as_kernel_words(answer.words)[..len],
+                &answer.words[..len],
                 &[],
-                as_kernel_words(words),
+                words,
             );
         }
         self.reply(reply, reply_object, answer);
-        endpoint::recv(self.endpoint, reply_object, as_kernel_words(words))
+        endpoint::recv(self.endpoint, reply_object, words)
     }
 
     /// Reply to the last call, whose answer is in `answer`.
     fn reply(&self, reply: ToReply, reply_object: usize, answer: &mut Memory<'_>) {
-        let words = &as_kernel_words(answer.words)[..reply.len()];
+        let words = &answer.words[..reply.len()];
         let gives = match reply.answered {
             Some(_) => answer.gives.as_slice(),
             None => &[],
@@ -585,7 +583,7 @@ struct Incoming<'m> {
     words: &'m [u64],
     received: Received,
     /// The badge of the object that number 0 is, if it is one.
-    object: Option<usize>,
+    object: Option<u64>,
 }
 
 /// How a call was made, and with that where its answer goes.
@@ -599,7 +597,7 @@ enum Asked {
 
 /// A call received on the endpoint.
 struct Call<'m> {
-    badge: usize,
+    badge: u64,
     label: usize,
     words: &'m [u64],
     arrived: Arrived,

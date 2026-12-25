@@ -55,7 +55,7 @@ pub struct ExportId {
 
 /// A capability made for a client of an export.
 pub struct Client {
-    pub badge: usize,
+    pub badge: u64,
     /// The place of the export's server in `Supervisor::servers`.
     server: usize,
     /// The component it was made for.
@@ -151,7 +151,8 @@ impl Supervisor {
         export: ExportId,
         component: &str,
     ) -> Result<(usize, Client), StartError> {
-        let badge = parent::ROUTE_BADGES | export.number << parent::EXPORT_SHIFT | self.next_client;
+        let number = (export.number as u64) << parent::EXPORT_SHIFT;
+        let badge = parent::ROUTE_BADGES | number | self.next_client;
         self.next_client += 1;
 
         let cap = new_badged(self.server_of(export).endpoint, CLIENT_RIGHTS, badge)?;
@@ -185,7 +186,7 @@ impl Supervisor {
     /// Answer instance `index`'s question which component `badge` stands
     /// for (`parent::CLIENT`): its name, if the badge is of a client of one
     /// of the instance's exports.
-    pub fn name_client(&self, index: usize, badge: usize) -> Reply {
+    pub fn name_client(&self, index: usize, badge: u64) -> Reply {
         let asker = &self.instance(index).name;
         let is_askers = |client: &Client| {
             let server = self.servers[client.server].as_ref();
@@ -199,10 +200,10 @@ impl Supervisor {
 
         let name = client.component.as_bytes();
         let name = &name[..name.len().min(parent::MAX_NAME)];
-        let mut words = vec![0usize; 1 + name.len().div_ceil(8)];
-        words[0] = name.len();
+        let mut words = vec![0; 1 + name.len().div_ceil(8)];
+        words[0] = name.len() as u64;
         for (i, &byte) in name.iter().enumerate() {
-            words[1 + i / 8] |= (byte as usize) << (8 * (i % 8));
+            words[1 + i / 8] |= u64::from(byte) << (8 * (i % 8));
         }
         Reply {
             words,

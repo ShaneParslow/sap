@@ -255,7 +255,7 @@ fn restartable(peer: Peer) {
                 results
                     .init_root::<count_results::Builder>()
                     .set_calls(answered);
-                let mut out = [0usize; 4];
+                let mut out = [0; 4];
                 let n = words::pack(&results, &mut out).expect("peer: count results fit");
                 let _ = endpoint::reply(answer, 0, &out[..n], &[]);
             }
@@ -283,9 +283,9 @@ fn tell_exports(peer: Peer) {
 /// a read of the parent's memory, which faults to the parent.
 fn call_parent(ep: usize) {
     println!("peer: running in its own address space");
-    let mut out = [0usize; 6];
+    let mut out = [0; 6];
     let reply = endpoint::call(ep, 1, &[1, 2, 3, 4, 5, 6], &[], &mut out).expect("peer: call");
-    let sum: usize = out[..reply.info.length()].iter().sum();
+    let sum: u64 = out[..reply.info.length()].iter().sum();
     endpoint::call(ep, 2, &[sum], &[], &mut []).expect("peer: report");
     // SAFETY: deliberately touches an address this process can't reach.
     let _ = unsafe { core::ptr::read_volatile(mapped::<usize>(PARENT_ONLY)) };

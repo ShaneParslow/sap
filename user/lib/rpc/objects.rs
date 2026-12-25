@@ -36,7 +36,7 @@ pub enum Entry {
     /// The capability in this number's slot.
     Adopted,
     /// The object whose capabilities have this badge.
-    Given(usize),
+    Given(u64),
 }
 
 /// The numbers of a connection that aren't used: number `n` is bit `n - 1`.
@@ -103,7 +103,7 @@ impl<'b> Objects<'b> {
 
     /// The badge of the object `number` is, an object of the server that
     /// receives on `endpoint`. None if it is nothing, or not any more.
-    pub(crate) fn badge(&self, number: u32, endpoint: usize) -> Option<usize> {
+    pub(crate) fn badge(&self, number: u32, endpoint: usize) -> Option<u64> {
         match self.entry(number)? {
             Entry::Given(badge) => Some(badge),
             Entry::Adopted => self.slot(number).badge_on(endpoint).ok().flatten(),
@@ -117,7 +117,7 @@ impl<'b> Objects<'b> {
     }
 
     /// `number`, one that wasn't used, is now the object with `badge`.
-    pub(crate) fn give(&mut self, number: u32, badge: usize) {
+    pub(crate) fn give(&mut self, number: u32, badge: u64) {
         self.set(number, Entry::Given(badge));
     }
 
@@ -243,7 +243,7 @@ impl Hosting {
     }
 
     /// Make a capability to the object with `badge` in outgoing slot `i`.
-    pub fn mint(&self, i: usize, badge: usize) -> Result<usize, Exception> {
+    pub fn mint(&self, i: usize, badge: u64) -> Result<usize, Exception> {
         assert!(
             self.outgoing != 0,
             "rpc: a server without slots to give from"

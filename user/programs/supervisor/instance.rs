@@ -135,8 +135,8 @@ impl Supervisor {
         };
 
         // It gives capabilities in some calls on both, and gets some back.
-        let parent_cap = new_badged(self.endpoint, CLIENT_RIGHTS, INSTANCE_BADGE + index);
-        let api = new_badged(self.endpoint, CLIENT_RIGHTS, API_BADGE + index);
+        let parent_cap = new_badged(self.endpoint, CLIENT_RIGHTS, INSTANCE_BADGE + index as u64);
+        let api = new_badged(self.endpoint, CLIENT_RIGHTS, API_BADGE + index as u64);
         let (Ok(parent_cap), Ok(api)) = (parent_cap, api) else {
             for cap in [parent_cap, api].into_iter().flatten() {
                 drop_original(cap);
@@ -174,7 +174,7 @@ impl Supervisor {
         &mut self,
         index: usize,
         label: usize,
-        words: &[usize],
+        words: &[u64],
         caps: usize,
     ) -> Option<Reply> {
         let first = words.first().copied().unwrap_or(0);
@@ -195,7 +195,7 @@ impl Supervisor {
                 } else {
                     println!("supervisor: {name} exited with code {first}");
                 }
-                (first == 0, End::Exited(first as u64))
+                (first == 0, End::Exited(first))
             }
 
             fault::VM | fault::USER_EXCEPTION if words.len() >= fault::LENGTH => {

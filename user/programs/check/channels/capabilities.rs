@@ -111,7 +111,7 @@ impl Test {
     }
 
     /// Make a capability with `badge` in scratch slot `i`.
-    fn make(&self, i: usize, badge: usize) -> usize {
+    fn make(&self, i: usize, badge: u64) -> usize {
         let to = self.scratch + i;
         let _ = slot(to).delete();
         let minted = slot(to).mint_from(slot(self.endpoint), rights::WRITE, badge);
@@ -120,12 +120,12 @@ impl Test {
     }
 
     /// The badge of the capability in slot `index`; `None` if it is empty.
-    fn badge(&self, index: usize) -> Option<usize> {
+    fn badge(&self, index: usize) -> Option<u64> {
         slot(index).badge_on(self.endpoint).ok().flatten()
     }
 
     /// The badges of the next message `end` receives.
-    fn receive(&self, end: &mut Channel) -> [Option<usize>; MAX_CAPABILITIES] {
+    fn receive(&self, end: &mut Channel) -> [Option<u64>; MAX_CAPABILITIES] {
         let message = end.try_receive().expect("receive").expect("a message");
         let received = message.capabilities;
         core::array::from_fn(|i| {
@@ -144,7 +144,7 @@ fn inside(cnode: usize, index: usize) -> SlotRef {
 }
 
 /// A list of badges as `Test::receive` returns them.
-fn badges<const N: usize>(list: [Option<usize>; N]) -> [Option<usize>; MAX_CAPABILITIES] {
+fn badges<const N: usize>(list: [Option<u64>; N]) -> [Option<u64>; MAX_CAPABILITIES] {
     core::array::from_fn(|i| list.get(i).copied().flatten())
 }
 
@@ -248,9 +248,9 @@ fn check_many(test: &Test) {
 
         let mut badge = first;
         for count in counts {
-            let wanted = core::array::from_fn(|i| (i < count).then_some(badge + i));
+            let wanted = core::array::from_fn(|i| (i < count).then_some(badge + i as u64));
             assert_eq!(test.receive(&mut b), wanted, "round {round}");
-            badge += count;
+            badge += count as u64;
         }
     }
 }
@@ -323,6 +323,7 @@ fn check_across_processes(info: &Env) {
     const MESSAGES: usize = 40;
     const AHEAD: usize = 3;
     let count_of = |id: usize| 8 + id % 8;
+    let badge_of = |id: u64, i: usize| id * 16 + i as u64 + 1;
     const _: () = assert!(8 + 9 + 10 + 11 > SLOTS && 12 + 13 + 14 + 15 < 2 * SLOTS);
     let (parent, mut slots) = channel_resources(info);
     let test = Test::new(&parent, &mut slots);
@@ -340,14 +341,14 @@ fn check_across_processes(info: &Env) {
                 .capabilities
                 .get(i)
                 .and_then(|index| test.badge(index));
-            assert_eq!(badge, Some(message.id as usize * 16 + i + 1), "its own");
+            assert_eq!(badge, Some(badge_of(message.id, i)), "its own");
         }
         returned += 1;
     };
 
     for id in 0..MESSAGES {
         let gives: [Give; MAX_CAPABILITIES] = core::array::from_fn(|i| {
-            let index = test.make(i, id * 16 + i + 1);
+            let index = test.make(i, badge_of(id as u64, i));
             if i % 2 == 0 {
                 Give::moved(index)
             } else {

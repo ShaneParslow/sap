@@ -30,7 +30,7 @@ use crate::support::{fails, make, make_many, ok, slot, try_retype, untyped_at_le
 /// Values every word argument takes in turn: small numbers around type
 /// codes, bit counts and slot counts, powers of two around page and table
 /// sizes, the top of user space, kernel addresses and the largest values.
-const EXTREMES: [usize; 29] = [
+const EXTREMES: [u64; 29] = [
     0,
     1,
     2,
@@ -58,8 +58,8 @@ const EXTREMES: [usize; 29] = [
     1 << 38,
     0xffff_ffc0_0000_0000,
     1 << 63,
-    usize::MAX - 1,
-    usize::MAX,
+    u64::MAX - 1,
+    u64::MAX,
 ];
 
 /// Capability addresses every capability argument takes in turn, besides
@@ -103,14 +103,14 @@ const MAX_CAPS: usize = 3;
 struct Invocation {
     target: usize,
     label: usize,
-    words: [usize; MAX_WORDS],
+    words: [u64; MAX_WORDS],
     word_count: usize,
     caps: [usize; MAX_CAPS],
     cap_count: usize,
 }
 
 impl Invocation {
-    fn new(target: usize, label: usize, words: &[usize], caps: &[usize]) -> Invocation {
+    fn new(target: usize, label: usize, words: &[u64], caps: &[usize]) -> Invocation {
         let mut invocation = Invocation {
             target,
             label,
@@ -275,15 +275,19 @@ impl Scratch {
         buffer.msg.fill(0);
         buffer.msg[..invocation.word_count]
             .copy_from_slice(&invocation.words[..invocation.word_count]);
-        buffer.caps.fill(self.cnode);
-        buffer.caps[..invocation.cap_count]
-            .copy_from_slice(&invocation.caps[..invocation.cap_count]);
+        buffer.caps.fill(self.cnode as u64);
+        let caps = &invocation.caps[..invocation.cap_count];
+        for (place, &cap) in buffer.caps.iter_mut().zip(caps) {
+            *place = cap as u64;
+        }
 
         let info = MessageInfo::new(invocation.label, extra, length);
-        let mut regs = [invocation.target, info.0, 0, 0, 0, 0, 0];
-        regs[2..6].copy_from_slice(&buffer.msg[..4]);
+        let mut regs = [invocation.target, info.to_register(), 0, 0, 0, 0, 0];
+        for (register, &word) in regs[2..6].iter_mut().zip(&buffer.msg) {
+            *register = word as usize;
+        }
         raw_syscall(syscall::CALL, &mut regs);
-        self.tally(MessageInfo(regs[1]).label() != 0);
+        self.tally(MessageInfo::from_register(regs[1]).label() != 0);
     }
 
     /// Run system call `number` with `regs` on fresh scratch objects.
@@ -357,13 +361,15 @@ fn sweep(scratch: &mut Scratch, invocation: Invocation) {
 
 /// Every invocation, with arguments naming scratch objects.
 fn invocations(s: &Scratch) -> [Invocation; 31] {
-    let all = rights::ALL;
-    let depth = RADIX;
-    let registers = [0; reg::COUNT];
+    let all = rights::ALL as u64;
+    let depth = RADIX as u64;
+    let va = VA as u64;
+    let rw = (rights::READ | rights::WRITE) as u64;
+    let endpoint = object::ENDPOINT as u64;
+    let registers = reg::COUNT as u64;
+    // The flags, how many registers, and their values.
     let mut write_registers = [0; MAX_WORDS];
-    write_registers[1] = reg::COUNT;
-    write_registers[2..].copy_from_slice(&registers);
-    let rw = rights::READ | rights::WRITE;
+    write_registers[1] = registers;
 
     [
         // CNode, on slots of the scratch CNode.
@@ -393,18 +399,18 @@ fn invocations(s: &Scratch) -> [Invocation; 31] {
         Invocation::new(
             s.region,
             label::UNTYPED_RETYPE,
-            &[object::ENDPOINT, 0, 2, depth, 1],
+            &[endpoint, 0, 2, depth, 1],
             &[s.cnode],
         ),
         // Thread.
         Invocation::new(
             s.thread,
             label::TCB_CONFIGURE,
-            &[VA],
+            &[va],
             &[s.cnode, s.space, s.frame],
         ),
         Invocation::new(s.thread, label::TCB_WRITE_REGISTERS, &write_registers, &[]),
-        Invocation::new(s.thread, label::TCB_READ_REGISTERS, &[reg::COUNT], &[]),
+        Invocation::new(s.thread, label::TCB_READ_REGISTERS, &[registers], &[]),
         Invocation::new(s.thread, label::TCB_RESUME, &[], &[]),
         Invocation::new(s.thread, label::TCB_SUSPEND, &[], &[]),
         Invocation::new(
@@ -428,9 +434,9 @@ fn invocations(s: &Scratch) -> [Invocation; 31] {
             &[root_task::slot::TCB],
         ),
         // Address spaces.
-        Invocation::new(s.table, label::PAGE_TABLE_MAP, &[VA, 0], &[s.space]),
+        Invocation::new(s.table, label::PAGE_TABLE_MAP, &[va, 0], &[s.space]),
         Invocation::new(s.table, label::PAGE_TABLE_UNMAP, &[], &[]),
-        Invocation::new(s.frame, label::FRAME_MAP, &[VA, rw, 0], &[s.space]),
+        Invocation::new(s.frame, label::FRAME_MAP, &[va, rw, 0], &[s.space]),
         Invocation::new(s.frame, label::FRAME_UNMAP, &[], &[]),
         Invocation::new(s.frame, label::FRAME_GET_ADDRESS, &[], &[]),
         Invocation::new(
@@ -477,7 +483,7 @@ fn system_calls(s: &mut Scratch) {
         syscall::NB_RECV,
         syscall::REPLY,
     ];
-    let info = MessageInfo::new(1, 0, 0).0;
+    let info = MessageInfo::new(1, 0, 0).to_register();
     let cptrs: [usize; 26] = {
         let mut all = [0; 26];
         all[..13].copy_from_slice(&CPTRS);
@@ -493,7 +499,7 @@ fn system_calls(s: &mut Scratch) {
             s.run_syscall(number, [s.endpoint, info, 0, 0, 0, 0, a6]);
         }
         for a1 in EXTREMES {
-            s.run_syscall(number, [s.endpoint, a1, 0, 0, 0, 0, s.reply]);
+            s.run_syscall(number, [s.endpoint, a1 as usize, 0, 0, 0, 0, s.reply]);
         }
     }
 

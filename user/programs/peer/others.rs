@@ -63,7 +63,7 @@ impl Others {
 
 /// A capability that was given, to give back: an object of this server's with badge `own`,
 /// or whatever arrived in slot `arrived`.
-fn returned(own: Option<usize>, arrived: Option<usize>) -> Option<Sent> {
+fn returned(own: Option<u64>, arrived: Option<usize>) -> Option<Sent> {
     let arrived = arrived.map(|arrived| Give::copy(arrived).into());
     own.map(Sent::object).or(arrived)
 }
@@ -187,7 +187,7 @@ impl Server for Others {
         mut results: who_am_i_results::Builder,
         _: &mut Gives,
     ) -> Result<(), Exception> {
-        results.set_badge(request.badge as u64);
+        results.set_badge(request.badge);
         Ok(())
     }
 
@@ -212,7 +212,7 @@ impl Server for Others {
     ) -> Result<(), Exception> {
         let given = request.capabilities();
         if let Some(badge) = params.calls_own(&given) {
-            results.set_badge(badge as u64);
+            results.set_badge(badge);
             return Ok(());
         }
 

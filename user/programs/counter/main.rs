@@ -31,18 +31,24 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     let startup = unsafe { startup::record(a0) };
     let segments = [startup::bootstrap(startup)];
     let reader = Reader::new(SegmentArray::new(&segments), ReaderOptions::new());
-    let bootstrap = reader.get_root::<counter_bootstrap::Reader>().expect("counter: bootstrap message");
+    let bootstrap = reader
+        .get_root::<counter_bootstrap::Reader>()
+        .expect("counter: bootstrap message");
     let import = |index: u32| startup::import(startup, index).expect("counter: no such import");
     print::set_log(import(bootstrap.get_log()));
     let service = import(bootstrap.get_service());
 
     for _ in 0..bootstrap.get_calls() {
-        let mut out = [0usize; 4];
-        let reply = endpoint::call(service, restartable::COUNT, &[], &[], &mut out).expect("counter: call the service");
+        let mut out = [0; 4];
+        let reply = endpoint::call(service, restartable::COUNT, &[], &[], &mut out)
+            .expect("counter: call the service");
         assert_eq!(reply.info.label(), 0, "counter: the service refused");
         let segment = [words::bytes(&out[..reply.info.length()])];
         let message = words::reader(&segment);
-        let calls = message.get_root::<count_results::Reader>().expect("counter: the results").get_calls();
+        let calls = message
+            .get_root::<count_results::Reader>()
+            .expect("counter: the results")
+            .get_calls();
         println!("the service has answered {calls} calls");
     }
     sap_rt::exit(0)

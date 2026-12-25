@@ -263,7 +263,7 @@ fn quiet() {
 
 /// The bits signalled to `ntfn`, once there are any; none if there are none
 /// for a while, some hundred times as long as an interrupt takes.
-fn wait_for(ntfn: usize) -> Option<usize> {
+fn wait_for(ntfn: usize) -> Option<u64> {
     let start = clock();
     while clock() - start < 20_000_000 {
         if let Some(bits) = ok("poll", notification::poll(ntfn)) {

@@ -101,7 +101,7 @@ enum Side {
 /// A channel, until neither end uses it.
 pub struct Channel {
     /// Its number, by which both ends name it, never used again.
-    id: usize,
+    id: u64,
     /// The names of the two components, the server's none if that is the supervisor
     /// itself, and whether each may still use its end. The server's counts from the
     /// start: it is yet to accept it.
@@ -113,7 +113,7 @@ pub struct Channel {
     /// The server's notification, and the bit of it that says that the client
     /// is gone, different for each channel of a server.
     notification: usize,
-    hang_up: usize,
+    hang_up: u64,
     /// The number of the overhead that pays for it, its client's, and the
     /// memory it is made from.
     pub payer: usize,
@@ -127,7 +127,7 @@ pub struct Channel {
 
 impl Channel {
     /// The badge the client calls the server with on this channel.
-    fn badge(&self) -> usize {
+    fn badge(&self) -> u64 {
         parent::CONNECTION_BADGES + self.id
     }
 
@@ -243,11 +243,11 @@ struct Called {
 pub struct OwnEnds(pub Rc<RefCell<Supervisor>>);
 
 impl Ends for OwnEnds {
-    fn take(&mut self, badge: usize, first: usize) -> Option<Taken> {
+    fn take(&mut self, badge: u64, first: usize) -> Option<Taken> {
         self.0.borrow_mut().take_own_end(badge, first)
     }
 
-    fn give_back(&mut self, id: usize) {
+    fn give_back(&mut self, id: u64) {
         self.0.borrow_mut().close_own_end(id);
     }
 }
@@ -259,7 +259,7 @@ fn make_objects(
     chunk: usize,
     first: usize,
     notification: usize,
-    hang_up: usize,
+    hang_up: u64,
 ) -> Result<(), sap_rt::sys::Error> {
     let make = |object_type, size_bits, place, count| {
         untyped::retype(chunk, object_type, size_bits, slot(first + place), count)
@@ -350,7 +350,7 @@ impl Supervisor {
 
     /// Answer instance `index`'s `parent::TAKE_END`: its end of channel `id`,
     /// which it opened.
-    pub fn take_end(&mut self, index: usize, id: usize) -> Reply {
+    pub fn take_end(&mut self, index: usize, id: u64) -> Reply {
         let asker = &self.instance(index).name;
         let mut channels = self.channels.iter();
         let opened = channels.position(|channel| {
@@ -380,7 +380,7 @@ impl Supervisor {
                 used | if is_its { channel.hang_up } else { 0 }
             });
         // None if the server's notification has no bit left.
-        let hang_up = 1usize.checked_shl(used.trailing_ones())?;
+        let hang_up = 1u64.checked_shl(used.trailing_ones())?;
 
         let overhead = self.overhead(&client).ok()?;
         let (payer, account) = (overhead.id, overhead.account);
@@ -419,7 +419,7 @@ impl Supervisor {
 
     /// Answer instance `index`'s `parent::ACCEPT_CHANNEL`: its end of the
     /// channel that the client with `badge` opened to it.
-    pub fn accept_channel(&mut self, index: usize, badge: usize) -> Reply {
+    pub fn accept_channel(&mut self, index: usize, badge: u64) -> Reply {
         let asker = Some(self.instance(index).name.clone());
         let Some(opened) = self.accepted(asker, badge) else {
             return refused();
@@ -431,7 +431,7 @@ impl Supervisor {
 
     /// The channel, by its place, that the client with `badge` opened to `server`, which
     /// accepts it now.
-    fn accepted(&mut self, server: Option<String>, badge: usize) -> Option<usize> {
+    fn accepted(&mut self, server: Option<String>, badge: u64) -> Option<usize> {
         let mut channels = self.channels.iter();
         let opened = channels.position(|channel| {
             channel.badge() == badge
@@ -447,7 +447,7 @@ impl Supervisor {
     /// Put the supervisor's own end of the channel that the client with `badge` opened to
     /// it, with what it receives into, into the empty slots from `first`
     /// (`Ends::take`).
-    fn take_own_end(&mut self, badge: usize, first: usize) -> Option<Taken> {
+    fn take_own_end(&mut self, badge: u64, first: usize) -> Option<Taken> {
         let opened = self.accepted(None, badge)?;
         let channel = &self.channels[opened];
         let taken = Taken {
@@ -470,7 +470,7 @@ impl Supervisor {
     }
 
     /// The supervisor doesn't use its own end of channel `id` any more.
-    fn close_own_end(&mut self, id: usize) {
+    fn close_own_end(&mut self, id: u64) {
         let mut channels = self.channels.iter_mut();
         let is_it = |channel: &&mut Channel| channel.id == id && channel.server.is_none();
         if let Some(channel) = channels.find(is_it) {
@@ -481,7 +481,7 @@ impl Supervisor {
 
     /// Answer instance `index`'s `parent::TAKE_BUFFER`: what it receives into on channel
     /// `id`, which it accepted.
-    pub fn take_buffer(&mut self, index: usize, id: usize) -> Reply {
+    pub fn take_buffer(&mut self, index: usize, id: u64) -> Reply {
         let asker = &self.instance(index).name;
         let mut channels = self.channels.iter();
         let accepted = channels.find(|channel| {
@@ -503,7 +503,7 @@ impl Supervisor {
     /// The answer that gives `side` its end of channel `index`. If it can't be
     /// given, because whoever pays for the server took back the memory of its
     /// notification, that end is closed.
-    fn give_end(&mut self, index: usize, side: Side, words: Vec<usize>) -> Reply {
+    fn give_end(&mut self, index: usize, side: Side, words: Vec<u64>) -> Reply {
         let outgoing = self.outgoing..self.outgoing + channel::CAPABILITIES;
         let channel = &mut self.channels[index];
         if channel.copy_end(side, outgoing.start).is_ok() {
@@ -527,7 +527,7 @@ impl Supervisor {
 
     /// Instance `index` doesn't use its end of channel `id` any more
     /// (`parent::CLOSE_CHANNEL`).
-    pub fn close_channel(&mut self, index: usize, id: usize) -> Reply {
+    pub fn close_channel(&mut self, index: usize, id: u64) -> Reply {
         let asker = self.instance(index).name.clone();
         if let Some(channel) = self.channels.iter_mut().find(|channel| channel.id == id) {
             if channel.client == asker {

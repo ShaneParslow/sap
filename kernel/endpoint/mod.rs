@@ -73,7 +73,7 @@ pub struct Rights {
 pub unsafe fn send(
     ep: *mut Endpoint,
     sender: *mut Tcb,
-    badge: usize,
+    badge: u64,
     rights: Rights,
     call: bool,
     blocking: bool,
@@ -193,7 +193,7 @@ pub unsafe fn recv(ep: *mut Endpoint, receiver: *mut Tcb, reply: *mut Reply, blo
 /// # Safety
 /// `receiver` must be a live TCB, not queued anywhere, with no reference to
 /// its registers live.
-pub unsafe fn deliver_signal(receiver: *mut Tcb, bits: usize) {
+pub unsafe fn deliver_signal(receiver: *mut Tcb, bits: u64) {
     // SAFETY: per the caller's guarantee.
     unsafe { received(receiver, bits, MessageInfo(0), recv_source::NOTIFICATION) };
 }
@@ -264,7 +264,7 @@ unsafe fn after_delivery(
 /// # Safety
 /// `receiver` must be live and blocked on receive, with no reference to its
 /// registers live.
-pub unsafe fn wake_bound(receiver: *mut Tcb, bits: usize) {
+pub unsafe fn wake_bound(receiver: *mut Tcb, bits: u64) {
     // SAFETY: `receiver` is live and blocked on receive (caller's
     // guarantee).
     unsafe { cancel(receiver) };

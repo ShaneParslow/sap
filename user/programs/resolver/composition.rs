@@ -41,8 +41,7 @@ fn is_one(cap: usize) -> bool {
         &give,
         &mut interface,
     );
-    reply.is_ok_and(|reply| reply.info.label() == 0)
-        && interface[0] as u64 == compositions::INTERFACE
+    reply.is_ok_and(|reply| reply.info.label() == 0) && interface[0] == compositions::INTERFACE
 }
 
 /// The resolver's channel to its supervisor.

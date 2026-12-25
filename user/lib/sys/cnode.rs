@@ -27,7 +27,7 @@ pub struct Identity {
 /// (`SlotRef::sender_on`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sender {
-    pub badge: usize,
+    pub badge: u64,
     /// `sap_abi::rights`: WRITE, and whether capabilities can go with messages
     /// (GRANT) and come with replies (GRANT_REPLY).
     pub rights: usize,
@@ -72,14 +72,14 @@ impl SlotRef {
     pub fn copy_from(self, src: SlotRef, rights: usize) -> Result<(), Error> {
         let mut words = [0; cnode_copy::COPY_LENGTH];
         self.fill_copy(&mut words, src);
-        words[cnode_copy::RIGHTS] = rights;
+        words[cnode_copy::RIGHTS] = rights as u64;
         invoke(self.root, label::CNODE_COPY, &words, &[src.root]).map(drop)
     }
 
-    pub fn mint_from(self, src: SlotRef, rights: usize, data: usize) -> Result<(), Error> {
+    pub fn mint_from(self, src: SlotRef, rights: usize, data: u64) -> Result<(), Error> {
         let mut words = [0; cnode_copy::MINT_LENGTH];
         self.fill_copy(&mut words, src);
-        words[cnode_copy::RIGHTS] = rights;
+        words[cnode_copy::RIGHTS] = rights as u64;
         words[cnode_copy::DATA] = data;
         invoke(self.root, label::CNODE_MINT, &words, &[src.root]).map(drop)
     }
@@ -104,10 +104,10 @@ impl SlotRef {
     pub fn identify(self) -> Result<Identity, Error> {
         let r = invoke(self.root, label::CNODE_IDENTIFY, &self.slot_words(), &[])?;
         Ok(Identity {
-            object_type: r[identify::OBJECT_TYPE],
-            flags: r[identify::FLAGS],
-            size_bits: r[identify::SIZE_BITS],
-            paddr: r[identify::PADDR],
+            object_type: r[identify::OBJECT_TYPE] as usize,
+            flags: r[identify::FLAGS] as usize,
+            size_bits: r[identify::SIZE_BITS] as usize,
+            paddr: r[identify::PADDR] as usize,
         })
     }
 
@@ -115,7 +115,7 @@ impl SlotRef {
     /// an endpoint this thread may receive on; none if it is any other
     /// capability. This is how a server recognises an object of its own
     /// that a client passes to it.
-    pub fn badge_on(self, endpoint: usize) -> Result<Option<usize>, Error> {
+    pub fn badge_on(self, endpoint: usize) -> Result<Option<u64>, Error> {
         let sender = self.sender_on(endpoint)?;
         Ok(sender.map(|sender| sender.badge))
     }
@@ -126,25 +126,25 @@ impl SlotRef {
         let r = invoke(self.root, label::CNODE_READ_BADGE, &words, &[endpoint])?;
         let sender = Sender {
             badge: r[cnode_read_badge::BADGE],
-            rights: r[cnode_read_badge::RIGHTS],
+            rights: r[cnode_read_badge::RIGHTS] as usize,
         };
         Ok((sender.rights != 0).then_some(sender))
     }
 
     /// The message words naming this slot (`sap_abi::args::cnode_slot`).
-    fn slot_words(self) -> [usize; cnode_slot::LENGTH] {
+    fn slot_words(self) -> [u64; cnode_slot::LENGTH] {
         let mut words = [0; cnode_slot::LENGTH];
-        words[cnode_slot::INDEX] = self.index;
-        words[cnode_slot::DEPTH] = self.depth;
+        words[cnode_slot::INDEX] = self.index as u64;
+        words[cnode_slot::DEPTH] = self.depth as u64;
         words
     }
 
     /// Fill in the destination (this slot) and source words of a copy,
     /// mint or move (`sap_abi::args::cnode_copy`).
-    fn fill_copy(self, words: &mut [usize], src: SlotRef) {
-        words[cnode_copy::DEST_INDEX] = self.index;
-        words[cnode_copy::DEST_DEPTH] = self.depth;
-        words[cnode_copy::SOURCE_INDEX] = src.index;
-        words[cnode_copy::SOURCE_DEPTH] = src.depth;
+    fn fill_copy(self, words: &mut [u64], src: SlotRef) {
+        words[cnode_copy::DEST_INDEX] = self.index as u64;
+        words[cnode_copy::DEST_DEPTH] = self.depth as u64;
+        words[cnode_copy::SOURCE_INDEX] = src.index as u64;
+        words[cnode_copy::SOURCE_DEPTH] = src.depth as u64;
     }
 }

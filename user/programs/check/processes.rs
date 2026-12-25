@@ -231,7 +231,7 @@ pub fn check_process(info: &Env) {
     );
     peer.start().expect("start the peer");
 
-    let mut words = [0usize; 8];
+    let mut words = [0; 8];
     let first = endpoint::recv(ep, reply, &mut words).expect("receive the peer's call");
     assert_eq!(
         (first.badge, first.info.label(), first.info.length()),
@@ -251,7 +251,7 @@ pub fn check_process(info: &Env) {
         endpoint::reply_recv(ep, reply, 0, &[], &[], &mut words).expect("receive the peer's fault");
     assert_eq!(
         (fault_msg.info.label(), words[fault::ADDRESS]),
-        (fault::VM, scratch),
+        (fault::VM, scratch as u64),
         "the peer's read should fault"
     );
     expect(
@@ -514,7 +514,7 @@ fn start_on(
 /// `Restartable.count` on `cap`: how many calls the serving process has
 /// answered; or the call's error.
 pub fn count(cap: usize) -> Result<u64, usize> {
-    let mut out = [0usize; 4];
+    let mut out = [0; 4];
     let reply = endpoint::call(cap, restartable::COUNT, &[], &[], &mut out).map_err(|e| e.0)?;
     assert_eq!(reply.info.label(), 0, "count");
     let segment = [words::bytes(&out[..reply.info.length()])];
@@ -979,7 +979,7 @@ pub fn check_log(info: &Env) {
     );
 
     let label = |r: Result<endpoint::Received, Error>| r.expect("a call").info.label();
-    let mut out = [0usize; 8];
+    let mut out = [0; 8];
     let asked = endpoint::call(process_slot::PARENT, parent::CLIENT, &[1], &[], &mut out);
     assert_eq!(
         label(asked),

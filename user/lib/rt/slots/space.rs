@@ -45,8 +45,8 @@ pub const MAX_RADIX: usize = 12;
 const ROOT_DEPTH: usize = WORD - NUMBER_BITS;
 
 /// What `cnode_copy::DATA` is for a guard of `bits` zero bits.
-const fn zero_guard(bits: usize) -> usize {
-    bits
+const fn zero_guard(bits: usize) -> u64 {
+    bits as u64
 }
 
 /// Put a root above the program's CNode of 2^`radix` slots, made from the

@@ -9,7 +9,7 @@ use core::ptr;
 use sap_abi::error;
 use sap_abi::message::{MAX_EXTRA_CAPS, MAX_MESSAGE_LENGTH, MESSAGE_REGISTERS, MessageInfo};
 use sap_abi::syscall::recv_source;
-use sap_abi::syscall::register::ipc::{BADGE, ERROR, FIRST_MESSAGE, INFO, SOURCE};
+use sap_abi::syscall::register::ipc::{BADGE, ERROR, INFO, SOURCE, message_register};
 
 use crate::thread::{self, Tcb};
 use crate::{cspace, slots};
@@ -31,12 +31,12 @@ pub unsafe fn set_error(tcb: *mut Tcb, code: usize) {
 ///
 /// # Safety
 /// As for `set_error`.
-pub(super) unsafe fn received(tcb: *mut Tcb, badge: usize, info: MessageInfo, source: usize) {
+pub(super) unsafe fn received(tcb: *mut Tcb, badge: u64, info: MessageInfo, source: usize) {
     // SAFETY: per the caller's guarantee; each write makes its own
     // short-lived reference to the registers.
     unsafe {
-        (*tcb).context.set_result(BADGE, badge);
-        (*tcb).context.set_result(INFO, info.0);
+        (*tcb).context.set_word(BADGE, badge);
+        (*tcb).context.set_result(INFO, info.to_register());
         (*tcb).context.set_result(SOURCE, source);
         (*tcb).context.set_result(ERROR, error::OK);
     }
@@ -52,7 +52,7 @@ pub(super) unsafe fn received(tcb: *mut Tcb, badge: usize, info: MessageInfo, so
 /// # Safety
 /// `from` and `to` must be distinct live TCBs, with no reference to either's
 /// registers live.
-pub(super) unsafe fn transfer(from: *mut Tcb, to: *mut Tcb, badge: usize, grant: bool) {
+pub(super) unsafe fn transfer(from: *mut Tcb, to: *mut Tcb, badge: u64, grant: bool) {
     // SAFETY: `from` is live (caller's guarantee); one field.
     let faulted = unsafe { (*from).fault.is_some() };
     if faulted {
@@ -63,7 +63,7 @@ pub(super) unsafe fn transfer(from: *mut Tcb, to: *mut Tcb, badge: usize, grant:
         for (i, word) in words.iter().enumerate() {
             // SAFETY: `to` is live, its registers referred to by nothing
             // else; one write.
-            unsafe { (*to).context.set_result(FIRST_MESSAGE + i, *word) };
+            unsafe { (*to).context.set_word(message_register(i), *word) };
         }
         // SAFETY: as above.
         unsafe { received(to, badge, info, recv_source::MESSAGE) };
@@ -72,14 +72,14 @@ pub(super) unsafe fn transfer(from: *mut Tcb, to: *mut Tcb, badge: usize, grant:
 
     // SAFETY: `from` is live, its registers referred to by nothing else;
     // one read.
-    let info = MessageInfo(unsafe { (*from).context.arg(INFO) });
+    let info = MessageInfo::from_register(unsafe { (*from).context.arg(INFO) });
     let mut length = info.length().min(MAX_MESSAGE_LENGTH);
     for i in 0..length.min(MESSAGE_REGISTERS) {
         // SAFETY: as above, one read of `from`'s and one write of `to`'s
         // registers; the two threads are distinct.
         unsafe {
-            let word = (*from).context.arg(FIRST_MESSAGE + i);
-            (*to).context.set_result(FIRST_MESSAGE + i, word);
+            let word = (*from).context.word(message_register(i));
+            (*to).context.set_word(message_register(i), word);
         }
     }
 
@@ -95,8 +95,8 @@ pub(super) unsafe fn transfer(from: *mut Tcb, to: *mut Tcb, badge: usize, grant:
                 // share, and `ptr::copy` allows the buffers to overlap, as
                 // they may if userspace made them the same memory.
                 unsafe {
-                    let src_words = (&raw const (*src).msg).cast::<usize>();
-                    let dst_words = (&raw mut (*dst).msg).cast::<usize>();
+                    let src_words = (&raw const (*src).msg).cast::<u64>();
+                    let dst_words = (&raw mut (*dst).msg).cast::<u64>();
                     let src = src_words.add(MESSAGE_REGISTERS);
                     let dst = dst_words.add(MESSAGE_REGISTERS);
                     ptr::copy(src, dst, count);
@@ -140,17 +140,21 @@ unsafe fn transfer_caps(from: *mut Tcb, to: *mut Tcb, requested: usize) -> usize
     // SAFETY: as above; one field each.
     let to_root = unsafe { thread::cspace(to) };
     // SAFETY: a valid IPC buffer (above); one field each.
-    let window_root = unsafe { (*dst).receive_root };
-    // SAFETY: as above.
-    let window_index = unsafe { (*dst).receive_index };
-    // SAFETY: as above.
-    let window_depth = unsafe { (*dst).receive_depth };
-    // SAFETY: as above.
-    let room = unsafe { (*dst).receive_count };
+    let window = unsafe {
+        [
+            (*dst).receive_root,
+            (*dst).receive_index,
+            (*dst).receive_depth,
+            (*dst).receive_count,
+        ]
+    };
+    let [Ok(window_root), Ok(index), Ok(depth), Ok(room)] = window.map(usize::try_from) else {
+        return 0;
+    };
     let Ok((_, window_root)) = cspace::lookup_cap(to_root, window_root) else {
         return 0;
     };
-    let Ok(first) = cspace::lookup_place(window_root, window_index, window_depth) else {
+    let Ok(first) = cspace::lookup_place(window_root, index, depth) else {
         return 0;
     };
 
@@ -169,7 +173,9 @@ unsafe fn transfer_caps(from: *mut Tcb, to: *mut Tcb, requested: usize) -> usize
         }
 
         // SAFETY: a valid IPC buffer; one field.
-        let cptr = unsafe { (*src).caps[sent] };
+        let Ok(cptr) = usize::try_from(unsafe { (*src).caps[sent] }) else {
+            break;
+        };
         let Ok((slot, cap)) = cspace::lookup_cap(from_root, cptr) else {
             break;
         };

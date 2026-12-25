@@ -355,7 +355,7 @@ pub fn load(
     SlotRef::new(parent.cnode, guarded).mint_from(
         SlotRef::new(parent.cnode, cnode),
         rights::ALL,
-        guard,
+        guard as u64,
     )?;
 
     tcb::configure(thread, guarded, root, Some((buffer, layout.ipc_buffer)))?;

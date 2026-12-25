@@ -3,7 +3,7 @@
 //! what no client would, and then is itself a server whose replies make no
 //! sense.
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use sap_channel::Channel;
 use sap_interfaces::calls_capnp::BADGE;
@@ -193,7 +193,7 @@ impl Test {
 
         let capability = take(1);
         let rights = rights::WRITE | rights::GRANT | rights::GRANT_REPLY;
-        let minted = slot(capability).mint_from(slot(ep), rights, BADGE as usize);
+        let minted = slot(capability).mint_from(slot(ep), rights, BADGE);
         expect("the peer's object", minted, Ok(()));
 
         let window = Window {
@@ -223,7 +223,7 @@ impl Test {
     }
 
     /// Make a capability with `badge` in scratch slot `i`.
-    fn make(&self, i: usize, badge: usize) -> usize {
+    fn make(&self, i: usize, badge: u64) -> usize {
         let to = self.scratch + i;
         let _ = slot(to).delete();
         let minted = slot(to).mint_from(slot(self.endpoint), rights::WRITE, badge);
@@ -232,7 +232,7 @@ impl Test {
     }
 
     /// The badge of the capability in slot `index`; `None` if it is empty.
-    fn badge(&self, index: usize) -> Option<usize> {
+    fn badge(&self, index: usize) -> Option<u64> {
         slot(index).badge_on(self.endpoint).ok().flatten()
     }
 
@@ -588,7 +588,7 @@ fn check_bad_calls(test: &Test) -> usize {
         match round % 3 {
             0 => {
                 len = random.below(MAX_MESSAGE_LENGTH + 1);
-                message[..len].fill_with(|| random.next() as usize);
+                message[..len].fill_with(|| random.next());
             }
             1 => {
                 for _ in 0..=random.below(3) {
@@ -598,7 +598,7 @@ fn check_bad_calls(test: &Test) -> usize {
             _ => len = random.below(good_len),
         }
 
-        let mut answer = [0usize; MAX_MESSAGE_LENGTH];
+        let mut answer = [0; MAX_MESSAGE_LENGTH];
         let gives = [Give::copy(test.endpoint)];
         let gives = &gives[..round / 3 % 2];
         let capability = test.object.capability;
@@ -624,15 +624,15 @@ fn check_bad_calls(test: &Test) -> usize {
 }
 
 /// Whether the RPC message in `answer` says that the call failed.
-pub fn is_exception(answer: &[usize]) -> bool {
+pub fn is_exception(answer: &[u64]) -> bool {
     // The return's first word, after those that lead to it, ends in its kind.
-    const EXCEPTION: usize = 1;
+    const EXCEPTION: u64 = 1;
     answer[3] >> 48 == EXCEPTION
 }
 
 /// The message that the call `call` makes on the object it is given, which answers
 /// nothing that makes sense: its words, and how many.
-pub fn record(info: &Env, call: impl FnOnce(Object)) -> ([usize; MAX_MESSAGE_LENGTH], usize) {
+pub fn record(info: &Env, call: impl FnOnce(Object)) -> ([u64; MAX_MESSAGE_LENGTH], usize) {
     let (parent, mut slots) = channel_resources(info);
     let puppet = Puppet::new(&parent, &mut slots, Window::NONE);
     let recorded = puppet.record(call);
@@ -655,7 +655,7 @@ static REPLY: Exchange = Exchange::new();
 struct Exchange {
     label: AtomicUsize,
     len: AtomicUsize,
-    words: [AtomicUsize; MAX_MESSAGE_LENGTH],
+    words: [AtomicU64; MAX_MESSAGE_LENGTH],
 }
 
 impl Exchange {
@@ -663,11 +663,11 @@ impl Exchange {
         Exchange {
             label: AtomicUsize::new(0),
             len: AtomicUsize::new(0),
-            words: [const { AtomicUsize::new(0) }; MAX_MESSAGE_LENGTH],
+            words: [const { AtomicU64::new(0) }; MAX_MESSAGE_LENGTH],
         }
     }
 
-    fn set(&self, label: usize, words: &[usize]) {
+    fn set(&self, label: usize, words: &[u64]) {
         self.label.store(label, Ordering::Relaxed);
         self.len.store(words.len(), Ordering::Relaxed);
         for (to, &word) in self.words.iter().zip(words) {
@@ -676,7 +676,7 @@ impl Exchange {
     }
 
     /// The label, the words and how many of them count.
-    fn get(&self) -> (usize, [usize; MAX_MESSAGE_LENGTH], usize) {
+    fn get(&self) -> (usize, [u64; MAX_MESSAGE_LENGTH], usize) {
         let words = core::array::from_fn(|i| self.words[i].load(Ordering::Relaxed));
         let len = self.len.load(Ordering::Relaxed);
         (self.label.load(Ordering::Relaxed), words, len)
@@ -706,7 +706,7 @@ impl Puppet {
     }
 
     /// The message that the call `call` makes on it is.
-    fn record(&self, call: impl FnOnce(Object)) -> ([usize; MAX_MESSAGE_LENGTH], usize) {
+    fn record(&self, call: impl FnOnce(Object)) -> ([u64; MAX_MESSAGE_LENGTH], usize) {
         REPLY.set(label::MESSAGE, &[]);
         call(self.object);
         let (received, words, len) = RECEIVED.get();
@@ -720,7 +720,7 @@ impl Puppet {
 extern "C" fn puppet(ep: usize, _: usize, _: usize) -> ! {
     let (reply, given) = (ep + 1, ep + 2);
     loop {
-        let mut words = [0usize; MAX_MESSAGE_LENGTH];
+        let mut words = [0; MAX_MESSAGE_LENGTH];
         let Ok(message) = endpoint::recv(ep, reply, &mut words) else {
             continue;
         };
@@ -739,7 +739,7 @@ fn check_bad_replies(test: &Test) {
         let _ = calls::Client(object)
             .reverse(&mut words(), |mut params, _| params.set_text("good reply"));
     });
-    let mut good = [0usize; MAX_MESSAGE_LENGTH];
+    let mut good = [0; MAX_MESSAGE_LENGTH];
     let capability = test.object.capability;
     let reply = endpoint::call(
         capability,
@@ -781,7 +781,7 @@ fn check_bad_replies(test: &Test) {
         match round % 3 {
             0 => {
                 len = random.below(MAX_MESSAGE_LENGTH + 1);
-                message[..len].fill_with(|| random.next() as usize);
+                message[..len].fill_with(|| random.next());
             }
             1 => message[random.below(good_len)] ^= 1 << random.below(64),
             _ => len = random.below(good_len),

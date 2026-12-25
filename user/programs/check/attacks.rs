@@ -185,12 +185,13 @@ fn send_shared_lists(info: &Env, lists: usize) {
     // or list is; a struct pointer's high half starts with the words of data
     // the struct has before its pointers. The bootstrap is the third.
     let component = CALL_WORDS + 1 + (words[CALL_WORDS] as u32 >> 2) as usize;
-    let data = words[CALL_WORDS] >> 32 & 0xffff;
+    let data = (words[CALL_WORDS] >> 32 & 0xffff) as usize;
     let bootstrap = component + data + 2;
 
     let to_list = |from: usize, list: usize| {
-        const OF_POINTERS: usize = 6;
-        1 | (list - from - 1) << 2 | OF_POINTERS << 32 | LENGTH << 35
+        const OF_POINTERS: u64 = 6;
+        let offset = (list - from - 1) as u64;
+        1 | offset << 2 | OF_POINTERS << 32 | (LENGTH as u64) << 35
     };
     words[bootstrap] = to_list(bootstrap, end_of_message);
     for list in 0..lists {

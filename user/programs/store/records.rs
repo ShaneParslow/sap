@@ -63,7 +63,7 @@ impl Records for Graph {
         let hash = value.hash.as_chunks().0.iter();
         head.extend(hash.map(|&bytes| u64::from_le_bytes(bytes)));
         for link in &value.links {
-            head.extend([link.word as u64, link.to.badge() as u64]);
+            head.extend([link.word as u64, link.to.badge()]);
         }
         Some((number, &value.words))
     }
@@ -100,7 +100,7 @@ pub fn add(graph: &mut Graph, number: u64, head: &[u64], body: &[u64]) -> Result
                 return Err(Error::Damaged);
             }
             let links = links.as_chunks().0.iter().map(|&[word, badge]| {
-                let to = Object::from_badge(badge as usize).ok_or(Error::Damaged)?;
+                let to = Object::from_badge(badge).ok_or(Error::Damaged)?;
                 let word = word as usize;
                 let is_valid = word < body.len() && !to.is_temporary();
                 is_valid.then_some(Link { word, to }).ok_or(Error::Damaged)

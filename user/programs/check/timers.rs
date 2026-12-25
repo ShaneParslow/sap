@@ -11,7 +11,7 @@ use sap_rt::{account, notification, println, slots, sys, untyped};
 use crate::{Env, untyped_at_least};
 
 /// The badge the timer signals with.
-const BADGE: usize = 0b100;
+const BADGE: u64 = 0b100;
 
 pub fn check_timers(info: &Env) {
     let used = || (account::usage(info.account), slots::in_use());

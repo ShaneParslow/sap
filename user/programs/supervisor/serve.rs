@@ -47,7 +47,7 @@ impl Serve for Service {
     /// Answer a call on an object of the supervisor's, if it is still there.
     fn call(&mut self, request: &Request<'_>, answer: Answer<'_>) -> Answered {
         let supervisor = &mut *self.0.borrow_mut();
-        let index = request.badge & BADGE_INDEX;
+        let index = (request.badge & BADGE_INDEX) as usize;
         let composed = supervisor.composed.get(index).and_then(Option::as_ref);
         match request.badge & !BADGE_INDEX {
             API_BADGE if supervisor.is_running(index) => {
@@ -91,7 +91,7 @@ impl Serve for Service {
         }
 
         let supervisor = &mut *self.0.borrow_mut();
-        let index = message.badge & BADGE_INDEX;
+        let index = (message.badge & BADGE_INDEX) as usize;
         if !supervisor.is_running(index) {
             println!(
                 "supervisor: ignored a message with label {} from an instance that is gone",
@@ -115,7 +115,7 @@ impl Serve for Service {
 /// A plain message that answers an instance.
 pub struct Reply {
     pub label: usize,
-    pub words: Vec<usize>,
+    pub words: Vec<u64>,
     pub gives: Vec<Give>,
 }
 

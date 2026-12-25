@@ -753,7 +753,6 @@ fn check_damaged_writes(info: &Env, client: &Client, top: usize) -> usize {
     });
     assert!(called.is_err());
     slots::free(nowhere);
-    let good = good.map(|word| word as usize);
     let used = good.iter().rposition(|&word| word != 0).expect("a call") + 1;
 
     let mut random = Random(11);
@@ -767,7 +766,7 @@ fn check_damaged_writes(info: &Env, client: &Client, top: usize) -> usize {
             0 if round == 0 => {}
             0 => {
                 len = random.below(MAX_MESSAGE_LENGTH + 1);
-                message[used / 2..].fill_with(|| random.next() as usize);
+                message[used / 2..].fill_with(|| random.next());
             }
             1 => len = random.below(used),
             kind => {
@@ -787,7 +786,7 @@ fn check_damaged_writes(info: &Env, client: &Client, top: usize) -> usize {
         };
         let gives = [Give::copy(root.number()), Give::copy(second)];
         let gives = &gives[..if round % 16 == 3 { 1 } else { 2 }];
-        let mut answer = [0usize; MAX_MESSAGE_LENGTH];
+        let mut answer = [0; MAX_MESSAGE_LENGTH];
         let message = &message[..len];
         let reply = endpoint::call(holder.number(), label::MESSAGE, message, gives, &mut answer);
         let reply = reply.expect("the store answers");

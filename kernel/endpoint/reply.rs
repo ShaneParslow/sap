@@ -118,7 +118,7 @@ pub unsafe fn answer(reply: *mut Reply, replier: *mut Tcb) {
     if faulted {
         // SAFETY: `replier` is live, its registers referred to by nothing
         // else; one read.
-        let label = MessageInfo(unsafe { (*replier).context.arg(INFO) }).label();
+        let label = MessageInfo::from_register(unsafe { (*replier).context.arg(INFO) }).label();
         // SAFETY: the caller is live, waiting for its fault's reply, and on
         // no queue.
         unsafe { crate::fault::answered(caller, label) };

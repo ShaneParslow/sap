@@ -158,7 +158,7 @@ fn accessors(of: &Struct) -> String {
 
     /// In a call: the badge of the server's own object this is to
     /// (`Capabilities::own`).
-    pub fn {name}_own(&self, capabilities: &sap_rpc::Capabilities<'_>) -> Option<usize> {{
+    pub fn {name}_own(&self, capabilities: &sap_rpc::Capabilities<'_>) -> Option<u64> {{
         capabilities.own(self.reborrow(), {index})
     }}
 

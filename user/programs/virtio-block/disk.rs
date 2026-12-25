@@ -60,7 +60,7 @@ const LONGEST: u64 = 30;
 
 /// What the timer signals the notification with. An interrupt has no bit: the
 /// driver looks at the device whenever it wakes.
-const TIMER: usize = 1;
+const TIMER: u64 = 1;
 
 /// What the device may leave in the status byte, and what is there before.
 const DONE: u8 = 0;

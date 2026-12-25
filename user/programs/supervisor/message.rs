@@ -31,7 +31,7 @@ pub fn text(field: capnp::Result<capnp::text::Reader<'_>>) -> Result<&str, Start
 
 /// A component's description, copied out of the message it came in: to
 /// start it later, or again.
-pub struct Kept(Vec<usize>);
+pub struct Kept(Vec<u64>);
 
 impl Kept {
     pub fn new(component: component::Reader) -> Result<Kept, StartError> {
@@ -42,7 +42,7 @@ impl Kept {
         let mut message = Builder::new(&mut allocator);
         message.set_root(component)?;
 
-        let mut kept = vec![0usize; size];
+        let mut kept = vec![0; size];
         let length = words::pack(&message, &mut kept).ok_or(StartError::BadComponent)?;
         kept.truncate(length);
         Ok(Kept(kept))

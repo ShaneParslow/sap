@@ -59,7 +59,7 @@ pub fn new_object(
 /// A copy of the capability to an endpoint in slot `endpoint`, with `rights`
 /// and `badge`, in a new slot. Fails if there is no slot, or no endpoint any
 /// more: whoever pays for one can take its memory back.
-pub fn new_badged(endpoint: usize, rights: usize, badge: usize) -> Result<usize, StartError> {
+pub fn new_badged(endpoint: usize, rights: usize, badge: u64) -> Result<usize, StartError> {
     let at = new_slot()?;
     match slot(at).mint_from(slot(endpoint), rights, badge) {
         Ok(()) => Ok(at),

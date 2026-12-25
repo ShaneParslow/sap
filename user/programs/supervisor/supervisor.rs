@@ -26,18 +26,18 @@ use crate::serve::Reply;
 
 /// The part of the badge on a capability to the supervisor that is an index; what
 /// is above it says what the capability is for.
-pub const BADGE_INDEX: usize = (1 << 56) - 1;
+pub const BADGE_INDEX: u64 = (1 << 56) - 1;
 /// Badges on an instance's capabilities, each plus the instance's index: its
 /// parent capability, also its fault handler, and its capability to the
 /// Supervisor interface.
-pub const INSTANCE_BADGE: usize = 1 << 56;
-pub const API_BADGE: usize = 2 << 56;
+pub const INSTANCE_BADGE: u64 = 1 << 56;
+pub const API_BADGE: u64 = 2 << 56;
 /// Badges on a runtime composition's capabilities, each plus its index:
 /// its caller's handle, and the capability to add to it.
-pub const HANDLE_BADGE: usize = 3 << 56;
-pub const COMPOSED_BADGE: usize = 4 << 56;
+pub const HANDLE_BADGE: u64 = 3 << 56;
+pub const COMPOSED_BADGE: u64 = 4 << 56;
 /// The badge on the capability to the supervisor's own `Compositions`.
-pub const COMPOSITIONS_BADGE: usize = 5 << 56;
+pub const COMPOSITIONS_BADGE: u64 = 5 << 56;
 
 /// The rights of a client's capability to an export: call, and pass
 /// capabilities both ways.
@@ -113,14 +113,14 @@ pub struct Supervisor {
     pub servers: Vec<Option<Server>>,
     pub clients: Vec<Client>,
     /// The number that the next client's badge has: no two have the same.
-    pub next_client: usize,
+    pub next_client: u64,
     /// The overhead accounts of the components added, and of those gone that
     /// left a channel; and the next one's number.
     pub overheads: Vec<Overhead>,
     pub next_overhead: usize,
     /// The channels between clients and servers, and the next one's number.
     pub channels: Vec<Channel>,
-    pub next_channel: usize,
+    pub next_channel: u64,
 
     /// What runs, by index, and none where nothing does.
     pub instances: Vec<Option<Instance>>,
@@ -232,7 +232,7 @@ impl Supervisor {
             _ => return Reply::label(parent::NOT_MINE),
         };
         Reply {
-            words: Vec::from([interface as usize]),
+            words: Vec::from([interface]),
             ..Reply::label(0)
         }
     }

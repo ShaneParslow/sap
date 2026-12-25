@@ -189,14 +189,8 @@ pub fn check_echo_service(info: &Env) {
     let mut lie = |id: u64, cap: endpoint::Give, window: usize, why: &str| {
         channel.send(echo::TRANSFER, id, &[]).expect("send");
         endpoint::set_receive_window(slot(window), 1);
-        let returned = endpoint::call(
-            ep,
-            echo::TRANSFER as usize,
-            &[100, id as usize],
-            &[cap],
-            &mut [],
-        )
-        .expect("call");
+        let returned =
+            endpoint::call(ep, echo::TRANSFER as usize, &[100, id], &[cap], &mut []).expect("call");
         assert_eq!(
             returned.info.extra_caps(),
             1,

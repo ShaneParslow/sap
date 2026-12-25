@@ -30,7 +30,7 @@ extern "C" fn waiter(ntfn: usize, me: usize) -> ! {
     loop {
         match notification::wait(ntfn) {
             Ok(bits) => {
-                RECEIVED.fetch_add(bits, Ordering::Relaxed);
+                RECEIVED.fetch_add(bits as usize, Ordering::Relaxed);
                 WAKEUPS.fetch_add(1, Ordering::Relaxed);
             }
             Err(e) => {

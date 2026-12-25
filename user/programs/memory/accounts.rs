@@ -99,13 +99,13 @@ pub struct Books {
 }
 
 /// The badge of the capability to account `index`; its control's is one more.
-fn badge(index: usize) -> usize {
-    (index + 1) * 2
+fn badge(index: usize) -> u64 {
+    (index as u64 + 1) * 2
 }
 
 /// The account that `badge` stands for, and whether it is for its control.
-pub fn named_by(badge: usize) -> (usize, bool) {
-    ((badge / 2).wrapping_sub(1), badge % 2 == 1)
+pub fn named_by(badge: u64) -> (usize, bool) {
+    (((badge / 2) as usize).wrapping_sub(1), badge % 2 == 1)
 }
 
 /// `bytes` and what the records of their chunks may take.

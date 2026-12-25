@@ -33,11 +33,11 @@ struct Stub {
 pub struct Stubs {
     /// The endpoint, without a badge.
     endpoint: usize,
-    stubs: BTreeMap<usize, Stub>,
-    badges: BTreeMap<Import, usize>,
+    stubs: BTreeMap<u64, Stub>,
+    badges: BTreeMap<Import, u64>,
     /// The next badge. None is used twice, so that a call through one that is gone is
     /// never taken for another.
-    next: usize,
+    next: u64,
 }
 
 impl Stubs {
@@ -55,7 +55,7 @@ impl Stubs {
     }
 
     /// The object that the one with `badge` stands for.
-    pub fn import(&self, badge: usize) -> Option<Import> {
+    pub fn import(&self, badge: u64) -> Option<Import> {
         self.stubs.get(&badge).map(|stub| stub.import)
     }
 
@@ -88,7 +88,7 @@ impl Stubs {
 
     /// Delete the one with `badge`, if there is no copy of it in sap: the object, whose
     /// use is now to be given back.
-    pub fn delete_unused(&mut self, badge: usize) -> Option<Import> {
+    pub fn delete_unused(&mut self, badge: u64) -> Option<Import> {
         let stub = self.stubs.get(&badge)?;
         // A call that is yet to be made may have it too.
         let is_sent = Arc::strong_count(&stub.capability) > 1;
@@ -103,7 +103,7 @@ impl Stubs {
 
     /// The same for all: the objects.
     pub fn delete_all_unused(&mut self) -> Vec<Import> {
-        let badges: Vec<usize> = self.stubs.keys().copied().collect();
+        let badges: Vec<u64> = self.stubs.keys().copied().collect();
         let unused = badges.into_iter();
         unused
             .filter_map(|badge| self.delete_unused(badge))

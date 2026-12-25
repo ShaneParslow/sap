@@ -26,7 +26,7 @@ mod timer;
 mod untyped;
 
 use sap_abi::message::{MAX_EXTRA_CAPS, MESSAGE_REGISTERS, MessageInfo};
-use sap_abi::syscall::register::ipc::{CAPABILITY, FIRST_MESSAGE, INFO};
+use sap_abi::syscall::register::ipc::{CAPABILITY, INFO, message_register};
 use sap_abi::{error, message::IpcBuffer, rights};
 
 use crate::arch::UserContext;
@@ -75,12 +75,17 @@ impl Message {
         self.info.label()
     }
 
-    /// Set result word `i`: in a register, or the caller's IPC buffer.
+    /// Set result word `i` to `value`, a number the size of an address.
     pub fn set_result(&mut self, i: usize, value: usize) -> Result<()> {
+        self.set_word(i, value as u64)
+    }
+
+    /// Set result word `i`: in a register, or the caller's IPC buffer.
+    pub fn set_word(&mut self, i: usize, value: u64) -> Result<()> {
         if i < MESSAGE_REGISTERS {
             // SAFETY: the caller's TCB is live (`call`); the reference the
             // call makes to its registers lasts this one write.
-            unsafe { (*self.context).set_result(FIRST_MESSAGE + i, value) };
+            unsafe { (*self.context).set_word(message_register(i), value) };
             return Ok(());
         }
 
@@ -91,14 +96,20 @@ impl Message {
         Ok(())
     }
 
-    /// Message word `i`, or TRUNCATED_MESSAGE if the message is shorter.
+    /// Message word `i`, which is an address, a slot's number or a count. RANGE_ERROR
+    /// if it is larger than any of this machine's.
     pub fn word(&self, i: usize) -> Result {
+        usize::try_from(self.wide_word(i)?).map_err(|_| error::RANGE_ERROR)
+    }
+
+    /// Message word `i` in full, or TRUNCATED_MESSAGE if the message is shorter.
+    pub fn wide_word(&self, i: usize) -> Result<u64> {
         if i >= self.info.length() {
             return Err(error::TRUNCATED_MESSAGE);
         }
         if i < MESSAGE_REGISTERS {
             // SAFETY: as in `set_result`, for one read.
-            return Ok(unsafe { (*self.context).arg(FIRST_MESSAGE + i) });
+            return Ok(unsafe { (*self.context).word(message_register(i)) });
         }
 
         let buffer = self.ipc_buffer().ok_or(error::TRUNCATED_MESSAGE)?;
@@ -116,6 +127,7 @@ impl Message {
         let buffer = self.ipc_buffer().ok_or(error::TRUNCATED_MESSAGE)?;
         // SAFETY: as in `set_result`, for one read.
         let cptr = unsafe { (*buffer).caps[i] };
+        let cptr = usize::try_from(cptr).map_err(|_| error::FAILED_LOOKUP)?;
         // SAFETY: the caller's TCB is live (`call`); one field.
         let root = unsafe { thread::cspace(self.tcb) };
         Ok(cspace::lookup_cap(root, cptr)?)
@@ -142,7 +154,7 @@ impl Message {
         // SAFETY: as in `set_result`, for each write.
         unsafe {
             (*self.context).set_result(CAPABILITY, 0);
-            (*self.context).set_result(INFO, info.0);
+            (*self.context).set_result(INFO, info.to_register());
         }
     }
 
@@ -167,7 +179,7 @@ pub unsafe fn call(tcb: *mut Tcb) {
     // SAFETY: as above, for one read each.
     let cptr = unsafe { (*context).arg(CAPABILITY) };
     // SAFETY: as above.
-    let info = MessageInfo(unsafe { (*context).arg(INFO) });
+    let info = MessageInfo::from_register(unsafe { (*context).arg(INFO) });
     // SAFETY: the TCB is live; one field.
     let root = unsafe { thread::cspace(tcb) };
 

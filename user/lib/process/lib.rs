@@ -116,28 +116,28 @@ pub mod parent {
     /// minting capabilities to its own endpoint uses badges below, enough for
     /// one that never uses a badge twice. From bit `EXPORT_SHIFT`, they have the
     /// number of the export (`export_called`).
-    pub const ROUTE_BADGES: usize = 1 << 63;
+    pub const ROUTE_BADGES: u64 = 1 << 63;
     pub const EXPORT_SHIFT: u32 = 56;
     /// How many exports a component may have.
     pub const MAX_EXPORTS: usize = 64;
     /// Among those, the badges of capabilities to call a server on a channel
     /// (`OPEN_CHANNEL`) start here. They are to the connection, not to anything
     /// the server has: it answers `sap_rpc`'s calls on them only.
-    pub const CONNECTION_BADGES: usize = 3 << 62;
+    pub const CONNECTION_BADGES: u64 = 3 << 62;
 
     const _: () = assert!(
-        ROUTE_BADGES | (MAX_EXPORTS << EXPORT_SHIFT) == CONNECTION_BADGES,
+        ROUTE_BADGES | ((MAX_EXPORTS as u64) << EXPORT_SHIFT) == CONNECTION_BADGES,
         "the badges of clients of the last export end where those of connections start"
     );
 
     /// Which of a process's exports a call with `badge` is for, by its place among
     /// those the program declares; none if it came through a capability of the
     /// process's own, or one to a connection.
-    pub const fn export_called(badge: usize) -> Option<usize> {
+    pub const fn export_called(badge: u64) -> Option<usize> {
         if badge < ROUTE_BADGES || badge >= CONNECTION_BADGES {
             return None;
         }
-        Some((badge - ROUTE_BADGES) >> EXPORT_SHIFT)
+        Some(((badge - ROUTE_BADGES) >> EXPORT_SHIFT) as usize)
     }
 }
 

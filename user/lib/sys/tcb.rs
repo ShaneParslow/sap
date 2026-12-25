@@ -24,7 +24,7 @@ pub fn configure(
     // The buffer's capability is the last one, and optional.
     let count = match buffer {
         Some((frame, va)) => {
-            words[IPC_BUFFER] = va;
+            words[IPC_BUFFER] = va as u64;
             caps[IPC_BUFFER_CAP] = frame;
             IPC_BUFFER_CAP + 1
         }
@@ -41,9 +41,11 @@ pub fn write_registers(tcb: usize, resume: bool, regs: &Registers) -> Result<(),
     use tcb_write_registers::{COUNT, FIRST_REGISTER, FLAGS, RESUME};
 
     let mut words = [0; FIRST_REGISTER + reg::COUNT];
-    words[FLAGS] = if resume { RESUME } else { 0 };
-    words[COUNT] = reg::COUNT;
-    words[FIRST_REGISTER..].copy_from_slice(regs);
+    words[FLAGS] = if resume { RESUME as u64 } else { 0 };
+    words[COUNT] = reg::COUNT as u64;
+    for (word, &value) in words[FIRST_REGISTER..].iter_mut().zip(regs) {
+        *word = value as u64;
+    }
     invoke(tcb, label::TCB_WRITE_REGISTERS, &words, &[]).map(drop)
 }
 
@@ -51,14 +53,14 @@ pub fn write_registers(tcb: usize, resume: bool, regs: &Registers) -> Result<(),
 /// in the IPC buffer.
 pub fn read_registers(tcb: usize) -> Result<Registers, Error> {
     let mut words = [0; tcb_read_registers::LENGTH];
-    words[tcb_read_registers::COUNT] = reg::COUNT;
+    words[tcb_read_registers::COUNT] = reg::COUNT as u64;
     let first = invoke(tcb, label::TCB_READ_REGISTERS, &words, &[])?;
 
-    let mut regs = [0; reg::COUNT];
-    regs[..first.len()].copy_from_slice(&first);
-    let buffer = crate::sys::ipc_buffer();
-    regs[first.len()..].copy_from_slice(&buffer.msg[first.len()..reg::COUNT]);
-    Ok(regs)
+    let rest = &crate::sys::ipc_buffer().msg[first.len()..];
+    let mut words = first.iter().chain(rest);
+    Ok(core::array::from_fn(|_| {
+        words.next().map_or(0, |&word| word as usize)
+    }))
 }
 
 pub fn resume(tcb: usize) -> Result<(), Error> {
@@ -73,12 +75,18 @@ pub fn suspend(tcb: usize) -> Result<(), Error> {
 /// priority as the limit (`sap_abi::args::tcb_set_priority`: one word, one
 /// capability).
 pub fn set_priority(tcb: usize, authority: usize, priority: usize) -> Result<(), Error> {
-    invoke(tcb, label::TCB_SET_PRIORITY, &[priority], &[authority]).map(drop)
+    invoke(
+        tcb,
+        label::TCB_SET_PRIORITY,
+        &[priority as u64],
+        &[authority],
+    )
+    .map(drop)
 }
 
 /// Set the thread's maximum controlled priority, the same way.
 pub fn set_mc_priority(tcb: usize, authority: usize, mcp: usize) -> Result<(), Error> {
-    invoke(tcb, label::TCB_SET_MC_PRIORITY, &[mcp], &[authority]).map(drop)
+    invoke(tcb, label::TCB_SET_MC_PRIORITY, &[mcp as u64], &[authority]).map(drop)
 }
 
 /// Bind the notification at `ntfn` to the thread: its signals also wake the

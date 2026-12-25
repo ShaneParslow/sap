@@ -56,12 +56,12 @@ use inbox::Inbox;
 /// Badges to signal an end's notification with, each a bit.
 pub mod signal {
     /// The other end's process, that there is something to look at.
-    pub const DOORBELL: usize = 1 << 0;
+    pub const DOORBELL: u64 = 1 << 0;
     /// Whoever set the channel up, that the other end's process is gone.
-    pub const HANG_UP: usize = 1 << 1;
+    pub const HANG_UP: u64 = 1 << 1;
     /// Something of this end's own process: a timer, that a deadline has passed, or a
     /// device that the process drives.
-    pub const OWN: usize = 1 << 2;
+    pub const OWN: u64 = 1 << 2;
 }
 
 /// The bit of a record's kind that says that more of the message follows.
@@ -153,8 +153,8 @@ pub enum Error {
 /// What to do once a channel isn't used any more, for whoever mapped it: call
 /// `run` with `with`. Dropping this does it.
 pub struct Release {
-    pub run: fn([usize; 2]),
-    pub with: [usize; 2],
+    pub run: fn([u64; 2]),
+    pub with: [u64; 2],
 }
 
 impl Drop for Release {

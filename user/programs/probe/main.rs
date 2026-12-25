@@ -36,7 +36,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let service =
         startup::import(startup, bootstrap.get_service()).expect("probe: no service import");
 
-    let mut out = [0usize; 4];
+    let mut out = [0; 4];
     let reply = endpoint::call(service, restartable::COUNT, &[], &[], &mut out)
         .expect("probe: call the service");
     assert_eq!(reply.info.label(), 0, "probe: the service refused");

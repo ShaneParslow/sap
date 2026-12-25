@@ -75,7 +75,7 @@ pub enum Outgoing {
     /// One of this program's own, which stands for an object of the other machine's
     /// (`stubs`).
     Stub {
-        badge: usize,
+        badge: u64,
         capability: Arc<OwnedSlot>,
     },
 }
@@ -96,7 +96,7 @@ pub enum Incoming {
     /// One of this program's own came back. It is kept until it is known what it stands
     /// for, which is there for as long as any copy.
     Stub {
-        badge: usize,
+        badge: u64,
         _copy: OwnedSlot,
     },
 }

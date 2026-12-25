@@ -32,9 +32,9 @@ pub unsafe fn invoke(timer: *mut Timer, m: &mut Message) -> Result {
         }
 
         label::TIMER_ARM => {
-            let deadline = m.word(timer_arm::DEADLINE)?;
+            let deadline = m.wide_word(timer_arm::DEADLINE)?;
             // SAFETY: `timer` is live (caller's guarantee).
-            unsafe { timer::arm(timer, deadline as u64) }?;
+            unsafe { timer::arm(timer, deadline) }?;
             Ok(0)
         }
 

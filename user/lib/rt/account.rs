@@ -61,7 +61,7 @@ pub struct MachineMemory {
 const WORDS: usize = 8;
 
 /// The message `build` builds, as the words of a call, and their number.
-fn message<T: capnp::traits::Owned>(build: impl FnOnce(T::Builder<'_>)) -> ([usize; WORDS], usize) {
+fn message<T: capnp::traits::Owned>(build: impl FnOnce(T::Builder<'_>)) -> ([u64; WORDS], usize) {
     let mut scratch = [0u64; WORDS];
     // SAFETY: any bytes are valid `u8`s, and the slice covers exactly the
     // scratch words, which it borrows.
@@ -81,9 +81,9 @@ fn message<T: capnp::traits::Owned>(build: impl FnOnce(T::Builder<'_>)) -> ([usi
 fn call(
     cap: usize,
     label: usize,
-    words: &[usize],
+    words: &[u64],
     receive: (SlotRef, usize),
-) -> Result<([usize; WORDS], usize), Error> {
+) -> Result<([u64; WORDS], usize), Error> {
     let (first, capabilities) = receive;
     let (programs, count) = endpoint::receive_window();
     endpoint::set_receive_window(first, capabilities);

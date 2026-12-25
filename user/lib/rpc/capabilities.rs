@@ -142,7 +142,7 @@ impl Field<'_> {
     /// The badge of the object it is to, one of the server's that got the call,
     /// whether a capability arrived or a number of the connection's. None if it
     /// is anything else, or was revoked.
-    pub fn own(&self) -> Option<usize> {
+    pub fn own(&self) -> Option<u64> {
         let host = self.host?;
         match self.descriptor.which() {
             Ok(cap_descriptor::ReceiverHosted(number)) => {
@@ -184,7 +184,7 @@ impl<'a> Capabilities<'a> {
 
     /// For a server: the badge of the object of its own that pointer field
     /// `field` of `of` is to (`Field::own`).
-    pub fn own<'s>(&self, of: impl IntoInternalStructReader<'s>, field: usize) -> Option<usize> {
+    pub fn own<'s>(&self, of: impl IntoInternalStructReader<'s>, field: usize) -> Option<u64> {
         self.field(of, field)?.own()
     }
 
@@ -259,22 +259,22 @@ enum What {
     Import(u32),
     /// The server's own object with this badge: a number of the caller's
     /// connection, or a capability.
-    Object(usize),
+    Object(u64),
     /// The same, always as a capability.
-    Minted(usize),
+    Minted(u64),
     /// A number the caller's connection has already.
     Numbered(u32),
     /// The server's object with the badge, by the number it got for this answer.
-    Given { number: u32, badge: usize },
+    Given { number: u32, badge: u64 },
 }
 
 impl Sent {
     /// In an answer: the server's own object whose capabilities have `badge`.
-    pub fn object(badge: usize) -> Self {
+    pub fn object(badge: u64) -> Self {
         Sent(What::Object(badge))
     }
 
-    pub(crate) fn minted(badge: usize) -> Self {
+    pub(crate) fn minted(badge: u64) -> Self {
         Sent(What::Minted(badge))
     }
 
@@ -419,7 +419,7 @@ impl Gives {
     }
 
     /// The numbers the message gives, each with its object's badge.
-    pub(crate) fn numbered(&self) -> impl Iterator<Item = (u32, usize)> {
+    pub(crate) fn numbered(&self) -> impl Iterator<Item = (u32, u64)> {
         let fields = self.fields.as_slice().iter();
         fields.filter_map(|(_, sent)| match sent.0 {
             What::Given { number, badge } => Some((number, badge)),
@@ -487,7 +487,7 @@ impl Gives {
 
 /// A capability to the server's object with `badge`, to be moved as the message's
 /// number `place`.
-fn mint(hosting: &Option<Hosting>, place: usize, badge: usize) -> Result<Give, Exception> {
+fn mint(hosting: &Option<Hosting>, place: usize, badge: u64) -> Result<Give, Exception> {
     let hosting = hosting.as_ref();
     let hosting = hosting.expect("rpc: only an answer gives objects");
     Ok(Give::moved(hosting.mint(place, badge)?))

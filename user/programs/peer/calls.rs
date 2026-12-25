@@ -66,9 +66,9 @@ pub fn serve(peer: Peer) {
     bound.expect("peer: bind the notification");
     let [buffer, answer] = long_buffers();
     let mut client = OneChannel(Some(ClientChannel {
-        badge: calls_capnp::BADGE as usize,
+        badge: calls_capnp::BADGE,
         channel: channel(peer, &mut buffer[..CALL_WORDS]),
-        object: Some(calls_capnp::BADGE as usize),
+        object: Some(calls_capnp::BADGE),
         objects: Objects::none(),
         hang_up: signal::HANG_UP,
     }));
@@ -313,7 +313,7 @@ impl Server for Service {
         mut results: who_am_i_results::Builder,
         _: &mut Gives,
     ) -> Result<(), Exception> {
-        results.set_badge(request.badge as u64);
+        results.set_badge(request.badge);
         Ok(())
     }
 
@@ -337,7 +337,7 @@ impl Server for Service {
     ) -> Result<(), Exception> {
         let badge = params.calls_own(&request.capabilities());
         let badge = badge.ok_or_else(|| Exception::failed("not one of mine"))?;
-        results.set_badge(badge as u64);
+        results.set_badge(badge);
         Ok(())
     }
 

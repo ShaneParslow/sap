@@ -38,11 +38,11 @@ impl Fault {
     }
 
     /// The fault as an IPC message: label and words.
-    pub fn message(&self) -> (MessageInfo, [usize; fault::LENGTH]) {
+    pub fn message(&self) -> (MessageInfo, [u64; fault::LENGTH]) {
         let mut words = [0; fault::LENGTH];
-        words[fault::PC] = self.pc;
-        words[fault::ADDRESS] = self.address;
-        words[fault::CAUSE] = self.cause;
+        words[fault::PC] = self.pc as u64;
+        words[fault::ADDRESS] = self.address as u64;
+        words[fault::CAUSE] = self.cause as u64;
         (MessageInfo::new(self.kind, 0, fault::LENGTH), words)
     }
 }

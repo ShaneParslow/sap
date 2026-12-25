@@ -71,7 +71,7 @@ impl Service {
 
     /// The object that a call with `badge` is on: a top account, for a client of an
     /// export; none for a capability to a channel, which is to nothing.
-    fn called(&mut self, badge: usize) -> Result<Option<Object>, Error> {
+    fn called(&mut self, badge: u64) -> Result<Option<Object>, Error> {
         Ok(match parent::export_called(badge) {
             Some(LASTING) => Some(Object::Account(self.graph.top())),
             Some(TEMPORARY) => Some(Object::Account(self.temporary_top()?)),

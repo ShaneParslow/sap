@@ -210,7 +210,7 @@ impl Room {
         let ([id, _], caps) = call(parent::OPEN_CHANNEL, &[], &gives, on_channel, 1)?;
         let release = Release {
             run: close,
-            with: [id, first],
+            with: [id, first as u64],
         };
         if caps != 1 {
             return Err(Error::Refused);
@@ -278,11 +278,11 @@ fn map_rings(first: usize, base: usize, landing: usize) -> Result<End, sys::Erro
 /// into the slots from `first`.
 fn call(
     label: usize,
-    words: &[usize],
+    words: &[u64],
     gives: &[Give],
     first: usize,
     count: usize,
-) -> Result<([usize; 2], usize), Error> {
+) -> Result<([u64; 2], usize), Error> {
     // The thread's own receive window is put back afterwards.
     let (programs, programs_count) = endpoint::receive_window();
     endpoint::set_receive_window(slot(first), count);
@@ -299,7 +299,8 @@ fn call(
 
 /// End the use of channel `id`, whose capabilities are in the slots from
 /// `first`: without them nothing of it is mapped. Then tell the parent.
-fn close([id, first]: [usize; 2]) {
+fn close([id, first]: [u64; 2]) {
+    let first = first as usize;
     for at in (first..first + CAPABILITIES).chain([first + SERVER]) {
         let _ = slot(at).delete();
     }

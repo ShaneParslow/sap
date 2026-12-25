@@ -69,7 +69,7 @@ fn hash(type_id: u64, words: &[u64], links: &[Link]) -> Hash {
     add(links.len() as u64);
     for link in links {
         add(link.word as u64);
-        add(link.to.badge() as u64);
+        add(link.to.badge());
     }
     // All at once, which is several times as fast as word by word. They are in a
     // message's byte order already.

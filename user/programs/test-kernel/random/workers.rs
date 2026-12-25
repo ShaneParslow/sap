@@ -247,7 +247,7 @@ fn open_window(rng: &mut Rng, kinds: &Kinds) {
 /// moved.
 struct Message {
     label: usize,
-    words: [usize; MAX_WORDS],
+    words: [u64; MAX_WORDS],
     word_count: usize,
     gives: [Give; MAX_GIVES],
     give_count: usize,
@@ -258,7 +258,7 @@ impl Message {
         let mut words = [0; MAX_WORDS];
         let word_count = rng.below(MAX_WORDS + 1);
         for word in &mut words[..word_count] {
-            *word = rng.next() as usize;
+            *word = rng.next();
         }
 
         let mut gives = [Give::copy(0); MAX_GIVES];
@@ -282,7 +282,7 @@ impl Message {
     }
 
     /// Its label, words and capabilities, as the endpoint calls take them.
-    fn parts(&self) -> (usize, &[usize], &[Give]) {
+    fn parts(&self) -> (usize, &[u64], &[Give]) {
         let words = &self.words[..self.word_count];
         let gives = &self.gives[..self.give_count];
         (self.label, words, gives)

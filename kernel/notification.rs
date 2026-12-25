@@ -48,7 +48,7 @@ enum State {
 
     /// Signals nobody has taken: the OR of their badges, possibly 0.
     Active {
-        bits: usize,
+        bits: u64,
     },
 }
 
@@ -59,7 +59,7 @@ const _: () = assert!(core::mem::size_of::<Notification>() <= 1 << NOTIFICATION_
 ///
 /// # Safety
 /// `ntfn` must be a live notification.
-pub unsafe fn signal(ntfn: *mut Notification, badge: usize) {
+pub unsafe fn signal(ntfn: *mut Notification, badge: u64) {
     // SAFETY: per the caller's guarantee; one field, read by value.
     let state = unsafe { (*ntfn).state };
     let pending = match state {
@@ -73,7 +73,7 @@ pub unsafe fn signal(ntfn: *mut Notification, badge: usize) {
             // registers.
             // SAFETY: a queued thread is live; two writes of its registers.
             unsafe {
-                (*head).context.set_result(BITS, badge);
+                (*head).context.set_word(BITS, badge);
                 (*head).context.set_result(ERROR, sap_abi::error::OK);
             }
             // SAFETY: live and, dequeued, on no queue.
@@ -105,7 +105,7 @@ pub unsafe fn signal(ntfn: *mut Notification, badge: usize) {
 ///
 /// # Safety
 /// `ntfn` must be a live notification and `tcb` the live, running thread.
-pub unsafe fn wait(ntfn: *mut Notification, tcb: *mut Tcb) -> Option<usize> {
+pub unsafe fn wait(ntfn: *mut Notification, tcb: *mut Tcb) -> Option<u64> {
     // SAFETY: `ntfn` is live (caller's guarantee).
     if let Some(bits) = unsafe { poll(ntfn) } {
         return Some(bits);
@@ -123,7 +123,7 @@ pub unsafe fn wait(ntfn: *mut Notification, tcb: *mut Tcb) -> Option<usize> {
 ///
 /// # Safety
 /// `ntfn` must be a live notification.
-pub unsafe fn poll(ntfn: *mut Notification) -> Option<usize> {
+pub unsafe fn poll(ntfn: *mut Notification) -> Option<u64> {
     // SAFETY: per the caller's guarantee; one field, read by value.
     let State::Active { bits } = (unsafe { (*ntfn).state }) else {
         return None;

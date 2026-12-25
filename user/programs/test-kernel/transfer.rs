@@ -258,7 +258,7 @@ pub fn recognising(info: &BootInfo) {
     make(parent, object::ENDPOINT, other);
     make(parent, object::NOTIFICATION, ntfn);
 
-    let mint = |to: usize, from: usize, rights: usize, badge: usize| {
+    let mint = |to: usize, from: usize, rights: usize, badge: u64| {
         ok("mint", slot(to).mint_from(slot(from), rights, badge));
     };
     let send = rights::WRITE | rights::GRANT;

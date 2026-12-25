@@ -116,7 +116,7 @@ fn take_transfer<R>(
     id: u64,
     read: impl FnOnce(&[u8]) -> R,
 ) -> Result<R, TransferError> {
-    let mut words = [0usize; 2];
+    let mut words = [0; 2];
     let call = endpoint::recv(peer.endpoint, peer.reply, &mut words).map_err(TransferError::Sys)?;
     let (len, sent_id) = Receiver::header(&words);
     let count = call.info.extra_caps();
@@ -310,8 +310,8 @@ pub fn answer_once(peer: Peer) {
 pub fn answer_calls(peer: Peer) {
     let mut buffer = [0u64; MAX_MESSAGE_LENGTH];
     let mut channel = channel(peer, &mut buffer);
-    let mut words = [0usize; MAX_MESSAGE_LENGTH];
-    let mut answer = [0usize; MAX_MESSAGE_LENGTH];
+    let mut words = [0; MAX_MESSAGE_LENGTH];
+    let mut answer = [0; MAX_MESSAGE_LENGTH];
     let mut copy = [0u64; MAX_MESSAGE_LENGTH];
     let (ep, reply) = (peer.endpoint, peer.reply);
 

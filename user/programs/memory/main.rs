@@ -119,8 +119,8 @@ fn resources(startup: &'static Startup) -> Result<(usize, Pool), capnp::Error> {
 /// Receive calls on `endpoint` and answer them with the reply object `reply`,
 /// forever.
 fn receive(mut accounts: Accounts, endpoint: usize, reply: usize) -> ! {
-    let mut words = [0usize; MAX_MESSAGE_LENGTH];
-    let mut out = [0usize; 16];
+    let mut words = [0; MAX_MESSAGE_LENGTH];
+    let mut out = [0; 16];
     // Nothing sends the manager capabilities.
     endpoint::set_receive_window(slot(0), 0);
     loop {
@@ -130,9 +130,7 @@ fn receive(mut accounts: Accounts, endpoint: usize, reply: usize) -> ! {
 
         let (index, is_control) = named_by(message.badge);
         let answer = match accounts.get(index) {
-            _ if message.badge == MEMORY_STATUS as usize => {
-                serve::serve_status(&accounts, label, &mut out)
-            }
+            _ if message.badge == MEMORY_STATUS => serve::serve_status(&accounts, label, &mut out),
             Some(_) => serve::serve(&mut accounts, index, is_control, label, words, &mut out),
             None => Err(Status::BadRequest),
         };

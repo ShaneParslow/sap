@@ -36,8 +36,8 @@ pub fn serve(
     index: usize,
     is_control: bool,
     label: usize,
-    words: &[usize],
-    out: &mut [usize],
+    words: &[u64],
+    out: &mut [u64],
 ) -> Answer {
     match is_control {
         false => serve_account(accounts, index, label, words, out),
@@ -50,8 +50,8 @@ fn serve_account(
     accounts: &mut Accounts,
     index: usize,
     label: usize,
-    words: &[usize],
-    out: &mut [usize],
+    words: &[u64],
+    out: &mut [u64],
 ) -> Answer {
     let segment = [words::bytes(words)];
     let reader = words::reader(&segment);
@@ -102,7 +102,7 @@ fn serve_account(
 }
 
 /// `AccountControl`.
-fn serve_control(accounts: &mut Accounts, index: usize, label: usize, words: &[usize]) -> Answer {
+fn serve_control(accounts: &mut Accounts, index: usize, label: usize, words: &[u64]) -> Answer {
     let segment = [words::bytes(words)];
     let reader = words::reader(&segment);
     match label {
@@ -154,7 +154,7 @@ fn make_child(
 
 /// `MemoryStatus`: a call with `label` on the capability with the badge
 /// `MEMORY_STATUS`.
-pub fn serve_status(accounts: &Accounts, label: usize, out: &mut [usize]) -> Answer {
+pub fn serve_status(accounts: &Accounts, label: usize, out: &mut [u64]) -> Answer {
     if label != memory_status::READ {
         return Err(Status::BadRequest);
     }
@@ -169,7 +169,7 @@ pub fn serve_status(accounts: &Accounts, label: usize, out: &mut [usize]) -> Ans
 }
 
 /// Build a message with `build` into `out`; the number of words.
-fn encode<T: capnp::traits::Owned>(out: &mut [usize], build: impl FnOnce(T::Builder<'_>)) -> usize {
+fn encode<T: capnp::traits::Owned>(out: &mut [u64], build: impl FnOnce(T::Builder<'_>)) -> usize {
     let mut scratch = [0u8; 256];
     let mut allocator = SingleSegmentAllocator::new(&mut scratch);
     let mut message = Builder::new(&mut allocator);

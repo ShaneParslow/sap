@@ -9,7 +9,7 @@ use crate::sys::{Error, invoke};
 /// first level below the root that has no table covering `va`.
 pub fn map_page_table(page_table: usize, vspace: usize, va: usize) -> Result<(), Error> {
     let mut words = [0; page_table_map::LENGTH];
-    words[page_table_map::VADDR] = va;
+    words[page_table_map::VADDR] = va as u64;
     invoke(page_table, label::PAGE_TABLE_MAP, &words, &[vspace]).map(drop)
 }
 
@@ -27,9 +27,9 @@ pub fn map_frame(
     attributes: usize,
 ) -> Result<(), Error> {
     let mut words = [0; frame_map::LENGTH];
-    words[frame_map::VADDR] = va;
-    words[frame_map::RIGHTS] = rights;
-    words[frame_map::ATTRIBUTES] = attributes;
+    words[frame_map::VADDR] = va as u64;
+    words[frame_map::RIGHTS] = rights as u64;
+    words[frame_map::ATTRIBUTES] = attributes as u64;
     invoke(frame, label::FRAME_MAP, &words, &[vspace]).map(drop)
 }
 
@@ -58,7 +58,8 @@ pub fn unmap_frame(frame: usize) -> Result<(), Error> {
 
 /// The frame's physical address.
 pub fn frame_address(frame: usize) -> Result<usize, Error> {
-    invoke(frame, label::FRAME_GET_ADDRESS, &[], &[]).map(|r| r[frame_get_address::ADDRESS])
+    let results = invoke(frame, label::FRAME_GET_ADDRESS, &[], &[])?;
+    Ok(results[frame_get_address::ADDRESS] as usize)
 }
 
 /// Make the unmapped page table at `page_table` the root of a new address

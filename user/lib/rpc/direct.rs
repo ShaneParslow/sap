@@ -35,13 +35,6 @@ const QUESTION: u32 = 0;
 /// of a connection have numbers from 1 (`objects`).
 pub(crate) const TARGET: u32 = 0;
 
-/// Message words as the kernel's wrappers take them.
-pub(crate) fn as_kernel_words(words: &mut [u64]) -> &mut [usize] {
-    const { assert!(size_of::<usize>() == size_of::<u64>()) };
-    // SAFETY: the same size and alignment, and any bits are valid for both.
-    unsafe { core::slice::from_raw_parts_mut(words.as_mut_ptr().cast(), words.len()) }
-}
-
 /// An object of another process, by the capability to call it.
 #[derive(Clone, Copy, Debug)]
 pub struct Object {
@@ -102,8 +95,7 @@ pub(crate) fn ask(
     let window = object.window;
     let (programs, count) = endpoint::receive_window();
     endpoint::set_receive_window(SlotRef::new(window.space, window.first), window.count);
-    let answer =
-        endpoint::call_in_place(object.capability, label, as_kernel_words(words), len, gives);
+    let answer = endpoint::call_in_place(object.capability, label, words, len, gives);
     endpoint::set_receive_window(programs, count);
 
     let info = answer.map_err(Error::Kernel)?.info;

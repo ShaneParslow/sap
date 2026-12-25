@@ -350,7 +350,7 @@ impl Bridge {
             Outgoing::Stub { badge, .. } => Some(*badge),
             Outgoing::Held(_) => None,
         });
-        let badges: Vec<usize> = badges.collect();
+        let badges: Vec<u64> = badges.collect();
         drop(call.params);
         for badge in badges {
             let unused = self.stubs.delete_unused(badge);

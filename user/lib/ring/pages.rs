@@ -131,7 +131,7 @@ impl Sender {
         id: u64,
         len: usize,
         write: impl FnOnce(&mut [u8]),
-        out: &mut [usize],
+        out: &mut [u64],
     ) -> Result<Received, TransferError> {
         if len > MAX_LEN {
             return Err(TransferError::TooLong);
@@ -157,7 +157,7 @@ impl Sender {
         for (i, give) in gives.iter_mut().enumerate().take(pages) {
             *give = Give::moved(f.first + i);
         }
-        let reply = endpoint::call(ep, label, &[len, id as usize], &gives[..pages], out)
+        let reply = endpoint::call(ep, label, &[len as u64, id], &gives[..pages], out)
             .map_err(TransferError::Sys)?;
         // The receiver could hand back something other than the frames; a
         // capability of another type would do something else when mapped.
@@ -193,8 +193,8 @@ impl Receiver {
 
     /// The length and id of the transfer `message` (its first two words, as
     /// received in `words`).
-    pub fn header(words: &[usize]) -> (usize, u64) {
-        (words[0], words[1] as u64)
+    pub fn header(words: &[u64]) -> (usize, u64) {
+        (usize::try_from(words[0]).unwrap_or(usize::MAX), words[1])
     }
 
     /// Map the `count` frames a transfer delivered read-only, check that

@@ -5,13 +5,13 @@ use sap_abi::syscall::{self, register::ipc};
 
 use crate::arch::Registers;
 use crate::cnode::SlotRef;
-use crate::sys::{Error, ipc_buffer, message_registers};
+use crate::sys::{Error, ipc_buffer, put_word, word_in};
 
 /// What a receive returned.
 #[derive(Clone, Copy, Debug)]
 pub struct Received {
     /// The sender's badge, or the notification bits if `source` says so.
-    pub badge: usize,
+    pub badge: u64,
     /// The sender's label and the number of words delivered.
     pub info: MessageInfo,
     /// What woke the receiver (`sap_abi::syscall::recv_source`).
@@ -26,14 +26,16 @@ fn raw(
     ep: usize,
     info: MessageInfo,
     reply: usize,
-    out: &mut [usize],
+    out: &mut [u64],
 ) -> Result<Received, Error> {
     let buffer = ipc_buffer();
     let mut regs = Registers::default();
     regs[ipc::CAPABILITY] = ep;
-    regs[ipc::INFO] = info.0;
+    regs[ipc::INFO] = info.to_register();
     regs[ipc::REPLY] = reply;
-    message_registers(&mut regs).copy_from_slice(&buffer.msg[..MESSAGE_REGISTERS]);
+    for (i, &word) in buffer.msg.iter().enumerate().take(MESSAGE_REGISTERS) {
+        put_word(&mut regs, ipc::message_register(i), word);
+    }
 
     // SAFETY: IPC writes only result registers, the IPC buffer (read
     // below) and, for received capabilities, slots, not memory.
@@ -42,18 +44,18 @@ fn raw(
         return Err(Error(code));
     }
 
-    let info = MessageInfo(regs[ipc::INFO]);
+    let info = MessageInfo::from_register(regs[ipc::INFO]);
     let n = info.length().min(out.len());
     for (i, w) in out.iter_mut().enumerate().take(n) {
         *w = if i < MESSAGE_REGISTERS {
-            regs[ipc::FIRST_MESSAGE + i]
+            word_in(&regs, ipc::message_register(i))
         } else {
             buffer.msg[i]
         };
     }
 
     Ok(Received {
-        badge: regs[ipc::BADGE],
+        badge: word_in(&regs, ipc::BADGE),
         info,
         source: regs[ipc::SOURCE],
     })
@@ -81,7 +83,7 @@ impl Give {
 /// buffer's message array (the first ones are loaded into registers by
 /// `raw`), capabilities and their move flags in its capability array.
 /// Returns the message info.
-fn load(label: usize, words: &[usize], caps: &[Give]) -> MessageInfo {
+fn load(label: usize, words: &[u64], caps: &[Give]) -> MessageInfo {
     assert!(
         caps.len() <= MAX_EXTRA_CAPS,
         "too many capabilities in one message"
@@ -91,8 +93,8 @@ fn load(label: usize, words: &[usize], caps: &[Give]) -> MessageInfo {
     buffer.msg[..words.len()].copy_from_slice(words);
     buffer.caps_move = 0;
     for (i, give) in caps.iter().enumerate() {
-        buffer.caps[i] = give.cptr;
-        buffer.caps_move |= (give.moved as usize) << i;
+        buffer.caps[i] = give.cptr as u64;
+        buffer.caps_move |= u64::from(give.moved) << i;
     }
     MessageInfo::new(label, caps.len(), words.len())
 }
@@ -101,10 +103,10 @@ fn load(label: usize, words: &[usize], caps: &[Give]) -> MessageInfo {
 /// on, in the same CNode. Transfer stops at the first full slot.
 pub fn set_receive_window(first: SlotRef, count: usize) {
     let buffer = ipc_buffer();
-    buffer.receive_root = first.root;
-    buffer.receive_index = first.index;
-    buffer.receive_depth = first.depth;
-    buffer.receive_count = count;
+    buffer.receive_root = first.root as u64;
+    buffer.receive_index = first.index as u64;
+    buffer.receive_depth = first.depth as u64;
+    buffer.receive_count = count as u64;
 }
 
 /// Where they go now, as `set_receive_window` takes it: for a function that
@@ -112,21 +114,21 @@ pub fn set_receive_window(first: SlotRef, count: usize) {
 pub fn receive_window() -> (SlotRef, usize) {
     let buffer = ipc_buffer();
     let first = SlotRef {
-        root: buffer.receive_root,
-        index: buffer.receive_index,
-        depth: buffer.receive_depth,
+        root: buffer.receive_root as usize,
+        index: buffer.receive_index as usize,
+        depth: buffer.receive_depth as usize,
     };
-    (first, buffer.receive_count)
+    (first, buffer.receive_count as usize)
 }
 
 /// Send, blocking until a receiver takes the message.
-pub fn send(ep: usize, label: usize, words: &[usize], caps: &[Give]) -> Result<(), Error> {
+pub fn send(ep: usize, label: usize, words: &[u64], caps: &[Give]) -> Result<(), Error> {
     let info = load(label, words, caps);
     raw(syscall::SEND, ep, info, 0, &mut []).map(drop)
 }
 
 /// Send if a receiver is waiting; otherwise the message is dropped.
-pub fn nb_send(ep: usize, label: usize, words: &[usize], caps: &[Give]) -> Result<(), Error> {
+pub fn nb_send(ep: usize, label: usize, words: &[u64], caps: &[Give]) -> Result<(), Error> {
     let info = load(label, words, caps);
     raw(syscall::NB_SEND, ep, info, 0, &mut []).map(drop)
 }
@@ -136,9 +138,9 @@ pub fn nb_send(ep: usize, label: usize, words: &[usize], caps: &[Give]) -> Resul
 pub fn call(
     ep: usize,
     label: usize,
-    words: &[usize],
+    words: &[u64],
     caps: &[Give],
-    out: &mut [usize],
+    out: &mut [u64],
 ) -> Result<Received, Error> {
     let info = load(label, words, caps);
     raw(syscall::CALL, ep, info, 0, out)
@@ -149,7 +151,7 @@ pub fn call(
 pub fn call_in_place(
     ep: usize,
     label: usize,
-    words: &mut [usize],
+    words: &mut [u64],
     length: usize,
     caps: &[Give],
 ) -> Result<Received, Error> {
@@ -158,18 +160,18 @@ pub fn call_in_place(
 }
 
 /// Wait for a message, lending `reply` (0 for none) to answer a call.
-pub fn recv(ep: usize, reply: usize, out: &mut [usize]) -> Result<Received, Error> {
+pub fn recv(ep: usize, reply: usize, out: &mut [u64]) -> Result<Received, Error> {
     raw(syscall::RECV, ep, MessageInfo(0), reply, out)
 }
 
 /// Receive if a message is waiting; otherwise return with
 /// `recv_source::NOTHING`.
-pub fn nb_recv(ep: usize, reply: usize, out: &mut [usize]) -> Result<Received, Error> {
+pub fn nb_recv(ep: usize, reply: usize, out: &mut [u64]) -> Result<Received, Error> {
     raw(syscall::NB_RECV, ep, MessageInfo(0), reply, out)
 }
 
 /// Answer the caller waiting on `reply`, if any.
-pub fn reply(reply: usize, label: usize, words: &[usize], caps: &[Give]) -> Result<(), Error> {
+pub fn reply(reply: usize, label: usize, words: &[u64], caps: &[Give]) -> Result<(), Error> {
     let info = load(label, words, caps);
     raw(syscall::REPLY, 0, info, reply, &mut []).map(drop)
 }
@@ -179,9 +181,9 @@ pub fn reply_recv(
     ep: usize,
     reply: usize,
     label: usize,
-    words: &[usize],
+    words: &[u64],
     caps: &[Give],
-    out: &mut [usize],
+    out: &mut [u64],
 ) -> Result<Received, Error> {
     let info = load(label, words, caps);
     raw(syscall::REPLY_RECV, ep, info, reply, out)

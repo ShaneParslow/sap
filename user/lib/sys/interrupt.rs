@@ -12,9 +12,9 @@ use crate::sys::{Error, invoke};
 /// line has a handler.
 pub fn make_handler(control: usize, line: usize, dest: SlotRef) -> Result<(), Error> {
     let mut words = [0; interrupt_make_handler::LENGTH];
-    words[interrupt_make_handler::LINE] = line;
-    words[interrupt_make_handler::DEST_INDEX] = dest.index;
-    words[interrupt_make_handler::DEST_DEPTH] = dest.depth;
+    words[interrupt_make_handler::LINE] = line as u64;
+    words[interrupt_make_handler::DEST_INDEX] = dest.index as u64;
+    words[interrupt_make_handler::DEST_DEPTH] = dest.depth as u64;
     let caps = &[dest.root];
     invoke(control, label::INTERRUPT_MAKE_HANDLER, &words, caps).map(drop)
 }

@@ -42,19 +42,19 @@ pub trait Ends {
     /// Put the end of the channel that the client with `badge` opened into the empty
     /// slots from `first`: its `CAPABILITIES`, then its `BUFFER_PAGES` frames. None if
     /// there is no such channel.
-    fn take(&mut self, badge: usize, first: usize) -> Option<Taken>;
+    fn take(&mut self, badge: u64, first: usize) -> Option<Taken>;
 
     /// The end of channel `id` isn't used any more.
-    fn give_back(&mut self, id: usize);
+    fn give_back(&mut self, id: u64);
 }
 
 /// A server's end of a channel.
 #[derive(Clone, Copy)]
 pub struct Taken {
     /// The channel's number.
-    pub id: usize,
+    pub id: u64,
     /// The bit of the server's notification that says that the client is gone.
-    pub hang_up: usize,
+    pub hang_up: u64,
 }
 
 /// The program's parent, which makes the channels to the exports of its own
@@ -62,7 +62,7 @@ pub struct Taken {
 pub struct Parent;
 
 impl Ends for Parent {
-    fn take(&mut self, badge: usize, first: usize) -> Option<Taken> {
+    fn take(&mut self, badge: u64, first: usize) -> Option<Taken> {
         let accept = parent::ACCEPT_CHANNEL;
         let ([id, hang_up], caps) = call(accept, &[badge], &[], first, CAPABILITIES).ok()?;
 
@@ -76,7 +76,7 @@ impl Ends for Parent {
         Some(Taken { id, hang_up })
     }
 
-    fn give_back(&mut self, id: usize) {
+    fn give_back(&mut self, id: u64) {
         let close = parent::CLOSE_CHANNEL;
         let _ = endpoint::call(process_slot::PARENT, close, &[id], &[], &mut []);
     }
@@ -86,7 +86,7 @@ impl Ends for Parent {
 /// of its slots.
 #[derive(Clone, Copy)]
 struct Place {
-    id: usize,
+    id: u64,
     first: usize,
 }
 
@@ -189,7 +189,7 @@ impl<E: Ends> Acceptor<E> {
     /// slots from `first`.
     fn take(
         &mut self,
-        badge: usize,
+        badge: u64,
         place: usize,
         first: usize,
     ) -> Option<(Taken, ClientChannel<'static>)> {
@@ -257,7 +257,7 @@ impl<E: Ends> Channels<'static> for Acceptor<E> {
         &mut self.clients
     }
 
-    fn accept(&mut self, badge: usize) -> bool {
+    fn accept(&mut self, badge: u64) -> bool {
         let Some(place) = self.free_place() else {
             return false;
         };

@@ -207,11 +207,10 @@ fn time_calls(info: &Env, label: usize) -> [u64; SHORT.len()] {
         mut channel, ep, ..
     } = connect_peer(&parent, &mut slots, Mode::AnswerCalls, 4, &mut buffer);
 
-    let words: [usize; MAX_MESSAGE_LENGTH] = core::array::from_fn(|i| i * 3 + 1);
-    let as_u64 = words.map(|word| word as u64);
-    let mut out = [0usize; MAX_MESSAGE_LENGTH];
+    let words: [u64; MAX_MESSAGE_LENGTH] = core::array::from_fn(|i| i as u64 * 3 + 1);
+    let mut out = [0; MAX_MESSAGE_LENGTH];
     let times = SHORT.map(|n| {
-        let body = &as_bytes(&as_u64)[..n * 8];
+        let body = &as_bytes(&words)[..n * 8];
         time(info, |id| {
             if label == echo::CALL_IN_RING {
                 channel.send(echo::BYTES, id, body).expect("send");
@@ -248,7 +247,7 @@ fn time_thread_calls(info: &Env) -> [u64; SHORT.len()] {
     let mut threads = Threads::new(STACK, 4, 255);
     threads.start(Box::new(echo)).expect("a thread");
 
-    let words: [usize; MAX_MESSAGE_LENGTH] = core::array::from_fn(|i| i * 3 + 1);
+    let words: [u64; MAX_MESSAGE_LENGTH] = core::array::from_fn(|i| i as u64 * 3 + 1);
     let mut out = [0; MAX_MESSAGE_LENGTH];
     SHORT.map(|n| {
         time(info, |_| {

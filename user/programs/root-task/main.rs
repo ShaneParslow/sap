@@ -61,8 +61,8 @@ const SUPERVISOR_BITS: u8 = 23;
 
 /// Badges on the capabilities the two programs report their end through,
 /// faults included.
-const MEMORY_BADGE: usize = 1;
-const SUPERVISOR_BADGE: usize = 2;
+const MEMORY_BADGE: u64 = 1;
+const SUPERVISOR_BADGE: u64 = 2;
 
 /// The root task's entry point: start the memory manager and the supervisor,
 /// then wait for either to end.
@@ -113,8 +113,8 @@ fn sap_main(boot_info: usize, _: usize, _: usize) -> ! {
 
     // The memory manager knows both by their badges.
     let holder_rights = rights::WRITE | rights::GRANT_REPLY;
-    let account = new_badged(accounts, holder_rights, ROOT_ACCOUNT as usize);
-    let status = new_badged(accounts, holder_rights, MEMORY_STATUS as usize);
+    let account = new_badged(accounts, holder_rights, ROOT_ACCOUNT);
+    let status = new_badged(accounts, holder_rights, MEMORY_STATUS);
     let machine = machine::make(info, own);
     start_supervisor(&loader, account, [status, machine], ends);
 
@@ -170,7 +170,7 @@ fn new_object(from: usize, object_type: usize, size_bits: usize) -> usize {
 
 /// A copy of the capability to `endpoint` with `rights` and `badge`, in a new
 /// slot.
-fn new_badged(endpoint: usize, rights: usize, badge: usize) -> usize {
+fn new_badged(endpoint: usize, rights: usize, badge: u64) -> usize {
     let at = new_slot();
     slot(at)
         .mint_from(slot(endpoint), rights, badge)
@@ -242,7 +242,7 @@ fn start_supervisor(loader: &Parent, account: usize, holds: [usize; 2], ends: us
 
 /// Build a process from `image` as `launch` says, at the highest priority,
 /// and start it. It reports its exit and its faults on `ends`, with `badge`.
-fn start(name: &str, image: &[u8], loader: &Parent, launch: Launch, ends: usize, badge: usize) {
+fn start(name: &str, image: &[u8], loader: &Parent, launch: Launch, ends: usize, badge: u64) {
     let end = new_badged(ends, rights::WRITE | rights::GRANT, badge);
     let launch = Launch {
         priority: 255,

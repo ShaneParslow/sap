@@ -46,7 +46,7 @@ pub struct Timer {
 impl Timer {
     /// One that signals `notification` with `badge`, a capability without a badge
     /// that may signal. It isn't armed yet.
-    pub fn new(notification: usize, badge: usize) -> Result<Self, Error> {
+    pub fn new(notification: usize, badge: u64) -> Result<Self, Error> {
         let badged = OwnedSlot::empty().ok_or(Error::NoSlot)?;
         let slots = slots::alloc_range(2).ok_or(Error::NoSlot)?;
         let chunk = account::allocate(process_slot::ACCOUNT, CHUNK_BITS, slot(slots));
@@ -76,7 +76,7 @@ impl Timer {
         let timer = ManuallyDrop::new(self);
         let release = Release {
             run: end,
-            with: [timer.slots, timer.chunk as usize],
+            with: [timer.slots as u64, timer.chunk],
         };
         channel.timed(timer.number(), release)
     }
@@ -84,14 +84,15 @@ impl Timer {
 
 impl Drop for Timer {
     fn drop(&mut self) {
-        end([self.slots, self.chunk as usize]);
+        end([self.slots as u64, self.chunk]);
     }
 }
 
 /// End the timer made from chunk `chunk`, whose slots are the two from `first`.
-fn end([first, chunk]: [usize; 2]) {
+fn end([first, chunk]: [u64; 2]) {
     // The timer goes with its memory.
-    let _ = account::release(process_slot::ACCOUNT, chunk as u64);
+    let _ = account::release(process_slot::ACCOUNT, chunk);
+    let first = first as usize;
     for at in [first, first + 1] {
         let _ = slot(at).delete();
     }

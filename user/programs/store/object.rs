@@ -28,11 +28,11 @@ const KIND_BITS: u32 = 2;
 impl Object {
     /// The object a capability with `badge` is to. None if the store doesn't
     /// give such a badge.
-    pub fn from_badge(badge: usize) -> Option<Self> {
+    pub fn from_badge(badge: u64) -> Option<Self> {
         if badge >= parent::ROUTE_BADGES {
             return None;
         }
-        let number = badge as u64 >> KIND_BITS;
+        let number = badge >> KIND_BITS;
         Some(match badge & ((1 << KIND_BITS) - 1) {
             0 => Object::Ref(number),
             1 => Object::ReadOnlyRef(number),
@@ -42,7 +42,7 @@ impl Object {
     }
 
     /// Its number, and the low bits of its badge.
-    fn parts(self) -> (u64, usize) {
+    fn parts(self) -> (u64, u64) {
         match self {
             Object::Ref(number) => (number, 0),
             Object::ReadOnlyRef(number) => (number, 1),
@@ -52,9 +52,9 @@ impl Object {
     }
 
     /// Never 0: no object has the number 0.
-    pub fn badge(self) -> usize {
+    pub fn badge(self) -> u64 {
         let (number, kind) = self.parts();
-        (number << KIND_BITS) as usize | kind
+        number << KIND_BITS | kind
     }
 
     pub fn is_temporary(self) -> bool {

@@ -156,7 +156,7 @@ fn read_badge(slot: *mut Slot, m: &mut Message) -> Result {
     };
 
     m.set_result(cnode_read_badge::RIGHTS, rights)?;
-    m.set_result(cnode_read_badge::BADGE, badge)?;
+    m.set_word(cnode_read_badge::BADGE, badge)?;
     Ok(cnode_read_badge::RESULT_LENGTH)
 }
 
@@ -192,7 +192,7 @@ fn copy_or_move(op: usize, dest: *mut Slot, m: &mut Message) -> Result {
     let derived = unsafe { slots::derive(src, src_cap) }?;
     let mut new = derived.masked(m.word(RIGHTS)?);
     if op == label::CNODE_MINT {
-        new = new.minted(m.word(DATA)?)?;
+        new = new.minted(m.wide_word(DATA)?)?;
     }
     // SAFETY: both are live slots, `src` full and `dest` empty (checked).
     unsafe { slots::insert_derived(new, src, dest) };

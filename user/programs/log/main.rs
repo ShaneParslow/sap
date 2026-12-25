@@ -57,7 +57,7 @@ const CHANNELS: usize = 0x3c_0000_0000;
 const HEAP: core::ops::Range<usize> = 0x08_0000_0000..0x08_4000_0000;
 
 struct Client {
-    badge: usize,
+    badge: u64,
     name: [u8; parent::MAX_NAME],
     len: usize,
     /// Whether its next character starts a line.
@@ -67,8 +67,8 @@ struct Client {
 impl Client {
     /// Ask the supervisor which component `badge` is; `None` if it says
     /// none.
-    fn ask(badge: usize) -> Option<Self> {
-        let mut out = [0usize; 1 + parent::MAX_NAME / 8];
+    fn ask(badge: u64) -> Option<Self> {
+        let mut out = [0u64; 1 + parent::MAX_NAME / 8];
         let reply = endpoint::call(
             process_slot::PARENT,
             parent::CLIENT,
@@ -80,7 +80,7 @@ impl Client {
         if reply.info.label() != 0 {
             return None;
         }
-        let len = out[0]
+        let len = (out[0] as usize)
             .min(parent::MAX_NAME)
             .min((reply.info.length().saturating_sub(1)) * 8);
         let mut name = [0; parent::MAX_NAME];

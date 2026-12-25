@@ -44,7 +44,7 @@ const RIGHTS: [usize; 5] = [
     rights::READ | rights::WRITE,
     rights::WRITE | rights::GRANT,
 ];
-const BADGES: [usize; 4] = [1, 2, 3, 0x40];
+const BADGES: [u64; 4] = [1, 2, 3, 0x40];
 
 /// Where frames and page tables are mapped, in address spaces made here:
 /// two pages in one table, and two that need other tables.

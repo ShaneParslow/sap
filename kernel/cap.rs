@@ -60,7 +60,7 @@ pub enum Cap {
     Notification {
         rights: u8,
         ptr: usize,
-        badge: usize,
+        badge: u64,
     },
 
     /// An endpoint at kernel address `ptr`. Messages sent through this
@@ -69,7 +69,7 @@ pub enum Cap {
     Endpoint {
         rights: u8,
         ptr: usize,
-        badge: usize,
+        badge: u64,
     },
 
     /// A reply object at kernel address `ptr`, which a receiver lends to
@@ -259,7 +259,7 @@ impl Cap {
     }
 
     /// The badge of a notification or endpoint capability.
-    pub fn badge(&self) -> Option<usize> {
+    pub fn badge(&self) -> Option<u64> {
         match *self {
             Cap::Notification { badge, .. } | Cap::Endpoint { badge, .. } => Some(badge),
             _ => None,
@@ -326,11 +326,12 @@ impl Cap {
     /// (`sap_abi::args::cnode_copy::DATA`): a CNode capability with a new
     /// guard, or an unbadged notification or endpoint capability with
     /// `data` as its badge. A badge, once set, can't be changed.
-    pub fn minted(&self, data: usize) -> Result<Cap, usize> {
+    pub fn minted(&self, data: u64) -> Result<Cap, usize> {
         match *self {
             Cap::CNode {
                 rights, ptr, radix, ..
             } => {
+                let data = usize::try_from(data).map_err(|_| error::RANGE_ERROR)?;
                 let guard_bits = (data & mask(GUARD_SIZE_BITS)) as u8;
                 if radix as usize + guard_bits as usize > usize::BITS as usize {
                     return Err(error::RANGE_ERROR);
@@ -356,7 +357,7 @@ impl Cap {
 
     /// A notification or endpoint capability with `badge` instead of its
     /// own; any other capability unchanged.
-    pub fn with_badge(&self, badge: usize) -> Cap {
+    pub fn with_badge(&self, badge: u64) -> Cap {
         match *self {
             Cap::Notification { rights, ptr, .. } => Cap::Notification { rights, ptr, badge },
             Cap::Endpoint { rights, ptr, .. } => Cap::Endpoint { rights, ptr, badge },

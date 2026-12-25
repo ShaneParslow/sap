@@ -65,6 +65,12 @@ impl Caller {
         unsafe { (*self.0).context.set_result(i, value) };
     }
 
+    /// Set the 64-bit word at result register `i`.
+    fn set_word(self, i: usize, word: u64) {
+        // SAFETY: as in `arg`, for this one write.
+        unsafe { (*self.0).context.set_word(i, word) };
+    }
+
     /// The call's number.
     fn number(self) -> usize {
         // SAFETY: as in `arg`.
@@ -145,7 +151,7 @@ fn notification_call(number: usize, caller: Caller) {
         SIGNAL => {
             // SAFETY: a notification capability names a live notification.
             unsafe { notification::signal(ntfn, badge) };
-            caller.set_result(ntfn_reg::BITS, 0);
+            caller.set_word(ntfn_reg::BITS, 0);
         }
 
         WAIT => {
@@ -153,7 +159,7 @@ fn notification_call(number: usize, caller: Caller) {
             // live, running thread (`Caller`).
             let pending = unsafe { notification::wait(ntfn, caller.tcb()) };
             match pending {
-                Some(bits) => caller.set_result(ntfn_reg::BITS, bits),
+                Some(bits) => caller.set_word(ntfn_reg::BITS, bits),
                 // Blocked: the results arrive when a signal wakes it.
                 None => return,
             }
@@ -162,7 +168,7 @@ fn notification_call(number: usize, caller: Caller) {
         _ => {
             // SAFETY: the notification is live (as above).
             let pending = unsafe { notification::poll(ntfn) };
-            caller.set_result(ntfn_reg::BITS, pending.unwrap_or(0));
+            caller.set_word(ntfn_reg::BITS, pending.unwrap_or(0));
             caller.set_result(ntfn_reg::PENDING, pending.is_some() as usize);
         }
     }
@@ -171,7 +177,7 @@ fn notification_call(number: usize, caller: Caller) {
 
 /// End a notification call with error `code`.
 fn fail(caller: Caller, code: usize) {
-    caller.set_result(ntfn_reg::BITS, 0);
+    caller.set_word(ntfn_reg::BITS, 0);
     caller.set_result(ntfn_reg::ERROR, code);
 }
 

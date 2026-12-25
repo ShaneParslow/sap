@@ -6,7 +6,7 @@
 use capnp::message::{Builder, SegmentArray, SingleSegmentAllocator};
 
 /// The message in `words` as bytes, for `SegmentArray`.
-pub fn bytes(words: &[usize]) -> &[u8] {
+pub fn bytes(words: &[u64]) -> &[u8] {
     // SAFETY: any bytes are valid `u8`s, and the slice covers exactly the
     // words' memory, which it borrows.
     unsafe {
@@ -23,7 +23,7 @@ pub fn reader<'a>(segment: &'a [&'a [u8]; 1]) -> capnp::message::Reader<SegmentA
 
 /// Copy the message `builder` holds into `words`, and return how many
 /// words it takes; `None` if it is more than one segment or doesn't fit.
-pub fn pack(builder: &Builder<&mut SingleSegmentAllocator>, words: &mut [usize]) -> Option<usize> {
+pub fn pack(builder: &Builder<&mut SingleSegmentAllocator>, words: &mut [u64]) -> Option<usize> {
     let segments = builder.get_segments_for_output();
     let [segment] = &segments[..] else {
         return None;
@@ -35,7 +35,7 @@ pub fn pack(builder: &Builder<&mut SingleSegmentAllocator>, words: &mut [usize])
     for (word, chunk) in words.iter_mut().zip(segment.chunks(8)) {
         let mut bytes = [0u8; 8];
         bytes[..chunk.len()].copy_from_slice(chunk);
-        *word = u64::from_le_bytes(bytes) as usize;
+        *word = u64::from_le_bytes(bytes);
     }
     Some(n)
 }

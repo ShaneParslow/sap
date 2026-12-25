@@ -71,13 +71,13 @@ pub fn delivery(info: &BootInfo) {
     ok("set handler", tcb::set_fault_handler(t1, Some(handler)));
     ok("start", tcb::resume(t1));
 
-    let mut words = [0usize; 3];
+    let mut words = [0; 3];
     let got = ok("receive the fault", endpoint::recv(ep, reply, &mut words));
     assert_eq!(got.info.label(), fault::VM, "fault kind");
     assert_eq!(got.badge, 0x51, "fault badge");
-    assert_eq!(words[fault::ADDRESS], target, "fault address");
+    assert_eq!(words[fault::ADDRESS], target as u64, "fault address");
     assert!(
-        in_faulter.contains(&words[fault::PC]),
+        in_faulter.contains(&(words[fault::PC] as usize)),
         "fault pc not in faulter"
     );
 
@@ -107,7 +107,7 @@ pub fn delivery(info: &BootInfo) {
     let pc = ok("read registers", tcb::read_registers(t2))[reg::PC];
     assert_eq!(
         pc,
-        words[fault::PC],
+        words[fault::PC] as usize,
         "a refused fault should leave the thread at the instruction"
     );
 

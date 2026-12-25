@@ -3,12 +3,12 @@
 
 /// Invoke a capability and wait for the reply. Arguments: the capability's
 /// address (`register::ipc::CAPABILITY`), the message info (`INFO`), message
-/// registers 0..3 (from `FIRST_MESSAGE`); the rest of the message and the
+/// words 0..3 (`message_register`); the rest of the message and the
 /// extra capabilities' addresses are in the IPC buffer.
 ///
 /// On a kernel object (an invocation), the results come back in the same
 /// registers: the message info, whose label is an `error` code, and result
-/// words from `FIRST_MESSAGE`. On an endpoint, the call is delivered to a
+/// words where the message's were. On an endpoint, the call is delivered to a
 /// receiver and the caller waits for its reply, which arrives as a received
 /// message (see `RECV`) with `register::ipc::ERROR` = an `error` code for the
 /// call itself.
@@ -63,7 +63,14 @@ pub const DEBUG_HALT: usize = 0x101;
 
 /// Which argument register (`a0` = 0 .. `a7` = 7 on RISC-V) holds what,
 /// per kind of call.
+///
+/// Message words, badges and a notification's bits have 64 bits. On a machine with
+/// smaller registers, each takes `WORD_REGISTERS` of them, the low half first, from the
+/// one named here, and what comes after them moves up.
 pub mod register {
+    /// How many registers a 64-bit word takes.
+    pub const WORD_REGISTERS: usize = size_of::<u64>() / size_of::<usize>();
+
     /// YIELD, the debug calls and unknown calls: at most one argument and
     /// one result.
     pub mod simple {
@@ -74,21 +81,30 @@ pub mod register {
 
     /// Endpoint IPC and kernel invocations (CALL, SEND, RECV and the rest).
     pub mod ipc {
+        use super::WORD_REGISTERS;
+        use crate::message::MESSAGE_REGISTERS;
+
         /// Sending or calling: the invoked capability's address.
         pub const CAPABILITY: usize = 0;
         /// The message info word, in both directions.
-        pub const INFO: usize = 1;
-        /// Message register 0; the others follow.
-        pub const FIRST_MESSAGE: usize = 2;
+        pub const INFO: usize = BADGE + WORD_REGISTERS;
+        /// Message word 0; the others in registers follow (`message_register`).
+        const FIRST_MESSAGE: usize = INFO + 1;
         /// Receiving or replying: the reply object's address (0 for none).
-        pub const REPLY: usize = 6;
+        pub const REPLY: usize = message_register(MESSAGE_REGISTERS);
 
         /// Received: the sender's badge.
         pub const BADGE: usize = 0;
         /// Received: what woke the receiver (`super::super::recv_source`).
-        pub const SOURCE: usize = 6;
-        /// Returned by every IPC call: an `error` code.
-        pub const ERROR: usize = 7;
+        pub const SOURCE: usize = REPLY;
+        /// Returned by every IPC call: an `error` code. The last register of a system
+        /// call, which has the call's number on the way in.
+        pub const ERROR: usize = REPLY + 1;
+
+        /// Where message word `i` is, one of the first `MESSAGE_REGISTERS`.
+        pub const fn message_register(i: usize) -> usize {
+            FIRST_MESSAGE + i * WORD_REGISTERS
+        }
     }
 
     /// SIGNAL, WAIT and POLL.
@@ -98,9 +114,9 @@ pub mod register {
         /// Returned: the pending badge bits taken (WAIT, POLL).
         pub const BITS: usize = 0;
         /// Returned: an `error` code.
-        pub const ERROR: usize = 1;
+        pub const ERROR: usize = BITS + super::WORD_REGISTERS;
         /// Returned by POLL: 1 if a signal was pending, 0 if not.
-        pub const PENDING: usize = 2;
+        pub const PENDING: usize = ERROR + 1;
     }
 }
 

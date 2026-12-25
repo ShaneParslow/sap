@@ -88,7 +88,7 @@ pub struct Tcb {
     pub(crate) bound_notification: *mut notification::Notification,
     /// While blocked on send: the badge the message carries and whether it
     /// is a CALL.
-    pub(crate) ipc_badge: usize,
+    pub(crate) ipc_badge: u64,
     pub(crate) ipc_call: bool,
     /// While blocked on send: whether the capability used may send
     /// capabilities (GRANT) and whether a reply may (GRANT_REPLY).

@@ -20,10 +20,10 @@ pub fn retype(
     count: usize,
 ) -> Result<(), Error> {
     let mut words = [0; LENGTH];
-    words[OBJECT_TYPE] = object_type;
-    words[SIZE_BITS] = size_bits;
-    words[DEST_INDEX] = first.index;
-    words[DEST_DEPTH] = first.depth;
-    words[COUNT] = count;
+    words[OBJECT_TYPE] = object_type as u64;
+    words[SIZE_BITS] = size_bits as u64;
+    words[DEST_INDEX] = first.index as u64;
+    words[DEST_DEPTH] = first.depth as u64;
+    words[COUNT] = count as u64;
     invoke(untyped, label::UNTYPED_RETYPE, &words, &[first.root]).map(drop)
 }

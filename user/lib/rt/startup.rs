@@ -56,7 +56,7 @@ pub(crate) fn end_after_panic() -> ! {
 /// parent normally destroys the process when it hears; if nobody
 /// listens, the thread suspends itself.
 pub fn exit(code: usize) -> ! {
-    let _ = sap_sys::endpoint::send(process_slot::PARENT, parent::EXIT, &[code], &[]);
+    let _ = sap_sys::endpoint::send(process_slot::PARENT, parent::EXIT, &[code as u64], &[]);
     loop {
         let _ = sap_sys::tcb::suspend(process_slot::TCB);
     }

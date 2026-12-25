@@ -21,7 +21,7 @@ pub fn set_notification(timer: usize, notification: usize) -> Result<(), Error> 
 /// notification, or that is gone.
 pub fn arm(timer: usize, deadline: u64) -> Result<(), Error> {
     let mut words = [0; timer_arm::LENGTH];
-    words[timer_arm::DEADLINE] = deadline as usize;
+    words[timer_arm::DEADLINE] = deadline;
     invoke(timer, label::TIMER_ARM, &words, &[]).map(drop)
 }
 

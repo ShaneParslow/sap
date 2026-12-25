@@ -109,7 +109,7 @@ impl Supervisor {
     ) -> Result<usize, StartError> {
         let records = Records::new(self.instance(caller).memory.control)?;
         let c = free_place(&mut self.composed);
-        let handle = match new_badged(self.endpoint, CLIENT_RIGHTS, HANDLE_BADGE + c) {
+        let handle = match new_badged(self.endpoint, CLIENT_RIGHTS, HANDLE_BADGE + c as u64) {
             Ok(handle) => handle,
             Err(error) => {
                 records.end();
@@ -155,7 +155,7 @@ impl Supervisor {
         }
 
         if compositions {
-            let cap = new_badged(self.endpoint, CLIENT_RIGHTS, COMPOSED_BADGE + c)?;
+            let cap = new_badged(self.endpoint, CLIENT_RIGHTS, COMPOSED_BADGE + c as u64)?;
             self.composed_mut(c).compositions = cap;
         }
         Ok(())

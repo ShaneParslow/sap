@@ -125,6 +125,16 @@ impl UserContext {
         self.x[A0 + i] = Reg::new(value);
     }
 
+    /// The 64-bit word that a system call has at argument register `i`: a message word.
+    pub fn word(&self, i: usize) -> u64 {
+        self.arg(i) as u64
+    }
+
+    /// Set the 64-bit word at result register `i`: a message word, or a badge.
+    pub fn set_word(&mut self, i: usize, word: u64) {
+        self.set_result(i, word as usize);
+    }
+
     /// Make the interrupted system call run again when the thread resumes:
     /// the trap handler moved `sepc` past the 4-byte `ecall`, so move it
     /// back.
