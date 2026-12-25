@@ -56,7 +56,7 @@ use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::object;
 use sap_rt::objects::Pool;
 use sap_rt::queue::{Queue, server_signal};
-use sap_rt::runtime::{self, Memory, Resources};
+use sap_rt::runtime::{self, Resources};
 use sap_rt::threads::Threads;
 use sap_rt::{parent, print, println, slots, startup, tcb};
 
@@ -66,10 +66,7 @@ use crate::run::{Accounts, Runner};
 use crate::running::{Caller, End, Running, Shared};
 use crate::storage::Storage;
 
-/// Where the heap grows, and where the stacks of the threads are.
-const HEAP: core::ops::Range<usize> = 0x08_0000_0000..0x08_4000_0000;
-const STACKS: usize = 0x3c_0000_0000;
-/// How large each of those is.
+/// How large the stacks of the threads are.
 const STACK_PAGES: usize = 4;
 /// The priority that all threads have, the component's own (`launcher.capnp`).
 const PRIORITY: usize = 255;
@@ -88,14 +85,7 @@ const INSTALLED_WORDS: usize = 2;
 fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     // SAFETY: the loader started this process with its startup record.
     let startup = unsafe { startup::record(startup_record) };
-    let free = startup.free;
-    runtime::start(Resources {
-        cnode_radix: startup.cnode_radix,
-        slots: free.start..free.end,
-        memory: Memory::Account(process_slot::ACCOUNT),
-        vspace: process_slot::VSPACE,
-        heap: HEAP,
-    });
+    runtime::start(Resources::of(startup));
 
     let segments = [startup::bootstrap(startup)];
     let reader = Reader::new(SegmentArray::new(&segments), ReaderOptions::new());
@@ -134,7 +124,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
             import(bootstrap.get_supervisor()),
             import(bootstrap.get_resolver()),
         ),
-        running: Running::new(shared.clone(), Threads::new(STACKS, STACK_PAGES, PRIORITY)),
+        running: Running::new(shared.clone(), Threads::new(STACK_PAGES, PRIORITY)),
         shared,
         replies: Pool::new(object::REPLY),
         is_finishing: false,

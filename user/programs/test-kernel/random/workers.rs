@@ -17,21 +17,15 @@ use sap_rt::{notification, sys, tcb};
 use super::Counter;
 use super::pool::{Kinds, POOL, Pool, kind};
 use super::rng::Rng;
-use crate::support::{TCB, make, ok, slot, spawn_with, try_retype};
+use crate::support::{SPAWN_SLOTS, TCB, addresses, make, ok, slot, spawn_with, try_retype};
 
 pub const WORKERS: usize = 3;
-
-/// The slots of a worker's thread: what `spawn_with` uses.
-pub const WORKER_SLOTS: usize = 6;
 
 /// The first worker's priority; each next worker's is one more.
 const WORKER_PRIORITY: usize = 200;
 
-/// The workers' memory, in bits, and where the first one's stack and IPC
-/// buffer go in this address space (each next one's, 1 GiB further).
+/// The workers' memory, in bits.
 const WORKER_BITS: usize = 17;
-const WORKER_VA: usize = 0x28_0000_0000;
-const WORKER_VA_STEP: usize = 0x4000_0000;
 
 /// What a message carries: one of these labels, and at most this many words
 /// (more than fit in registers) and capabilities.
@@ -111,9 +105,8 @@ pub fn start(pool: &Pool, seed: u64) {
         make(pool.workers, object::NOTIFICATION, turn);
 
         let args = [index, seed as usize, turn];
-        let va = WORKER_VA + index * WORKER_VA_STEP;
-        let slots = pool.worker_slots + WORKER_SLOTS * index;
-        let thread = spawn_with(pool.workers, slots, va, worker, args, false);
+        let slots = pool.worker_slots + SPAWN_SLOTS * index;
+        let thread = spawn_with(pool.workers, slots, addresses(index), worker, args, false);
 
         let priority = tcb::set_priority(thread, TCB, WORKER_PRIORITY + index);
         ok("worker priority", priority);

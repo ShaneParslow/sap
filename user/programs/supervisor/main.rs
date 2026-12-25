@@ -86,11 +86,8 @@ use crate::power::How;
 use crate::serve::Service;
 use crate::supervisor::{Objects, Supervisor};
 
-/// Where the heap grows.
-const HEAP: core::ops::Range<usize> = 0x08_0000_0000..0x08_4000_0000;
-/// Where its ends of channels are mapped, and how many objects each client may use on
-/// one: a client's own few, as compositions are released once they are filled.
-const CHANNELS: usize = 0x30_0000_0000;
+/// How many objects each client may use on a channel: a client's own few, as compositions
+/// are released once they are filled.
 const OBJECTS: usize = 16;
 /// log2 of the untyped memory the supervisor's own objects are made from:
 /// its timer with a notification, and reply objects.
@@ -102,14 +99,7 @@ const OBJECTS_BITS: u8 = 12;
 fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     // SAFETY: the loader started this process with its startup record.
     let startup = unsafe { startup::record(startup_record) };
-    let free = startup.free;
-    runtime::start(Resources {
-        cnode_radix: startup.cnode_radix,
-        slots: free.start..free.end,
-        memory: runtime::Memory::Account(process_slot::ACCOUNT),
-        vspace: process_slot::VSPACE,
-        heap: HEAP,
-    });
+    runtime::start(Resources::of(startup));
 
     let bootstrap = read_bootstrap(startup);
     let import = |index| startup::import(startup, index).expect("supervisor: no such import");
@@ -227,7 +217,7 @@ fn serve(mut supervisor: Supervisor) -> ! {
     };
 
     let mut service = Service::new(supervisor);
-    let mut channels = Acceptor::with(service.own_ends(), CHANNELS, OBJECTS, true);
+    let mut channels = Acceptor::with(service.own_ends(), OBJECTS, true);
     let mut answer = [0; MAX_MESSAGE_LENGTH];
     let error = listener.run_with(&mut channels, &mut answer, &mut service);
     panic!("supervisor: receive: {error:?}");

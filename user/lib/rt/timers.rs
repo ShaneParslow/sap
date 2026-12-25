@@ -72,6 +72,7 @@ impl Timer {
     }
 
     /// Give it to `channel`, for its deadlines.
+    #[cfg(feature = "heap")]
     pub(crate) fn time(self, channel: Channel<'_>) -> Channel<'_> {
         let timer = ManuallyDrop::new(self);
         let release = Release {

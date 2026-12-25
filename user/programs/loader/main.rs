@@ -38,33 +38,21 @@ use alloc::sync::Arc;
 
 use capnp::message::{Reader, ReaderOptions, SegmentArray};
 use components::loader_capnp::loader_bootstrap;
-use sap_loader::{Parent, Slots};
-use sap_process::{Startup, process_slot};
-use sap_rt::runtime::{self, Memory, Resources};
-use sap_rt::slots::{self, slot};
+use sap_process::Startup;
+use sap_rt::runtime::{self, Resources};
+use sap_rt::startup;
 use sap_rt::sync::Mutex;
-use sap_rt::{account, startup};
 
-use crate::pool::{Pool, SCRATCH};
+use crate::pool::Pool;
 use crate::programs::Programs;
 use crate::worker::Shared;
-
-/// Where the heap grows. `pool` says what the threads have.
-const HEAP: core::ops::Range<usize> = 0x08_0000_0000..0x08_4000_0000;
 
 /// The loader's entry point: start the other threads, and be one.
 #[unsafe(no_mangle)]
 fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     // SAFETY: the root task started this process with its startup record.
     let startup = unsafe { startup::record(startup_record) };
-    let free = startup.free;
-    runtime::start(Resources {
-        cnode_radix: startup.cnode_radix,
-        slots: free.start..free.end,
-        memory: Memory::Account(process_slot::ACCOUNT),
-        vspace: process_slot::VSPACE,
-        heap: HEAP,
-    });
+    runtime::start(Resources::of(startup));
 
     let bootstrap = read_bootstrap(startup);
     let import = |index| startup::import(startup, index).expect("loader: no such import");
@@ -74,12 +62,12 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
         loading: import(bootstrap.get_loading()),
         signal: import(bootstrap.get_signal()),
         asid_pool: import(bootstrap.get_asid_pool()),
+        user_end: startup.user_end,
         timer_hz: startup.timer_hz,
         flags: startup.flags,
         pool: Mutex::new(Pool::new()),
     });
 
-    prepare_scratch(&shared);
     pool::start(&shared).run()
 }
 
@@ -92,26 +80,4 @@ fn read_bootstrap(startup: &'static Startup) -> loader_bootstrap::Reader<'static
 
     let message = Box::leak(Box::new(Reader::new(SegmentArray::new(segment), options)));
     message.get_root().expect("loader: bootstrap message")
-}
-
-/// Make the page tables for the scratch pages of all threads, which are side by side. They
-/// must be the loader's own: any made of a component's memory would go with that.
-fn prepare_scratch(shared: &Shared) {
-    /// Enough for the tables of every level, and log2 of the memory for them.
-    const TABLES: usize = 4;
-    const TABLES_BITS: u8 = 14;
-
-    let memory = slots::alloc_range(1 + TABLES).expect("loader: slots");
-    let allocated = account::allocate(process_slot::ACCOUNT, TABLES_BITS, slot(memory));
-    allocated.expect("loader: memory for page tables");
-    let parent = Parent {
-        untyped: memory,
-        ..shared.parent(SCRATCH)
-    };
-    let mut tables = Slots {
-        next: memory + 1,
-        end: memory + 1 + TABLES,
-    };
-    let prepared = parent.prepare(&mut tables);
-    prepared.expect("loader: page tables");
 }

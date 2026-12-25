@@ -17,6 +17,7 @@ use sap_process::process_slot;
 use sap_rpc::{Object, Window};
 use sap_rt::abi::error;
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
+use sap_rt::addresses::Addresses;
 use sap_rt::cnode::SlotRef;
 use sap_rt::slots::{self, slot};
 use sap_rt::sync::Mutex;
@@ -37,6 +38,7 @@ pub struct Shared {
     pub signal: usize,
     pub asid_pool: usize,
     /// For the startup records of processes.
+    pub user_end: usize,
     pub timer_hz: u64,
     pub flags: usize,
     pub pool: Mutex<Pool>,
@@ -52,6 +54,7 @@ impl Shared {
             authority: process_slot::TCB,
             untyped: 0,
             scratch,
+            user_end: self.user_end,
             timer_hz: self.timer_hz,
             flags: self.flags,
         }
@@ -80,10 +83,8 @@ mod place {
 /// One thread that loads.
 pub struct Worker {
     shared: Arc<Shared>,
-    /// Where it fills pages.
-    scratch: usize,
-    /// Where it reads images (`source::ADDRESSES`).
-    images: usize,
+    /// Where it fills pages: one page.
+    scratch: Addresses,
     /// The first of its `place::COUNT` slots.
     slots: usize,
 }
@@ -159,15 +160,21 @@ impl Failure {
     }
 }
 
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // Only one that no thread runs goes, and its slots are empty.
+        slots::free_range(self.slots, place::COUNT);
+    }
+}
+
 impl Worker {
-    /// One that fills pages at `scratch`, and reads images from `images` on.
-    pub fn new(shared: Arc<Shared>, scratch: usize, images: usize) -> Worker {
-        Worker {
+    /// One that nothing runs yet. None if there is no slot or address for it.
+    pub fn new(shared: Arc<Shared>) -> Option<Worker> {
+        Some(Worker {
             shared,
-            scratch,
-            images,
-            slots: slots::alloc_range(place::COUNT).expect("loader: slots"),
-        }
+            scratch: Addresses::new(1).ok()?,
+            slots: slots::alloc_range(place::COUNT)?,
+        })
     }
 
     /// Load what there is to load, forever.
@@ -269,7 +276,7 @@ impl Worker {
                 parent: parent_cap,
                 account,
             };
-            let read = || source::Image::read(&source, &run.image, self.images);
+            let read = || source::Image::read(&source, &run.image);
             Some(pool::while_waiting(&self.shared, read).map_err(Failure::Source)?)
         } else {
             None
@@ -287,7 +294,7 @@ impl Worker {
         allocated.map_err(|_| Failure::Account)?;
         let parent = Parent {
             untyped: memory,
-            ..self.shared.parent(self.scratch)
+            ..self.shared.parent(self.scratch.start())
         };
         let mut objects = Slots {
             next: self.slots + place::OBJECTS,

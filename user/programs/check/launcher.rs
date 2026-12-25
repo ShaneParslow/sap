@@ -40,9 +40,6 @@ const TEMPORARY: u64 = 1024;
 /// Memory for the messages of one call.
 const WORDS: [u64; MAX_MESSAGE_LENGTH] = [0; MAX_MESSAGE_LENGTH];
 
-/// Where the stack of the other thread is, used for nothing else.
-const THREAD: usize = 0x11_0000_0000;
-
 /// A launcher that runs.
 pub struct Launcher {
     /// The supervisor's handle to it, and after it the launcher's export.
@@ -341,7 +338,7 @@ impl OtherThread {
                 to.add(launcher.run(name));
             }
         };
-        let mut threads = Threads::new(THREAD, 8, 255);
+        let mut threads = Threads::new(8, 255);
         threads.start(Box::new(work)).expect("a thread");
         OtherThread { runs, ends, ended }
     }

@@ -17,7 +17,7 @@ use sap_rpc::{
     OneChannel, Request, Sent, Stash, Window, label,
 };
 use sap_rt::channels::{Acceptor, Room};
-use sap_rt::runtime::{self, Memory, Resources};
+use sap_rt::runtime::{self, Resources};
 use sap_rt::slots::{self, slot};
 use sap_rt::{endpoint, tcb};
 
@@ -33,10 +33,6 @@ const ANSWER_WORDS: usize = 250;
 
 /// Room for a call that comes through the channel, in words.
 const CALL_WORDS: usize = 1000;
-
-/// Where channels opened to it, or by it, are mapped: addresses nothing else
-/// here uses.
-const CHANNELS: usize = 0x3c_0000_0000;
 
 struct Service {
     /// The slot for what `store` keeps.
@@ -101,17 +97,14 @@ pub fn serve_opened(peer: Peer, startup: &'static Startup) {
 
 /// Start the runtime of a component, with a heap.
 pub fn start_runtime(startup: &'static Startup) {
-    /// Where the heap grows.
-    const HEAP: core::ops::Range<usize> = 0x08_0000_0000..0x08_4000_0000;
+    runtime::start(Resources::of(startup));
+}
 
-    let free = startup.free;
-    runtime::start(Resources {
-        cnode_radix: startup.cnode_radix,
-        slots: free.start..free.end,
-        memory: Memory::Account(process_slot::ACCOUNT),
-        vspace: process_slot::VSPACE,
-        heap: HEAP,
-    });
+/// Room for one channel, which the runtime is started for.
+fn room(startup: &'static Startup) -> Room {
+    start_runtime(startup);
+    let slots = slots::alloc_range(Room::slots(1)).expect("peer: slots");
+    Room::new(slots, 1).expect("peer: room for a channel")
 }
 
 /// Answer the calls on `peer.endpoint` with what `serve` makes of them, for clients that
@@ -133,7 +126,7 @@ pub fn serve_clients(peer: Peer, serve: impl FnMut(&Request<'_>, Answer<'_>) -> 
             count: MAX_CAPABILITIES,
         },
     };
-    let mut channels = Acceptor::new(CHANNELS, OBJECTS);
+    let mut channels = Acceptor::new(OBJECTS);
     let [_, answer] = long_buffers();
     listener.run(&mut channels, &mut answer[..ANSWER_WORDS], serve);
 }
@@ -168,8 +161,8 @@ pub fn keep_channels(peer: Peer) {
 
 /// Open a channel to the server `peer.endpoint` calls, and exit with it open;
 /// with 1 if there is none.
-pub fn open_and_exit(peer: Peer) {
-    let room = Room::new(peer.free, CHANNELS, 1).expect("peer: room for a channel");
+pub fn open_and_exit(peer: Peer, startup: &'static Startup) {
+    let room = room(startup);
     let mut buffer = [0; 8];
     let opened = room.open(0, peer.endpoint, &mut buffer);
     sap_rt::exit(opened.is_err() as usize)
@@ -177,8 +170,8 @@ pub fn open_and_exit(peer: Peer) {
 
 /// Open a channel to the server `peer.endpoint` calls, one of `Calls`, and call it on
 /// that. Then call the next import with the sum it answered, which is 5, and stay there.
-pub fn open_and_stay(peer: Peer) {
-    let room = Room::new(peer.free, CHANNELS, 1).expect("peer: room for a channel");
+pub fn open_and_stay(peer: Peer, startup: &'static Startup) {
+    let room = room(startup);
     let [buffer, words] = long_buffers();
     let Ok(opened) = room.open(0, peer.endpoint, buffer) else {
         sap_rt::exit(1);
@@ -199,8 +192,8 @@ pub fn open_and_stay(peer: Peer) {
 
 /// Open a channel to the log, write a line and wait, so that the log knows
 /// this client, then one without waiting.
-pub fn write_to_log(peer: Peer) {
-    let room = Room::new(peer.free, CHANNELS, 1).expect("peer: room for a channel");
+pub fn write_to_log(peer: Peer, startup: &'static Startup) {
+    let room = room(startup);
     let [buffer, words] = long_buffers();
     let Ok(opened) = room.open(0, peer.endpoint, buffer) else {
         sap_rt::exit(1);

@@ -64,7 +64,7 @@ use sap_rpc::{Exception, Gives, Kind, Listener, MAX_CAPABILITIES, Request, Windo
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::object;
 use sap_rt::channels::Acceptor;
-use sap_rt::runtime::{self, Memory, Resources};
+use sap_rt::runtime::{self, Resources};
 use sap_rt::slots::slot;
 use sap_rt::{account, println, slots, startup, untyped};
 
@@ -72,12 +72,7 @@ use crate::catalog::Programs;
 use crate::composition::{Composition, Supervisor};
 use crate::plan::{Planned, Route};
 
-/// Where the heap grows.
-const HEAP: core::ops::Range<usize> = 0x08_0000_0000..0x08_4000_0000;
-
-/// Where the channels of its clients are mapped, and how many objects each may use on one:
-/// there is only `Resolver`.
-const CHANNELS: usize = 0x31_0000_0000;
+/// How many objects each client may use on a channel: there is only `Resolver`.
 const OBJECTS: usize = 1;
 
 /// The most words the resolver reads of its own bootstrap message, which
@@ -114,14 +109,7 @@ fn text(field: capnp::Result<capnp::text::Reader<'_>>) -> Option<&str> {
 fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     // SAFETY: the loader started this process with its startup record.
     let startup = unsafe { startup::record(startup_record) };
-    let free = startup.free;
-    runtime::start(Resources {
-        cnode_radix: startup.cnode_radix,
-        slots: free.start..free.end,
-        memory: Memory::Account(process_slot::ACCOUNT),
-        vspace: process_slot::VSPACE,
-        heap: HEAP,
-    });
+    runtime::start(Resources::of(startup));
 
     // The bootstrap message, copied to the heap: aligned words to read.
     let bootstrap = bootstrap::to_words(startup::bootstrap(startup));
@@ -254,7 +242,7 @@ fn serve(endpoint: usize, mut service: Service) -> ! {
         outgoing: 0,
         window,
     };
-    let mut channels = Acceptor::new(CHANNELS, OBJECTS);
+    let mut channels = Acceptor::new(OBJECTS);
     let mut answer = [0; MAX_MESSAGE_LENGTH];
     let error = listener.run(&mut channels, &mut answer, |request, answer| {
         resolver::serve(&mut service, request, answer)

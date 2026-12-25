@@ -3,9 +3,6 @@
 use sap_rt::abi::root_task::BootInfo;
 use sap_rt::{println, sys};
 
-/// The top of user addresses, which user capabilities are bounded to.
-const USER_END: usize = 1 << 38;
-
 /// The permission to access system registers.
 const ASR: usize = 1 << 16;
 
@@ -20,7 +17,7 @@ pub fn registers(info: &BootInfo) {
 
     through_a_system_call();
     through_interrupts(info.timer_hz);
-    bounds();
+    bounds(info.user_end);
     ddc_is_per_thread();
 
     println!(
@@ -93,7 +90,7 @@ fn through_interrupts(timer_hz: u64) {
 /// DDC and the program counter capability: the user root, bounded to user
 /// addresses and without access to system registers. The pc is read with
 /// `auipc` in capability mode, between `ymodeswy` and `ymodeswi`.
-fn bounds() {
+fn bounds(user_end: usize) {
     let ddc_base: usize;
     let ddc_len: usize;
     let ddc_perms: usize;
@@ -123,12 +120,12 @@ fn bounds() {
 
     assert_eq!(
         (ddc_base, ddc_len),
-        (0, USER_END),
+        (0, user_end),
         "DDC covers user addresses only"
     );
     assert_eq!(
         (pcc_base, pcc_len),
-        (0, USER_END),
+        (0, user_end),
         "the pc capability covers user addresses only"
     );
     assert_eq!(ddc_perms & ASR, 0, "DDC can't access system registers");

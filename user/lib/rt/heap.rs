@@ -3,7 +3,9 @@
 //! A first-fit free list (the `linked_list_allocator` crate) over a range of
 //! the program's address space. The heap starts empty and grows upward on
 //! demand: frames are retyped from untyped memory and mapped at the top, with
-//! page tables added as the range needs them. The memory is the region the
+//! page tables added as the range needs them. What the rest of the program maps
+//! is at addresses from the other end of the same range (`crate::addresses`), so the
+//! heap also makes the page tables for those. The memory is the region the
 //! program gave the runtime, or chunks it takes from the program's memory
 //! account as it grows (`runtime::Memory`). Before the runtime is initialised,
 //! or once the range or the memory runs out, allocation fails (and `alloc`
@@ -20,6 +22,7 @@ use core::ops::Range;
 use core::ptr::{self, NonNull};
 
 use linked_list_allocator::Heap;
+use sap_process::process_slot;
 use sap_sys::abi::object::{self, MAX_RETYPE_COUNT};
 use sap_sys::abi::{attr, error, rights};
 use sap_sys::sys::Error;
@@ -37,6 +40,9 @@ const PAGE: usize = 4096;
 /// calls rare.
 const GROW_MIN: usize = 64 * 1024;
 
+/// A page table of the lowest level maps this much, from a multiple of it on.
+const TABLE_SPAN: usize = 512 * PAGE;
+
 /// log2 of the smallest chunk it takes from an account.
 const MIN_CHUNK_BITS: u32 = 16;
 
@@ -47,7 +53,10 @@ struct Grower {
     start: usize,
     top: usize,
     end: usize,
-    vspace: usize,
+    /// The addresses from here up, a multiple of `TABLE_SPAN`, have their page tables.
+    tables_from: usize,
+    /// A page table that isn't in use, if there is one, and the slot kept for it.
+    spare_table: Option<usize>,
     /// Where more memory comes from.
     memory: Memory,
     /// The untyped memory that pages come from now, and how many are left in it;
@@ -94,12 +103,11 @@ unsafe impl GlobalAlloc for Allocator {
     }
 }
 
-/// Start an empty heap that may grow over `region` (page-aligned, unused),
-/// mapped in `vspace`: first with the pages of `untyped`, of which `left` are
+/// Start an empty heap that may grow over `region` (page-aligned, unused), from whose
+/// end `crate::addresses` takes too: first with the pages of `untyped`, of which `left` are
 /// left if that is known, then with more from `memory`. `notification` is the
 /// heap lock's.
 pub(crate) fn init(
-    vspace: usize,
     memory: Memory,
     untyped: usize,
     left: Option<usize>,
@@ -117,7 +125,8 @@ pub(crate) fn init(
         start: region.start,
         top: region.start,
         end: region.end,
-        vspace,
+        tables_from: region.end.next_multiple_of(TABLE_SPAN),
+        spare_table: None,
         memory,
         untyped,
         left,
@@ -130,6 +139,32 @@ pub(crate) fn init(
 /// How much of the address range is mapped, in bytes.
 pub fn mapped() -> usize {
     HEAP.lock().as_ref().map_or(0, |h| h.top - h.start)
+}
+
+/// Take `bytes` bytes of addresses, whole pages, from the end of the heap's range, with
+/// page tables for them; the first of them.
+pub(crate) fn take_addresses(bytes: usize) -> Result<usize, Error> {
+    let mut heap = HEAP.lock();
+    let heap = heap.as_mut().ok_or(no_memory())?;
+    if bytes > heap.end - heap.top {
+        return Err(no_memory());
+    }
+    let start = heap.end - bytes;
+    heap.add_tables(start)?;
+    heap.end = start;
+    Ok(start)
+}
+
+/// Give `range` back, which `take_addresses` gave, if it is where the heap's range ends;
+/// whether it is.
+pub(crate) fn return_addresses(range: Range<usize>) -> bool {
+    let mut heap = HEAP.lock();
+    let heap = heap.as_mut().expect("heap: addresses without a heap");
+    let is_next = heap.end == range.start;
+    if is_next {
+        heap.end = range.end;
+    }
+    is_next
 }
 
 fn no_memory() -> Error {
@@ -174,8 +209,14 @@ impl Grower {
             return Ok(wanted.min(fits).max(needed));
         }
 
-        let size = (wanted + tables_for(wanted)) * PAGE;
-        let bits = size.next_power_of_two().trailing_zeros();
+        self.take_chunk(account, wanted + tables_for(wanted))?;
+        Ok(wanted)
+    }
+
+    /// Take a chunk of `account` with room for `pages` pages, for the next pages to come
+    /// from.
+    fn take_chunk(&mut self, account: usize, pages: usize) -> Result<(), Error> {
+        let bits = (pages * PAGE).next_power_of_two().trailing_zeros();
         let bits = bits.max(MIN_CHUNK_BITS);
         let arrived = slots::alloc().ok_or(no_memory())?;
         if account::allocate(account, bits as u8, slot(arrived)).is_err() {
@@ -189,7 +230,56 @@ impl Grower {
         slot(self.untyped).move_from(slot(arrived))?;
         slots::free(arrived);
         self.left = Some((1 << bits) / PAGE);
-        Ok(wanted)
+        Ok(())
+    }
+
+    /// Make sure that every address from `start` to the end of the range has its page
+    /// tables.
+    fn add_tables(&mut self, start: usize) -> Result<(), Error> {
+        while start < self.tables_from {
+            let span = self.tables_from - TABLE_SPAN;
+            while self.add_table(span)? {}
+            self.tables_from = span;
+        }
+        Ok(())
+    }
+
+    /// Add a page table at the first level that has none for `address`; false if every
+    /// level has one.
+    fn add_table(&mut self, address: usize) -> Result<bool, Error> {
+        let table = match self.spare_table {
+            Some(table) => table,
+            None => self.new_table()?,
+        };
+        self.slots.room_for(1, self.memory)?;
+        match vspace::map_page_table(table, process_slot::VSPACE, address) {
+            Ok(()) => {}
+            Err(e) if e.0 == error::DELETE_FIRST => return Ok(false),
+            Err(e) => return Err(e),
+        }
+
+        // It is in use, for good.
+        slot(self.slots.free.start).move_from(slot(table))?;
+        self.slots.free.start += 1;
+        self.spare_table = None;
+        slots::free(table);
+        Ok(true)
+    }
+
+    /// Make a page table, the spare one; its slot.
+    fn new_table(&mut self) -> Result<usize, Error> {
+        if let (Memory::Account(account), Some(0)) = (self.memory, self.left) {
+            self.take_chunk(account, 1)?;
+        }
+        let table = slots::alloc().ok_or(no_memory())?;
+        let made = untyped::retype(self.untyped, object::PAGE_TABLE, 0, slot(table), 1);
+        if let Err(error) = made {
+            slots::free(table);
+            return Err(error);
+        }
+        self.count_out(1);
+        self.spare_table = Some(table);
+        Ok(table)
     }
 
     /// Map up to `pages` pages at the top, as many as one retype makes with
@@ -232,7 +322,6 @@ impl Grower {
     /// Map the frame in slot `frame` at `address`, adding the page tables it
     /// needs.
     fn map_page(&mut self, frame: usize, address: usize) -> Result<(), Error> {
-        let vspace = self.vspace;
         let mut new_table = || {
             let table = self.slots.free.start;
             assert!(!self.slots.free.is_empty(), "heap: no slot for a table");
@@ -243,7 +332,7 @@ impl Grower {
         };
         vspace::map_frame_with_tables(
             frame,
-            vspace,
+            process_slot::VSPACE,
             address,
             rights::READ | rights::WRITE,
             attr::EXECUTE_NEVER | attr::CAPABILITIES,

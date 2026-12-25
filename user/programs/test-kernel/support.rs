@@ -82,12 +82,17 @@ pub fn make(parent: usize, object_type: usize, dest: usize) {
     make_many(parent, object_type, dest, 1);
 }
 
-/// Map the page tables `first` and `first + 1` at `va` in this address
-/// space: one per level below the root.
+/// The start of the `k`th 2 MiB of addresses for tests to map things at, in this address
+/// space or one they make. In this one nothing is there, not even the last page table,
+/// but the one above that is: the same gigabyte has this program's image.
+pub const fn addresses(k: usize) -> usize {
+    0x1000_0000 + k * 0x20_0000
+}
+
+/// Map `table` for the 2 MiB (`addresses`) at `va` in this address space.
 #[track_caller]
-pub fn map_tables(first: usize, va: usize) {
-    ok("map table", vspace::map_page_table(first, VSPACE, va));
-    ok("map table", vspace::map_page_table(first + 1, VSPACE, va));
+pub fn map_table(table: usize, va: usize) {
+    ok("map table", vspace::map_page_table(table, VSPACE, va));
 }
 
 /// Map `frame` read-write and not executable at `va` in this address space.
@@ -97,10 +102,13 @@ pub fn map_data(frame: usize, va: usize) {
     ok("map frame", mapped);
 }
 
+/// How many slots `spawn` uses.
+pub const SPAWN_SLOTS: usize = 4;
+
 /// Make a thread in this address space at `entry(args)`, with a 4 KiB stack
-/// and an IPC buffer in a fresh 1 GiB-aligned region at `va`. Uses six slots
-/// from `slots` and memory from `parent`. Returns the TCB's slot. The thread
-/// starts at once if `start` is true.
+/// and an IPC buffer in the unused 2 MiB (`addresses`) at `va`. Uses
+/// `SPAWN_SLOTS` slots from `slots` and memory from `parent`. Returns the TCB's
+/// slot, the first. The thread starts at once if `start` is true.
 #[track_caller]
 pub fn spawn_with(
     parent: usize,
@@ -111,16 +119,16 @@ pub fn spawn_with(
     start: bool,
 ) -> usize {
     let thread = slots;
-    let tables = slots + 1;
-    let stack = slots + 3;
-    let buffer = slots + 4;
+    let table = slots + 1;
+    let stack = slots + 2;
+    let buffer = slots + 3;
     let buffer_va = va + 0x2000;
 
     make(parent, object::TCB, thread);
-    make_many(parent, object::PAGE_TABLE, tables, 2);
+    make(parent, object::PAGE_TABLE, table);
     make_many(parent, object::FRAME_4K, stack, 2);
 
-    map_tables(tables, va);
+    map_table(table, va);
     map_data(stack, va);
     map_data(buffer, buffer_va);
 

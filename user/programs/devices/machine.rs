@@ -13,6 +13,7 @@ use sap_interfaces::machine_capnp::{
 };
 use sap_rt::abi::{object, rights};
 use sap_rt::address::mapped;
+use sap_rt::addresses::Addresses;
 use sap_rt::cnode::SlotRef;
 use sap_rt::slots::{self, slot};
 use sap_rt::sys;
@@ -20,10 +21,6 @@ use sap_rt::{account, interrupt, mapping, untyped};
 
 pub const PAGE: usize = 4096;
 const PAGE_BITS: usize = 12;
-
-/// Where the device tree is mapped, and the pages of registers.
-const TREE: usize = 0x30_0000_0000;
-const REGISTERS: usize = 0x31_0000_0000;
 
 /// Why something of the machine's can't be had.
 #[derive(Clone, Copy, Debug)]
@@ -67,7 +64,7 @@ impl Block {
 pub struct Page {
     pub frame: usize,
     /// Where it is mapped.
-    pub mapped: usize,
+    pub addresses: Addresses,
     block: Block,
 }
 
@@ -78,10 +75,9 @@ pub struct Machine {
     blocks: Vec<Block>,
     /// This program's copy of the interrupt control capability.
     control: usize,
-    /// Its length, in pages.
+    /// Where the device tree is mapped, and its length in pages.
+    tree: usize,
     tree_pages: usize,
-    /// Where the next page of registers is mapped.
-    next_page: usize,
 }
 
 /// Slot `index` of the machine at `cnode`.
@@ -124,20 +120,19 @@ impl Machine {
         let control = new_slot()?;
         slot(control).copy_from(original, rights::ALL)?;
 
-        let mut tree_pages = 0;
-        let frames = DEVICE_MEMORY - DEVICE_TREE;
-        for (place, _) in filled(cnode, DEVICE_TREE).take(frames as usize) {
+        let mut frames = Vec::new();
+        let most = DEVICE_MEMORY - DEVICE_TREE;
+        for (place, _) in filled(cnode, DEVICE_TREE).take(most as usize) {
             let frame = new_slot()?;
             slot(frame).copy_from(place, rights::READ)?;
-            mapping::map(frame, TREE + tree_pages * PAGE, rights::READ)?;
-            tree_pages += 1;
+            frames.push(frame);
         }
         Ok(Machine {
             cnode,
             blocks,
             control,
-            tree_pages,
-            next_page: REGISTERS,
+            tree: mapping::map_for_good(&frames, rights::READ)?,
+            tree_pages: frames.len(),
         })
     }
 
@@ -145,7 +140,7 @@ impl Machine {
     pub fn device_tree(&self) -> &'static [u8] {
         // SAFETY: mapped by `open` for as long as the program runs, and nobody
         // can write to it.
-        unsafe { core::slice::from_raw_parts(mapped(TREE), self.tree_pages * PAGE) }
+        unsafe { core::slice::from_raw_parts(mapped(self.tree), self.tree_pages * PAGE) }
     }
 
     /// The page of device memory at physical address `address`.
@@ -157,12 +152,11 @@ impl Machine {
 
         let frame = new_slot()?;
         untyped::retype(block.place.index, object::FRAME_4K, 0, slot(frame), 1)?;
-        let at = self.next_page;
-        mapping::map(frame, at, rights::READ | rights::WRITE)?;
-        self.next_page += PAGE;
+        let addresses = Addresses::new(1)?;
+        mapping::map(frame, addresses.start(), rights::READ | rights::WRITE)?;
         Ok(Page {
             frame,
-            mapped: at,
+            addresses,
             block,
         })
     }

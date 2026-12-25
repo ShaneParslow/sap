@@ -117,6 +117,7 @@ impl Accounts {
     ) {
         let removed = table(self).remove_shelf(shelf);
         removed.objects.delete();
+        drop(removed.address);
         self.release_chunks(removed.chunks);
     }
 

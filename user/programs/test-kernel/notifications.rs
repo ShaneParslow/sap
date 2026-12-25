@@ -10,8 +10,8 @@ use sap_rt::{interrupt, notification, println, sys, tcb, timer};
 
 use crate::devices::CLOCK_LINE;
 use crate::support::{
-    CNODE, TCB, VSPACE, fails, make, make_many, map_data, map_tables, ok, slot, spawn, try_retype,
-    untyped_at_least,
+    CNODE, SPAWN_SLOTS, TCB, VSPACE, addresses, fails, make, map_data, map_table, ok, slot, spawn,
+    try_retype, untyped_at_least,
 };
 
 /// Bits received by the waiting thread, how often it woke, and the error
@@ -20,9 +20,8 @@ static RECEIVED: AtomicUsize = AtomicUsize::new(0);
 static WAKEUPS: AtomicUsize = AtomicUsize::new(0);
 static WAIT_ERROR: AtomicUsize = AtomicUsize::new(0);
 
-const STACK_VA: usize = 0x6000_0000;
-/// Where the threads of `last_holder` have their stacks, 1 GiB each.
-const SLEEPERS_VA: usize = 0x1_4000_0000;
+/// Where the stack of the waiting thread is.
+const STACK_VA: usize = addresses(0);
 
 /// Wait on the notification at `ntfn` forever, recording what arrives;
 /// when waiting fails, record the error and suspend itself (`me`).
@@ -60,7 +59,7 @@ pub fn signalling(info: &BootInfo) {
     let one_copy = base + 3;
     let rebadged = base + 4;
     let thread = base + 5;
-    let tables = base + 6;
+    let table = base + 6;
     let stack = base + 8;
 
     make(parent, object::NOTIFICATION, ntfn);
@@ -102,9 +101,9 @@ pub fn signalling(info: &BootInfo) {
 
     // A thread waiting on it: retype, give it a stack, start it.
     make(parent, object::TCB, thread);
-    make_many(parent, object::PAGE_TABLE, tables, 2);
+    make(parent, object::PAGE_TABLE, table);
     make(parent, object::FRAME_4K, stack);
-    map_tables(tables, STACK_VA);
+    map_table(table, STACK_VA);
     map_data(stack, STACK_VA);
     ok("configure", tcb::configure(thread, CNODE, VSPACE, None));
     ok("priority", tcb::set_priority(thread, TCB, 255));
@@ -225,7 +224,6 @@ impl Signaller {
 pub fn last_holder(info: &BootInfo) {
     /// More than one step's work, so a deletion is interrupted.
     const SLEEPERS: usize = 9;
-    const SLEEPER_SLOTS: usize = 6;
     const RADIX: usize = 4;
 
     /// How the signaller lets go of the notification.
@@ -251,9 +249,8 @@ pub fn last_holder(info: &BootInfo) {
             kind.make(parent, signaller);
             kind.set(signaller, own);
             for i in 0..SLEEPERS {
-                let slots = threads + i * SLEEPER_SLOTS;
-                let stack = SLEEPERS_VA + (i << 30);
-                spawn(parent, slots, stack, sleeper, [own, slots, 0]);
+                let slots = threads + i * SPAWN_SLOTS;
+                spawn(parent, slots, addresses(i), sleeper, [own, slots, 0]);
             }
             sys::yield_now();
 

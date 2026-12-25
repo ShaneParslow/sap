@@ -7,7 +7,7 @@ use sap_rt::abi::syscall::recv_source;
 use sap_rt::abi::{error, object, rights};
 use sap_rt::{endpoint, notification, println, sys, tcb};
 
-use crate::support::{fails, make, ok, slot, spawn, untyped_at_least};
+use crate::support::{addresses, fails, make, ok, slot, spawn, untyped_at_least};
 
 /// Server state, read by the tests.
 static SENDS: AtomicUsize = AtomicUsize::new(0);
@@ -79,11 +79,6 @@ extern "C" fn caller(ep: usize, me: usize, _: usize) -> ! {
     }
 }
 
-/// The 1 GiB-aligned region for the `k`th thread these tests start.
-fn region(k: usize) -> usize {
-    0x10_0000_0000 + k * 0x4000_0000
-}
-
 /// Calls with long messages and badges, plain sends, rights, non-blocking
 /// variants, a bound notification waking a receiver, calls nobody can
 /// answer, and deleting objects under waiters.
@@ -116,7 +111,7 @@ pub fn calls(info: &BootInfo) {
     let server_tcb = spawn(
         parent,
         server_slots,
-        region(0),
+        addresses(0),
         server,
         [ep, reply, server_slots],
     );
@@ -195,7 +190,13 @@ pub fn calls(info: &BootInfo) {
 
     // A receiver that lends no reply object can't answer: the caller's
     // message is delivered, and the call ends with NO_REPLY.
-    spawn(parent, listener_slots, region(1), listener, [quiet, 0, 0]);
+    spawn(
+        parent,
+        listener_slots,
+        addresses(1),
+        listener,
+        [quiet, 0, 0],
+    );
     sys::yield_now();
     let unanswered = endpoint::call(quiet, 9, &[], &[], &mut []).map(drop);
     fails(
@@ -214,7 +215,7 @@ pub fn calls(info: &BootInfo) {
     spawn(
         parent,
         caller_slots,
-        region(2),
+        addresses(2),
         caller,
         [answered, caller_slots, 0],
     );

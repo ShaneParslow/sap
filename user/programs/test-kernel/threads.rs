@@ -7,7 +7,8 @@ use sap_rt::abi::{error, object, reg};
 use sap_rt::{println, sys, tcb};
 
 use crate::support::{
-    CNODE, TCB, VSPACE, fails, make, make_many, map_data, map_tables, ok, slot, untyped_at_least,
+    CNODE, TCB, VSPACE, addresses, fails, make, make_many, map_data, map_table, ok, slot,
+    untyped_at_least,
 };
 
 /// Counted up by the second thread; both threads share this address space.
@@ -16,7 +17,7 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 /// Spins this long, at most, waiting for the other thread to run.
 const SPIN_LIMIT: usize = 1 << 30;
 
-const STACK_VA: usize = 0x5000_0000;
+const STACK_VA: usize = addresses(0);
 const STACK_PAGES: usize = 4;
 const STACK_TOP: usize = STACK_VA + STACK_PAGES * 0x1000;
 
@@ -49,19 +50,19 @@ pub fn scheduling(info: &BootInfo) {
     let base = info.empty.start + 48;
     let parent = untyped_at_least(info, 16);
     let thread = base;
-    let tables = base + 1;
-    let stack = base + 3;
+    let table = base + 1;
+    let stack = base + 2;
 
-    // The thread, two page tables and a 16 KiB stack.
+    // The thread, a page table and a 16 KiB stack.
     make(parent, object::TCB, thread);
-    make_many(parent, object::PAGE_TABLE, tables, 2);
+    make(parent, object::PAGE_TABLE, table);
     make_many(parent, object::FRAME_4K, stack, STACK_PAGES);
-    map_tables(tables, STACK_VA);
+    map_table(table, STACK_VA);
     for page in 0..STACK_PAGES {
         map_data(stack + page, STACK_VA + page * 0x1000);
     }
 
-    let non_root = tcb::configure(thread, CNODE, tables, None);
+    let non_root = tcb::configure(thread, CNODE, table, None);
     fails(
         "configure with a non-root",
         non_root,

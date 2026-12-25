@@ -28,32 +28,37 @@ pub use messages::check_messages;
 pub use opened::{check_opened, wait_until_used, with_channel};
 pub use supervisor::check_supervisor_channel;
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use sap_channel::{Capabilities, Channel, End, MAX_CAPABILITIES, SLOT_BITS, signal};
 use sap_loader::{self as loader, Give, LAUNCH, Launch, Parent, Slots};
 use sap_process::process_slot;
 use sap_ring::pages::{Frames, MAX_PAGES, Sender};
 use sap_ring::{Layout as RingLayout, PAGE};
-use sap_rt::abi::{attr, object, rights};
-use sap_rt::{endpoint, notification, slots, tcb, untyped, vspace};
+use sap_rt::abi::{object, rights};
+use sap_rt::addresses::Addresses;
+use sap_rt::{endpoint, mapping, notification, slots, tcb, untyped};
 
 use crate::processes::{Mode, PEER, peer_bootstrap};
 use crate::rt::{SPAWN_SLOTS, spawn};
 use crate::{Env, expect, slot, untyped_at_least};
 
-/// Where a peer maps its channel, and where check does.
-const CHANNEL_THERE: usize = 0x20_0000_0000;
-const CHANNEL_HERE: usize = 0x28_0000_0000;
-
-/// Where a peer maps frames it receives by page transfer.
-const TRANSFER_THERE: usize = CHANNEL_THERE + 0x10_0000;
-/// Where check maps the frames it sends by page transfer.
-const TRANSFER_HERE: usize = 0x2c_0000_0000;
-
-/// Where the stack of the thread that watches a peer is (`watch`).
-const WATCHER: usize = 0x30_0000_0000;
+/// Where a peer maps frames it receives by page transfer, from the start of its free
+/// addresses, where its channel is.
+const TRANSFER_OFFSET: usize = 0x10_0000;
 
 /// How many slots one check uses.
 const SLOTS: usize = 640;
+
+/// What a check makes a peer, a channel and the threads for them from. Revoking the memory
+/// (`disconnect`) removes them all.
+struct Resources {
+    parent: Parent,
+    slots: Slots,
+    /// Where any of it is mapped. The first is for the loader (`Parent::scratch`).
+    addresses: Vec<Addresses>,
+}
 
 /// A channel to a peer, and the peer's endpoint for page transfers.
 struct Connection<'b> {
@@ -66,16 +71,19 @@ struct Connection<'b> {
 /// Load a peer in `mode` and connect it by a channel of two rings with
 /// `data_pages` data pages each, whose messages arrive in `buffer`. The peer's
 /// end, by a fault or an exit, hangs the channel up. Everything is made from
-/// `parent.untyped`, so `disconnect` removes the peer and the channel; only
-/// one is connected at a time.
+/// `resources`, so `disconnect` removes the peer and the channel; only one is
+/// connected at a time.
 fn connect_peer<'b>(
-    parent: &Parent,
-    slots: &mut Slots,
+    resources: &mut Resources,
     mode: Mode,
     data_pages: usize,
     buffer: &'b mut [u64],
 ) -> Connection<'b> {
-    let here = CHANNEL_HERE;
+    let Resources {
+        parent,
+        slots,
+        addresses,
+    } = resources;
     let mut take = || {
         slots.next += 1;
         slots.next - 1
@@ -175,9 +183,11 @@ fn connect_peer<'b>(
     let handler = tcb::set_fault_handler(peer.tcb, Some(parent_ep));
     expect("fault handler", handler, Ok(()));
 
-    let out = RingLayout::new(here, data_pages);
-    let back = RingLayout::new(here + out.pages() * PAGE, data_pages);
-    let offset = CHANNEL_THERE.wrapping_sub(here);
+    let ring_pages = RingLayout::new(0, data_pages).pages();
+    let place = Addresses::new(2 * ring_pages).expect("addresses for the rings");
+    let out = RingLayout::new(place.start(), data_pages);
+    let back = RingLayout::new(place.page(ring_pages), data_pages);
+    let there = peer.addresses.start;
     let (ro, rw) = (rights::READ, rights::READ | rights::WRITE);
     // Each page is writable only by the side that owns its contents: check
     // produces on `out` and consumes on `back`.
@@ -196,38 +206,24 @@ fn connect_peer<'b>(
                 Ok(()),
             );
             let check_writes = layout.producer_writes(i) == check_produces;
-            let va = layout.base + i * PAGE;
-            let new_table = || {
-                let table = slots::alloc().expect("slot");
-                untyped::retype(parent.untyped, object::PAGE_TABLE, 0, slot(table), 1)
-                    .map(|()| table)
-            };
-            let mapped = vspace::map_frame_with_tables(
-                frame,
-                process_slot::VSPACE,
-                va,
-                if check_writes { rw } else { ro },
-                attr::EXECUTE_NEVER,
-                new_table,
-            );
-            expect("map here", mapped, Ok(()));
-            peer.map_frame(
-                parent,
-                slots,
-                copy,
-                va.wrapping_add(offset),
-                if check_writes { ro } else { rw },
-            )
-            .expect("map for the peer");
+            let (here_rights, there_rights) = if check_writes { (rw, ro) } else { (ro, rw) };
+            let at = layout.base + i * PAGE;
+            expect("map here", mapping::map(frame, at, here_rights), Ok(()));
+            let at = there + (at - place.start());
+            peer.map_frame(parent, slots, copy, at, there_rights)
+                .expect("map for the peer");
         }
     }
-    peer.map_tables(parent, slots, TRANSFER_THERE)
-        .expect("page tables for transfers");
+    addresses.push(place);
+    for page in [0, MAX_PAGES - 1] {
+        peer.map_tables(parent, slots, there + TRANSFER_OFFSET + page * PAGE)
+            .expect("page tables for transfers");
+    }
 
     let watcher = slots.next;
     slots.next += SPAWN_SLOTS;
     let args = [parent_ep, watcher, 0];
-    spawn(parent.untyped, watcher, WATCHER, watch, args);
+    addresses.push(spawn(parent.untyped, watcher, watch, args));
     peer.start().expect("start the peer");
 
     let end = End {
@@ -264,81 +260,57 @@ extern "C" fn watch(ep: usize, thread: usize, _: usize) -> ! {
     }
 }
 
-/// Remove the peer, the channel and everything else made from
-/// `parent.untyped`, and free `slots`.
-fn disconnect(parent: &Parent, slots: Slots) {
-    expect("revoke", slot(parent.untyped).revoke(), Ok(()));
-    slots::free_range(slots.end - SLOTS, SLOTS);
+/// Remove the peer, the channel and everything else made from `resources`, and give the
+/// slots and addresses back.
+fn disconnect(resources: Resources) {
+    let untyped = resources.parent.untyped;
+    expect("revoke", slot(untyped).revoke(), Ok(()));
+    slots::free_range(resources.slots.end - SLOTS, SLOTS);
 }
 
-/// `MAX_PAGES` frames in slots from `first`, for sending by page transfer
-/// from `TRANSFER_HERE`; each is mapped once there, so the page tables
-/// exist, then unmapped.
-fn transfer_sender(parent: &Parent, slots: &mut Slots) -> (Sender, usize) {
-    let first = slots.next;
-    slots.next += MAX_PAGES;
-    expect(
-        "transfer frames",
-        untyped::retype(parent.untyped, object::FRAME_4K, 0, slot(first), MAX_PAGES),
-        Ok(()),
-    );
-    for i in 0..MAX_PAGES {
-        let new_table = || {
-            slots.next += 1;
-            untyped::retype(
-                parent.untyped,
-                object::PAGE_TABLE,
-                0,
-                slot(slots.next - 1),
-                1,
-            )
-            .map(|()| slots.next - 1)
-        };
-        let va = TRANSFER_HERE + i * PAGE;
-        expect(
-            "map once",
-            vspace::map_frame_with_tables(
-                first + i,
-                process_slot::VSPACE,
-                va,
-                rights::READ,
-                attr::EXECUTE_NEVER,
-                new_table,
-            ),
-            Ok(()),
-        );
-        expect("unmap", vspace::unmap_frame(first + i), Ok(()));
-    }
+/// `MAX_PAGES` frames for sending by page transfer, and where they are.
+fn transfer_sender(resources: &mut Resources) -> (Sender, Frames) {
+    let first = resources.slots.next;
+    resources.slots.next += MAX_PAGES;
+    let from = resources.parent.untyped;
+    let made = untyped::retype(from, object::FRAME_4K, 0, slot(first), MAX_PAGES);
+    expect("transfer frames", made, Ok(()));
+
+    let place = Addresses::new(MAX_PAGES).expect("addresses for the frames");
     let frames = Frames {
         cnode: process_slot::CNODE,
         first,
         vspace: process_slot::VSPACE,
-        base: TRANSFER_HERE,
+        base: place.start(),
     };
-    // SAFETY: fresh, unmapped frames with no other capabilities, and an
-    // address range nothing else in check uses, with its tables in place.
-    (unsafe { Sender::new(frames) }, first)
+    resources.addresses.push(place);
+    // SAFETY: fresh, unmapped frames with no other capabilities, and addresses that are
+    // `resources`' own, with their page tables.
+    (unsafe { Sender::new(frames) }, frames)
 }
 
-/// Untyped memory and slots for the channel checks; revoking the memory
-/// removes every peer and channel made from it.
-fn channel_resources(info: &Env) -> (Parent, Slots) {
+/// Untyped memory, slots and an address for the channel checks.
+fn channel_resources(info: &Env) -> Resources {
     let first = slots::alloc_range(SLOTS).expect("slots");
+    let scratch = Addresses::new(1).expect("an address");
     let parent = Parent {
         cnode: process_slot::CNODE,
         vspace: process_slot::VSPACE,
         asid_pool: info.asid_pool,
         authority: process_slot::TCB,
         untyped: untyped_at_least(info, 20),
-        scratch: 0x38_0000_0000,
+        scratch: scratch.start(),
+        user_end: info.user_end,
         timer_hz: info.timer_hz,
         flags: info.flags,
     };
-    let mut slots = Slots {
+    let slots = Slots {
         next: first,
         end: first + SLOTS,
     };
-    let prepared = parent.prepare(&mut slots);
-    prepared.expect("page tables for the scratch address");
-    (parent, slots)
+    Resources {
+        parent,
+        slots,
+        addresses: vec![scratch],
+    }
 }

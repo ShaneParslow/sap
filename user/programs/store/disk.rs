@@ -14,9 +14,6 @@ use sap_rt::channels::{MAX_ANSWER, ToServer};
 use sap_rt::slots::OwnedSlot;
 use sap_volume::{BLOCK_WORDS, Block, DiskError};
 
-/// Where the channel is mapped: addresses nothing else here uses.
-const CHANNEL: usize = 0x3e_0000_0000;
-
 /// For the longest call and answer.
 const WORDS: usize = MAX_ANSWER + 32;
 
@@ -99,7 +96,7 @@ pub struct Channel {
 
 impl Channel {
     pub fn new() -> Self {
-        let driver = ToServer::new(CHANNEL, Window::NONE);
+        let driver = ToServer::new(Window::NONE);
         Channel {
             driver: driver.expect("store: room for a channel"),
             disk: None,

@@ -36,6 +36,14 @@ pub mod rights;
 pub mod root_task;
 pub mod syscall;
 
+/// A range of addresses in a program's address space, `start..end`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct AddressRange {
+    pub start: usize,
+    pub end: usize,
+}
+
 /// A range of slots in a CNode, `start..end`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]

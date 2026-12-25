@@ -9,7 +9,7 @@
 
 #![no_std]
 
-use sap_abi::SlotRange;
+use sap_abi::{AddressRange, SlotRange};
 
 /// Slots of every process's CNode that its parent fills, other than the
 /// root task's (`sap_abi::root_task::slot`). The process's imports follow, in
@@ -181,14 +181,6 @@ pub mod startup_flags {
     pub const CHERI: usize = 1 << 0;
 }
 
-/// A range of virtual addresses, `start..end`.
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct AddressRange {
-    pub start: usize,
-    pub end: usize,
-}
-
 /// What a process's parent tells it at startup, in a read-only page whose
 /// address arrives in its first argument register. The bootstrap message
 /// follows the record, `BOOTSTRAP_OFFSET` bytes in, continuing into as many
@@ -201,8 +193,10 @@ pub struct Startup {
     pub flags: usize,
     pub ipc_buffer: usize,
     pub stack: AddressRange,
-    /// Addresses nothing is mapped at, for the runtime's heap.
-    pub heap: AddressRange,
+    /// Addresses in whole pages, with nothing mapped at them, for the process to use.
+    pub addresses: AddressRange,
+    /// Every address a program may use is below this, for processes that this one starts.
+    pub user_end: usize,
     /// log2 of the number of slots in the process's CNode.
     pub cnode_radix: usize,
     /// The capabilities the bootstrap message refers to, in order.

@@ -20,6 +20,7 @@
 extern crate alloc;
 
 mod accounts;
+mod addresses;
 mod attacks;
 mod catalogs;
 mod channels;
@@ -71,6 +72,7 @@ mod components {
 }
 
 use accounts::check_accounts;
+use addresses::check_addresses;
 use attacks::check_attacks;
 use capnp::message::{Reader, ReaderOptions, SegmentArray};
 use channels::{
@@ -91,7 +93,7 @@ use rt::check_heap;
 use sap_process::{Startup, process_slot, startup_flags};
 use sap_rt::abi::SlotRange;
 use sap_rt::abi::root_task::{MAX_BOOT_UNTYPED, UntypedDesc};
-use sap_rt::runtime::{self, Memory, Resources};
+use sap_rt::runtime::{self, Resources};
 use sap_rt::slots::slot;
 use sap_rt::sys::Error;
 use sap_rt::{account, println, startup};
@@ -108,6 +110,8 @@ struct Env {
     timer_hz: u64,
     /// `sap_process::startup_flags`, passed on to processes the checks start.
     flags: usize,
+    /// The end of the addresses that programs may use.
+    user_end: usize,
     /// Free slots.
     empty: SlotRange,
     asid_pool: usize,
@@ -180,6 +184,7 @@ fn env(startup: &'static Startup) -> Result<Env, capnp::Error> {
     Ok(Env {
         timer_hz: startup.timer_hz,
         flags: startup.flags,
+        user_end: startup.user_end,
         empty: SlotRange {
             start: untyped.end,
             end: startup.free.end,
@@ -226,8 +231,6 @@ fn env(startup: &'static Startup) -> Result<Env, capnp::Error> {
     })
 }
 
-/// Where the heap grows: a 1 GiB range nothing else here uses.
-const HEAP: core::ops::Range<usize> = 0x08_0000_0000..0x08_4000_0000;
 /// The checks hand out slots below this by hand; the runtime's slot
 /// allocator has the rest.
 const CHECK_SLOTS: usize = 1024;
@@ -247,13 +250,9 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     let startup = unsafe { startup::record(a0) };
     let env = env(startup).expect("check: bootstrap message");
     sap_rt::print::set_log(env.log);
-    runtime::start(Resources {
-        cnode_radix: startup.cnode_radix,
-        slots: env.empty.start + CHECK_SLOTS..env.empty.end,
-        vspace: process_slot::VSPACE,
-        memory: Memory::Account(env.account),
-        heap: HEAP,
-    });
+    let mut resources = Resources::of(startup);
+    resources.slots = env.empty.start + CHECK_SLOTS..env.empty.end;
+    runtime::start(resources);
     // Before anything else allocates: it checks that the heap starts empty. It also makes
     // that as large as any check needs. As a heap doesn't shrink, those that compare the
     // memory in use would otherwise take its growth for something left behind.
@@ -270,6 +269,7 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
 
 /// Check the runtime, processes, channels and calls, and what the supervisor does.
 fn check_runtime(info: &Env) {
+    check_addresses(info);
     check_slots(info);
     check_threads();
     check_timers(info);

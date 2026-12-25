@@ -16,12 +16,12 @@ use alloc::vec::Vec;
 use core::num::NonZeroU32;
 use core::ops::{Index, IndexMut, Range};
 
-use sap_process::process_slot;
-use sap_rt::abi::{attr, object, rights};
+use sap_rt::abi::{object, rights};
+use sap_rt::addresses::Addresses;
 use sap_rt::cnode::SlotRef;
 use sap_rt::slots::{self, slot};
 use sap_rt::sys::Error;
-use sap_rt::{address, untyped, vspace};
+use sap_rt::{address, mapping};
 
 /// The entries of a shelf.
 pub const ENTRIES: usize = 64;
@@ -97,6 +97,8 @@ impl Objects {
 
 struct Shelf<T: 'static> {
     objects: Objects,
+    /// Where the page is mapped, for `records`.
+    address: Addresses,
     records: &'static mut [Option<T>; ENTRIES],
     unused: usize,
     /// The chunks its objects are made from, by id; none for one that stays.
@@ -106,23 +108,21 @@ struct Shelf<T: 'static> {
 /// A shelf that was taken away: what is left to give back.
 pub struct Removed {
     pub objects: Objects,
+    /// Where the page is mapped until `objects` are deleted.
+    pub address: Addresses,
     pub chunks: [u64; 2],
 }
 
 pub struct Table<T: 'static> {
-    /// Where the records of its shelves are mapped, one page after another.
-    base: usize,
     shelves: Vec<Option<Shelf<T>>>,
     unused: usize,
 }
 
 impl<T> Table<T> {
-    /// A table without shelves, whose records are mapped from `base` on, where
-    /// nothing else is.
-    pub fn new(base: usize) -> Self {
+    /// A table without shelves.
+    pub fn new() -> Self {
         const { assert!(size_of::<[Option<T>; ENTRIES]>() <= PAGE) };
         Table {
-            base,
             shelves: Vec::new(),
             unused: 0,
         }
@@ -203,10 +203,14 @@ impl<T> Table<T> {
     pub fn add_shelf(&mut self, objects: Objects, chunks: Option<[u64; 2]>) -> Result<(), Error> {
         let free = self.shelves.iter().position(Option::is_none);
         let number = free.unwrap_or(self.shelves.len());
-        let address = self.base + number * PAGE;
-        map(objects.page(), address)?;
+        let address = Addresses::new(1)?;
+        mapping::map(
+            objects.page(),
+            address.start(),
+            rights::READ | rights::WRITE,
+        )?;
 
-        let records: *mut Option<T> = address::mapped(address);
+        let records: *mut Option<T> = address::mapped(address.start());
         for place in 0..ENTRIES {
             // SAFETY: the page is mapped, writable, large enough (checked in
             // `new`) and aligned, and nothing refers to it yet.
@@ -218,6 +222,7 @@ impl<T> Table<T> {
 
         let shelf = Some(Shelf {
             objects,
+            address,
             records,
             unused: ENTRIES,
             chunks,
@@ -252,6 +257,7 @@ impl<T> Table<T> {
         }
         Removed {
             objects: removed.objects,
+            address: removed.address,
             chunks: removed.chunks.expect("memory: a shelf that stays"),
         }
     }
@@ -269,29 +275,4 @@ impl<T> IndexMut<usize> for Table<T> {
     fn index_mut(&mut self, index: usize) -> &mut T {
         self.get_mut(index).expect("memory: an entry")
     }
-}
-
-/// Map the frame in slot `page` at `address`, to read and write. The page tables
-/// for it come from the manager's own memory and stay: one does for 512 shelves.
-fn map(page: usize, address: usize) -> Result<(), Error> {
-    let read_write = rights::READ | rights::WRITE;
-    let new_table = || {
-        let full = Error(sap_rt::abi::error::NOT_ENOUGH_MEMORY);
-        let table = slots::alloc().ok_or(full)?;
-        let from = process_slot::UNTYPED;
-        let made = untyped::retype(from, object::PAGE_TABLE, 0, slot(table), 1);
-        if let Err(error) = made {
-            slots::free(table);
-            return Err(error);
-        }
-        Ok(table)
-    };
-    vspace::map_frame_with_tables(
-        page,
-        process_slot::VSPACE,
-        address,
-        read_write,
-        attr::EXECUTE_NEVER,
-        new_table,
-    )
 }

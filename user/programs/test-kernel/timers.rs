@@ -8,14 +8,11 @@ use sap_rt::abi::{error, object, rights};
 use sap_rt::{notification, println, sys, tcb, timer};
 
 use crate::support::{
-    AUDIT, fails, make, make_many, ok, slot, spawn, try_retype, untyped_at_least,
+    AUDIT, addresses, fails, make, make_many, ok, slot, spawn, try_retype, untyped_at_least,
 };
 
 /// Longer than any test here lasts, in seconds.
 const LATER: u64 = 3600;
-
-/// Where the other thread of `turns` has its stack, in 1 GiB of its own.
-const SPINNER_VA: usize = 0x1_8000_0000;
 
 /// One timer: its deadline, before and after it has passed, set again and
 /// taken back; and refusals.
@@ -278,7 +275,7 @@ pub fn turns(info: &BootInfo) {
         let deadline = sys::time() + (i as u64 + 1) * every;
         ok("arm", timer::arm(one, deadline));
     }
-    spawn(parent, thread, SPINNER_VA, spinner, [0; 3]);
+    spawn(parent, thread, addresses(0), spinner, [0; 3]);
     let before = sys::time();
     sys::yield_now();
     let turn = sys::time() - before;

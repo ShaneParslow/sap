@@ -1,49 +1,34 @@
-//! Mapping frames that a program was given, or made, into its address space,
-//! with the page tables that takes.
+//! Mapping frames that a program was given, or made, into its address space.
 
 use sap_process::process_slot;
-use sap_sys::abi::{attr, error, object};
-use sap_sys::{sys, untyped, vspace};
+use sap_sys::abi::attr;
+use sap_sys::{sys, vspace};
 
-use crate::account::{self, Error};
-use crate::slots::{self, slot};
+#[cfg(feature = "heap")]
+use crate::addresses::Addresses;
 
-/// log2 of a page table's size.
-const TABLE_BITS: u8 = 12;
-
-/// Map the frame at `frame` at `address` with `rights` (`sap_abi::rights`), not
-/// for running code from. Page tables where there are none come from the
-/// program's account, and stay for as long as the program runs: use the same
-/// addresses again.
-pub fn map(frame: usize, address: usize, rights: usize) -> Result<(), Error> {
-    let vspace = process_slot::VSPACE;
-    loop {
-        match vspace::map_frame(frame, vspace, address, rights, attr::EXECUTE_NEVER) {
-            Err(e) if e.0 == error::FAILED_LOOKUP => add_table(address)?,
-            done => return done.map_err(Error::Call),
-        }
-    }
+/// Map the frame at `frame` at `address` with `rights` (`sap_abi::rights`), not for running
+/// code from. The address is one that has its page tables (`crate::addresses`).
+pub fn map(frame: usize, address: usize, rights: usize) -> Result<(), sys::Error> {
+    let execute_never = attr::EXECUTE_NEVER;
+    vspace::map_frame(frame, process_slot::VSPACE, address, rights, execute_never)
 }
 
-/// Add a page table at the first level that has none for `address`.
-fn add_table(address: usize) -> Result<(), Error> {
-    let no_slots = Error::Call(sys::Error(error::NOT_ENOUGH_MEMORY));
-    let first = slots::alloc_range(2).ok_or(no_slots)?;
-    let table = first + 1;
-
-    let chunk = match account::allocate(process_slot::ACCOUNT, TABLE_BITS, slot(first)) {
-        Ok(chunk) => chunk,
-        Err(e) => {
-            slots::free_range(first, 2);
-            return Err(e);
+/// Map `frames` one after the other, for as long as the program runs, with `rights` as
+/// `map` does; the address of the first.
+#[cfg(feature = "heap")]
+pub fn map_for_good(frames: &[usize], rights: usize) -> Result<usize, sys::Error> {
+    let addresses = Addresses::new(frames.len())?;
+    for (index, &frame) in frames.iter().enumerate() {
+        if let Err(error) = map(frame, addresses.page(index), rights) {
+            for &frame in &frames[..index] {
+                let _ = vspace::unmap_frame(frame);
+            }
+            return Err(error);
         }
-    };
-    let made = untyped::retype(first, object::PAGE_TABLE, 0, slot(table), 1);
-    made.and_then(|()| vspace::map_page_table(table, process_slot::VSPACE, address))
-        .map_err(|e| {
-            // The table goes with its memory.
-            let _ = account::release(process_slot::ACCOUNT, chunk.id);
-            slots::free_range(first, 2);
-            Error::Call(e)
-        })
+    }
+
+    let start = addresses.start();
+    core::mem::forget(addresses);
+    Ok(start)
 }

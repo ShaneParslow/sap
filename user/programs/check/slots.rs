@@ -14,9 +14,6 @@ use crate::{Env, expect, slot, untyped_at_least};
 /// added.
 const MANY: usize = 6000;
 
-/// The addresses of a thread's stack and IPC buffer, used nowhere else.
-const THREAD: usize = 0x0f_0000_0000;
-
 /// Signal the notification in slot `signals`.
 extern "C" fn signaller(signals: usize, me: usize, _: usize) -> ! {
     let _ = notification::signal(signals);
@@ -122,7 +119,7 @@ fn use_added(region: usize, number: usize, event: usize) {
     let thread_slots = slots::alloc_range(SPAWN_SLOTS).expect("slots");
     assert!(thread_slots > 4096, "these are in an added CNode too");
     let args = [number, thread_slots, 0];
-    spawn(region, thread_slots, THREAD, signaller, args);
+    let stack = spawn(region, thread_slots, signaller, args);
     let signal = notification::wait(event);
     expect("another thread uses it", signal.map(drop), Ok(()));
 
@@ -138,5 +135,6 @@ fn use_added(region: usize, number: usize, event: usize) {
     for index in thread_slots..thread_slots + SPAWN_SLOTS {
         expect("empty it", slot(index).delete(), Ok(()));
     }
+    drop(stack);
     slots::free_range(thread_slots, SPAWN_SLOTS);
 }

@@ -6,8 +6,8 @@ use sap_rt::abi::object;
 use sap_rt::abi::root_task::BootInfo;
 
 use super::rng::Rng;
-use super::workers::{self, WORKER_SLOTS, WORKERS};
-use crate::support::{ok, slot, try_retype, untyped_at_least};
+use super::workers::{self, WORKERS};
+use crate::support::{SPAWN_SLOTS, ok, slot, try_retype, untyped_at_least};
 
 /// Slots the operations use.
 pub const POOL: usize = 48;
@@ -27,7 +27,7 @@ pub struct Pool {
     /// Where reusing the region puts its frames.
     reuse: usize,
     /// The workers' memory, their turn notifications (one each), and their
-    /// threads' slots (`WORKER_SLOTS` each).
+    /// threads' slots (`SPAWN_SLOTS` each).
     pub workers: usize,
     pub turns: usize,
     pub worker_slots: usize,
@@ -44,7 +44,7 @@ impl Pool {
         let turns = workers + 1;
         let worker_slots = turns + WORKERS;
 
-        let end = worker_slots + WORKERS * WORKER_SLOTS;
+        let end = worker_slots + WORKERS * SPAWN_SLOTS;
         assert!(end <= info.empty.end, "random: too few empty slots");
 
         Pool {

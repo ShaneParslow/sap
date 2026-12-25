@@ -7,7 +7,7 @@ use sap_rt::abi::{fault, object, reg, rights};
 use sap_rt::address::mapped;
 use sap_rt::{endpoint, println, sys, tcb};
 
-use crate::support::{make, map_data, ok, slot, spawn, spawn_with, untyped_at_least};
+use crate::support::{addresses, make, map_data, ok, slot, spawn, spawn_with, untyped_at_least};
 
 /// What the faulting thread read after its handler fixed the fault.
 static FAULT_READ: AtomicUsize = AtomicUsize::new(0);
@@ -60,14 +60,14 @@ pub fn delivery(info: &BootInfo) {
     );
 
     // A page fault, fixed by the handler. The address is in the faulting
-    // thread's own region, whose page tables exist but where nothing is
+    // thread's own region, whose page table exists but where nothing is
     // mapped above its stack and IPC buffer.
-    let region = 0x30_0000_0000;
-    let target = region + 0x8000;
+    let va = addresses(0);
+    let target = va + 0x8000;
     let entry = (faulter as *const ()).addr();
     let in_faulter = entry..entry + 0x100;
 
-    let t1 = spawn_with(parent, first, region, faulter, [target, READ, first], false);
+    let t1 = spawn_with(parent, first, va, faulter, [target, READ, first], false);
     ok("set handler", tcb::set_fault_handler(t1, Some(handler)));
     ok("start", tcb::resume(t1));
 
@@ -95,8 +95,14 @@ pub fn delivery(info: &BootInfo) {
 
     // An illegal instruction answered with a nonzero label stays stopped,
     // at the instruction.
-    let va = region + 0x4000_0000;
-    let t2 = spawn_with(parent, second, va, faulter, [0, ILLEGAL, second], false);
+    let t2 = spawn_with(
+        parent,
+        second,
+        addresses(1),
+        faulter,
+        [0, ILLEGAL, second],
+        false,
+    );
     ok("set handler", tcb::set_fault_handler(t2, Some(handler)));
     ok("start", tcb::resume(t2));
 
@@ -113,8 +119,7 @@ pub fn delivery(info: &BootInfo) {
 
     // Without a handler, the faulting thread is suspended; this thread
     // carries on.
-    let va = region + 0x8000_0000;
-    let t3 = spawn(parent, third, va, faulter, [0, ILLEGAL, third]);
+    let t3 = spawn(parent, third, addresses(2), faulter, [0, ILLEGAL, third]);
     sys::yield_now();
     let pc = ok("read registers", tcb::read_registers(t3))[reg::PC];
     assert!(

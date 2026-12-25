@@ -7,19 +7,16 @@ use sap_interfaces::machine_capnp::{
     DEVICE_MEMORY, DEVICE_TREE, DMA_MEMORY, DMA_MEMORY_BITS, INTERRUPT_CONTROL, SLOT_BITS,
 };
 use sap_rt::abi::root_task::{BootInfo, slot};
-use sap_rt::abi::{attr, object, rights};
+use sap_rt::abi::{object, rights};
 use sap_rt::address::mapped;
+use sap_rt::addresses::Addresses;
 use sap_rt::cnode::SlotRef;
 use sap_rt::slots::slot;
-use sap_rt::{println, vspace};
+use sap_rt::{mapping, println, vspace};
 
 use crate::new_object;
 
 const PAGE: usize = 4096;
-/// Where the kernel's frames of the device tree are mapped while it is copied,
-/// and those it is copied to.
-const TREE: usize = 0x3a_0000_0000;
-const TREE_COPY: usize = TREE + 0x10_0000;
 
 /// A CNode with the machine's devices, made from the untyped memory `from`: the
 /// capability to it.
@@ -65,33 +62,26 @@ fn copy_device_tree(info: &BootInfo, from: usize, places: impl ExactSizeIterator
     }
 
     let map = |frame: usize, address: usize, granted: usize| {
-        let new_table = || Ok(new_object(from, object::PAGE_TABLE, 0));
-        let execute_never = attr::EXECUTE_NEVER;
-        let mapped = vspace::map_frame_with_tables(
-            frame,
-            slot::VSPACE,
-            address,
-            granted,
-            execute_never,
-            new_table,
-        );
+        let mapped = mapping::map(frame, address, granted);
         mapped.expect("root task: map the device tree");
     };
     let originals = info.device_tree.start..info.device_tree.end;
+    let tree = Addresses::new(originals.len()).expect("root task: addresses");
     for (i, frame) in originals.clone().enumerate() {
-        map(frame, TREE + i * PAGE, rights::READ);
+        map(frame, tree.page(i), rights::READ);
     }
+    let copy = Addresses::new(1).expect("root task: an address");
     for (i, place) in (0..pages).zip(places) {
         let frame = new_object(from, object::FRAME_4K, 0);
-        map(frame, TREE_COPY + i * PAGE, rights::READ | rights::WRITE);
+        map(frame, copy.start(), rights::READ | rights::WRITE);
 
         let start = i * PAGE;
         let len = PAGE.min(info.device_tree_size - start);
         // SAFETY: both are mapped, `len` bytes from there on are the tree's in
         // one and a page of its own in the other, and nothing else uses them.
         unsafe {
-            let source = mapped::<u8>(TREE + info.device_tree_offset + start);
-            let destination = mapped::<u8>(TREE_COPY + start);
+            let source = mapped::<u8>(tree.start() + info.device_tree_offset + start);
+            let destination = mapped::<u8>(copy.start());
             source.copy_to_nonoverlapping(destination, len);
         }
 

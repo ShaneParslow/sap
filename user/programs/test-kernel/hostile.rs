@@ -25,12 +25,12 @@ use sap_rt::abi::{label, object, reg, rights, root_task, syscall};
 use sap_rt::cnode::SlotRef;
 use sap_rt::{interrupt, println, sys, timer, vspace};
 
-use crate::support::{fails, make, make_many, ok, slot, try_retype, untyped_at_least};
+use crate::support::{addresses, fails, make, make_many, ok, slot, try_retype, untyped_at_least};
 
 /// Values every word argument takes in turn: small numbers around type
 /// codes, bit counts and slot counts, powers of two around page and table
 /// sizes, the top of user space, kernel addresses and the largest values.
-const EXTREMES: [u64; 29] = [
+const EXTREMES: [u64; 32] = [
     0,
     1,
     2,
@@ -53,6 +53,9 @@ const EXTREMES: [u64; 29] = [
     4095,
     4096,
     1 << 20,
+    (1 << 31) - 0x1000,
+    1 << 31,
+    u32::MAX as u64,
     1 << 32,
     (1 << 38) - 0x1000,
     1 << 38,
@@ -77,13 +80,13 @@ const CPTRS: [usize; 13] = [
     4095,
     4096,
     1 << 20,
-    1 << 40,
+    usize::MAX / 2 + 1,
     usize::MAX,
 ];
 
 /// Where the scratch address space has page tables, and the scratch frame
-/// is mapped. Nothing of this program's is mapped in the same 1 GiB.
-const VA: usize = 0x7_0000_0000;
+/// is mapped.
+const VA: usize = addresses(0);
 
 /// The interrupt line whose handler is tried: a virtio device's that isn't
 /// there, on QEMU's `virt` machine.

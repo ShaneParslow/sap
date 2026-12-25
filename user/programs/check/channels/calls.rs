@@ -9,7 +9,6 @@ use sap_channel::Channel;
 use sap_interfaces::calls_capnp::BADGE;
 use sap_interfaces::calls_capnp::calls::{add_params, add_results};
 use sap_interfaces::rpc::{calls, log};
-use sap_loader::{Parent, Slots};
 use sap_process::process_slot;
 use sap_rpc::{
     CALL_WORDS, CAPABILITY_WORDS, Caller, Connection, Error, Give, Kind, MAX_CAPABILITIES, Method,
@@ -21,13 +20,10 @@ use sap_rt::{endpoint, notification, println, untyped};
 
 use super::hostile::Random;
 use super::measure::{microseconds, time};
-use super::{channel_resources, connect_peer, disconnect};
+use super::{Resources, channel_resources, connect_peer, disconnect};
 use crate::processes::Mode;
 use crate::rt::{SPAWN_SLOTS, spawn};
 use crate::{Env, expect, slot};
-
-/// Where the puppet's stack is.
-const PUPPET: usize = 0x31_0000_0000;
 
 /// Room for the longest answer that arrives through a channel, and for as
 /// many as can be open at once.
@@ -47,9 +43,9 @@ pub fn check_calls(info: &Env) {
     // Through the kernel alone; through a channel to a server that listens
     // for both; and through a channel alone.
     for way in [Way::Kernel, Way::Both, Way::Channel] {
-        let (parent, mut slots) = channel_resources(info);
-        let peer = connect_peer(&parent, &mut slots, Mode::ServeCalls, 1, &mut buffer);
-        let test = Test::new(&parent, &mut slots, peer.ep);
+        let mut resources = channel_resources(info);
+        let peer = connect_peer(&mut resources, Mode::ServeCalls, 1, &mut buffer);
+        let test = Test::new(&mut resources, peer.ep);
         if way == Way::Kernel {
             let mut client = calls::Client(test.object);
             check_methods(&test, &mut client);
@@ -67,7 +63,7 @@ pub fn check_calls(info: &Env) {
                 "nothing is left"
             );
         }
-        disconnect(&parent, slots);
+        disconnect(resources);
     }
     check_gone_client(info, &mut buffer);
     println!(
@@ -80,9 +76,9 @@ pub fn check_calls(info: &Env) {
 /// What a client sent before it was gone is served, even if the server hears
 /// that it is gone first.
 fn check_gone_client(info: &Env, buffer: &mut [u64]) {
-    let (parent, mut slots) = channel_resources(info);
-    let peer = connect_peer(&parent, &mut slots, Mode::ServeCalls, 1, buffer);
-    let test = Test::new(&parent, &mut slots, peer.ep);
+    let mut resources = channel_resources(info);
+    let peer = connect_peer(&mut resources, Mode::ServeCalls, 1, buffer);
+    let test = Test::new(&mut resources, peer.ep);
     let given = test.make(0, 60);
 
     let connection = Connection::new(peer.channel, test.server(Way::Channel), Stash::none());
@@ -100,7 +96,7 @@ fn check_gone_client(info: &Env, buffer: &mut [u64]) {
     let taken = direct.take(&mut words(), |_, _| ()).map(drop);
     taken.expect("what a client that is gone had stored");
     drop(client);
-    disconnect(&parent, slots);
+    disconnect(resources);
 }
 
 /// How calls reach the peer.
@@ -116,9 +112,9 @@ enum Way {
 pub fn measure_methods(info: &Env) {
     let mut buffer = [0u64; BUFFER_WORDS];
     let [direct, both, channel] = [Way::Kernel, Way::Both, Way::Channel].map(|way| {
-        let (parent, mut slots) = channel_resources(info);
-        let peer = connect_peer(&parent, &mut slots, Mode::ServeCalls, 1, &mut buffer);
-        let test = Test::new(&parent, &mut slots, peer.ep);
+        let mut resources = channel_resources(info);
+        let peer = connect_peer(&mut resources, Mode::ServeCalls, 1, &mut buffer);
+        let test = Test::new(&mut resources, peer.ep);
         let times = match way {
             Way::Kernel => time_methods(info, &mut calls::Client(test.object), 100),
             _ => {
@@ -127,7 +123,7 @@ pub fn measure_methods(info: &Env) {
                 time_methods(info, &mut calls::Client(connection), LONGEST)
             }
         };
-        disconnect(&parent, slots);
+        disconnect(resources);
         times
     });
 
@@ -182,13 +178,15 @@ struct Test {
 }
 
 impl Test {
-    fn new(parent: &Parent, slots: &mut Slots, ep: usize) -> Self {
+    fn new(resources: &mut Resources, ep: usize) -> Self {
+        let from = resources.parent.untyped;
+        let slots = &mut resources.slots;
         let mut take = |count: usize| {
             slots.next += count;
             slots.next - count
         };
         let endpoint = take(1);
-        let made = untyped::retype(parent.untyped, object::ENDPOINT, 0, slot(endpoint), 1);
+        let made = untyped::retype(from, object::ENDPOINT, 0, slot(endpoint), 1);
         expect("endpoint", made, Ok(()));
 
         let capability = take(1);
@@ -201,12 +199,13 @@ impl Test {
             first: take(MAX_CAPABILITIES),
             count: MAX_CAPABILITIES,
         };
+        let (scratch, stash) = (take(4), take(OPEN_CALLS));
         Test {
             object: Object { capability, window },
             endpoint,
-            scratch: take(4),
-            stash: take(OPEN_CALLS),
-            puppet: Puppet::new(parent, slots, window),
+            scratch,
+            stash,
+            puppet: Puppet::new(resources, window),
         }
     }
 
@@ -633,10 +632,10 @@ pub fn is_exception(answer: &[u64]) -> bool {
 /// The message that the call `call` makes on the object it is given, which answers
 /// nothing that makes sense: its words, and how many.
 pub fn record(info: &Env, call: impl FnOnce(Object)) -> ([u64; MAX_MESSAGE_LENGTH], usize) {
-    let (parent, mut slots) = channel_resources(info);
-    let puppet = Puppet::new(&parent, &mut slots, Window::NONE);
+    let mut resources = channel_resources(info);
+    let puppet = Puppet::new(&mut resources, Window::NONE);
     let recorded = puppet.record(call);
-    disconnect(&parent, slots);
+    disconnect(resources);
     recorded
 }
 
@@ -684,19 +683,21 @@ impl Exchange {
 }
 
 impl Puppet {
-    fn new(parent: &Parent, slots: &mut Slots, window: Window) -> Self {
+    fn new(resources: &mut Resources, window: Window) -> Self {
+        let from = resources.parent.untyped;
         // Its endpoint, its reply object, and a capability it gives.
-        let first = slots.next;
-        slots.next += 3 + SPAWN_SLOTS;
-        let made = untyped::retype(parent.untyped, object::ENDPOINT, 0, slot(first), 1);
+        let first = resources.slots.next;
+        resources.slots.next += 3 + SPAWN_SLOTS;
+        let made = untyped::retype(from, object::ENDPOINT, 0, slot(first), 1);
         expect("endpoint", made, Ok(()));
-        let made = untyped::retype(parent.untyped, object::REPLY, 0, slot(first + 1), 1);
+        let made = untyped::retype(from, object::REPLY, 0, slot(first + 1), 1);
         expect("reply object", made, Ok(()));
         let copied = slot(first + 2).copy_from(slot(first), rights::WRITE);
         expect("a capability to give", copied, Ok(()));
 
         let args = [first, 0, 0];
-        spawn(parent.untyped, first + 3, PUPPET, puppet, args);
+        let place = spawn(from, first + 3, puppet, args);
+        resources.addresses.push(place);
         Puppet {
             object: Object {
                 capability: first,

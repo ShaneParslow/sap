@@ -17,11 +17,9 @@ use sap_rt::{endpoint, notification, println};
 
 use crate::Peer;
 
-/// Where the parent maps the channel's rings in this process (check uses the
-/// same address), and where frames received by page transfer are mapped (the
-/// parent adds the page tables).
-const RING_BASE: usize = 0x20_0000_0000;
-const TRANSFER_BASE: usize = RING_BASE + 0x10_0000;
+/// Where frames received by page transfer are mapped, from the channel's rings on. The
+/// parent adds the page tables.
+const TRANSFER_OFFSET: usize = 0x10_0000;
 
 /// Where the capabilities of the channel land, after the slots of page
 /// transfers, among the empty slots of this process.
@@ -29,8 +27,8 @@ pub const LANDING: usize = MAX_PAGES;
 
 /// The rings: inbound from the parent, then outbound.
 fn layouts(peer: Peer) -> (Layout, Layout) {
-    let inbound = Layout::new(RING_BASE, peer.data_pages);
-    let outbound = Layout::new(RING_BASE + inbound.pages() * PAGE, peer.data_pages);
+    let inbound = Layout::new(peer.rings, peer.data_pages);
+    let outbound = Layout::new(peer.rings + inbound.pages() * PAGE, peer.data_pages);
     (inbound, outbound)
 }
 
@@ -99,7 +97,7 @@ fn transfer_receiver(peer: Peer) -> Receiver {
         cnode: process_slot::CNODE,
         first: peer.free,
         vspace: process_slot::VSPACE,
-        base: TRANSFER_BASE,
+        base: peer.rings + TRANSFER_OFFSET,
     };
     // SAFETY: the startup record says those slots are empty, and the parent
     // leaves that range unused, with page tables in place.

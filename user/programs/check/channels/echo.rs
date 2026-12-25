@@ -11,9 +11,7 @@ use sap_ring::{as_bytes, as_bytes_mut};
 use sap_rt::abi::{attr, rights};
 use sap_rt::{endpoint, println, sys, vspace};
 
-use super::{
-    Connection, TRANSFER_HERE, channel_resources, connect_peer, disconnect, transfer_sender,
-};
+use super::{Connection, channel_resources, connect_peer, disconnect, transfer_sender};
 use crate::processes::Mode;
 use crate::{Env, expect, slot};
 
@@ -35,10 +33,10 @@ pub fn stop_peer(channel: &mut Channel) {
 pub fn check_word_echo(info: &Env) {
     const MESSAGES: u64 = 10_000;
     const WINDOW: u64 = 48;
-    let (parent, mut slots) = channel_resources(info);
+    let mut resources = channel_resources(info);
     let mut buffer = [0u64; 2];
     let Connection { mut channel, .. } =
-        connect_peer(&parent, &mut slots, Mode::EchoWords, 1, &mut buffer);
+        connect_peer(&mut resources, Mode::EchoWords, 1, &mut buffer);
 
     let (mut sent, mut received) = (0u64, 0u64);
     while received < MESSAGES {
@@ -64,7 +62,7 @@ pub fn check_word_echo(info: &Env) {
 
     let sleeps = channel.sleeps;
     println!("{MESSAGES} messages round trip over a channel; check slept {sleeps} time(s)");
-    disconnect(&parent, slots);
+    disconnect(resources);
 }
 
 /// The blob length of request number `i` on the ring: it grows and shrinks
@@ -136,11 +134,11 @@ fn check_reply(i: u64, blob_len: usize, body: &[u8]) {
 /// place; requests by page transfer; a malformed request, one too long for
 /// the peer, and a peer that breaks the rules.
 pub fn check_echo_service(info: &Env) {
-    let (parent, mut slots) = channel_resources(info);
+    let mut resources = channel_resources(info);
     let mut buffer = [0u64; 512];
     let Connection {
         mut channel, ep, ..
-    } = connect_peer(&parent, &mut slots, Mode::ServeEcho, 2, &mut buffer);
+    } = connect_peer(&mut resources, Mode::ServeEcho, 2, &mut buffer);
 
     let mut scratch_words = [0u64; 512];
     let mut scratch = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch_words));
@@ -178,14 +176,15 @@ pub fn check_echo_service(info: &Env) {
 
     // By page transfer: built in a private buffer, written into check's
     // frames, moved to the peer, and read there in place.
-    let (mut sender, first) = transfer_sender(&parent, &mut slots);
+    let (mut sender, frames) = transfer_sender(&mut resources);
     let mut big_words = alloc::vec![0u64; MAX_LEN / 8];
     let mut big = SingleSegmentAllocator::new(as_bytes_mut(&mut big_words));
 
     // Senders that break the rules, by hand: each sends one capability for
     // a 100-byte message and gets it back with an error message.
-    let spare = slots.next;
-    slots.next += 1;
+    let first = frames.first;
+    let spare = resources.slots.next;
+    resources.slots.next += 1;
     let mut lie = |id: u64, cap: endpoint::Give, window: usize, why: &str| {
         channel.send(echo::TRANSFER, id, &[]).expect("send");
         endpoint::set_receive_window(slot(window), 1);
@@ -220,7 +219,7 @@ pub fn check_echo_service(info: &Env) {
         vspace::map_frame(
             first,
             process_slot::VSPACE,
-            TRANSFER_HERE,
+            frames.base,
             rights::READ | rights::WRITE,
             attr::EXECUTE_NEVER,
         ),
@@ -283,7 +282,7 @@ pub fn check_echo_service(info: &Env) {
     channel.send(echo::REQUEST, 1001, &[0; 3000]).expect("send");
     expect_kind(&mut channel, echo::ERROR, 1001, "a request too long");
     stop_peer(&mut channel);
-    disconnect(&parent, slots);
+    disconnect(resources);
 
     check_misbehaving_peer(info);
     println!(
@@ -294,10 +293,10 @@ pub fn check_echo_service(info: &Env) {
 /// A peer that answers with garbage, then publishes a record longer than what
 /// it published: the garbage fails to parse, the record ends the channel.
 fn check_misbehaving_peer(info: &Env) {
-    let (parent, mut slots) = channel_resources(info);
+    let mut resources = channel_resources(info);
     let mut buffer = [0u64; 512];
     let Connection { mut channel, .. } =
-        connect_peer(&parent, &mut slots, Mode::Misbehave, 1, &mut buffer);
+        connect_peer(&mut resources, Mode::Misbehave, 1, &mut buffer);
     channel.send(echo::REQUEST, 1, &[0; 16]).expect("send");
 
     let garbage = channel.receive().expect("receive").body.expect("a body");
@@ -316,5 +315,5 @@ fn check_misbehaving_peer(info: &Env) {
         );
     }
     assert_eq!(channel.send(echo::REQUEST, 2, &[]), Err(Error::Corrupt));
-    disconnect(&parent, slots);
+    disconnect(resources);
 }

@@ -13,6 +13,7 @@ use sap_sys::address::mapped;
 use sap_sys::{sys, tcb, untyped};
 
 use crate::account;
+use crate::addresses::Addresses;
 use crate::mapping;
 use crate::slots::{self, slot};
 
@@ -42,12 +43,11 @@ impl From<sys::Error> for Error {
     }
 }
 
-/// Starts threads, and says where their stacks are.
+/// Starts threads.
 ///
 /// TODO: threads that end, once a program has some that aren't for as long as it runs.
 pub struct Threads {
-    /// The addresses for them, and how many have theirs.
-    address: usize,
+    /// How many there are.
     started: usize,
     /// How large each stack is.
     stack_pages: usize,
@@ -55,12 +55,10 @@ pub struct Threads {
 }
 
 impl Threads {
-    /// None yet. Their stacks, of `stack_pages` pages each, are at `address` and after,
-    /// where nothing else may be. They run with `priority`, which may be no higher than
-    /// the `maxPriority` of the program's limits.
-    pub const fn new(address: usize, stack_pages: usize, priority: usize) -> Self {
+    /// None yet. Each has a stack of `stack_pages` pages, and runs with `priority`, which
+    /// may be no higher than the `maxPriority` of the program's limits.
+    pub const fn new(stack_pages: usize, priority: usize) -> Self {
         Threads {
-            address,
             started: 0,
             stack_pages,
             priority,
@@ -75,6 +73,9 @@ impl Threads {
     /// Start one that does `run`. What it takes comes from the program's account.
     pub fn start(&mut self, run: Run) -> Result<(), Error> {
         let frames = self.stack_pages + 1;
+        // An address that nothing is mapped at is below the stack, and below the IPC
+        // buffer after it.
+        let place = Addresses::new(self.stack_pages + 3)?;
         // The memory, the thread, and the frames.
         let first = slots::alloc_range(2 + frames).ok_or(Error::NoSlot)?;
 
@@ -83,9 +84,13 @@ impl Threads {
         let chunk = account::allocate(process_slot::ACCOUNT, size_bits, slot(first));
         let chunk = chunk.inspect_err(|_| slots::free_range(first, 2 + frames))?;
 
-        let made = self.start_in(first, frames, run);
+        let made = self.start_in(first, frames, &place, run);
         match made {
-            Ok(()) => self.started += 1,
+            Ok(()) => {
+                // It runs for as long as the program, on this stack.
+                core::mem::forget(place);
+                self.started += 1;
+            }
             Err(_) => {
                 // All that was made goes with its memory.
                 let _ = account::release(process_slot::ACCOUNT, chunk.id);
@@ -95,23 +100,27 @@ impl Threads {
         made
     }
 
-    /// Start one in the memory in slot `first`, using the empty ones after it.
-    fn start_in(&self, first: usize, frames: usize, run: Run) -> Result<(), Error> {
+    /// Start one in the memory in slot `first`, using the empty ones after it, with its
+    /// stack at `place`.
+    fn start_in(
+        &self,
+        first: usize,
+        frames: usize,
+        place: &Addresses,
+        run: Run,
+    ) -> Result<(), Error> {
         let thread = first + 1;
         let stack = first + 2;
         let buffer = stack + self.stack_pages;
         untyped::retype(first, object::FRAME_4K, 0, slot(stack), frames)?;
         untyped::retype(first, object::TCB, 0, slot(thread), 1)?;
 
-        // An address that nothing is mapped at is below the stack, and below the IPC
-        // buffer after it.
-        let place = self.address + self.started * (self.stack_pages + 3) * PAGE;
         let read_write = rights::READ | rights::WRITE;
         for page in 0..self.stack_pages {
-            mapping::map(stack + page, place + (1 + page) * PAGE, read_write)?;
+            mapping::map(stack + page, place.page(1 + page), read_write)?;
         }
-        let stack_top = place + (1 + self.stack_pages) * PAGE;
-        let buffer_at = stack_top + PAGE;
+        let stack_top = place.page(1 + self.stack_pages);
+        let buffer_at = place.page(2 + self.stack_pages);
         mapping::map(buffer, buffer_at, read_write)?;
 
         let (cnode, vspace) = (process_slot::CNODE, process_slot::VSPACE);

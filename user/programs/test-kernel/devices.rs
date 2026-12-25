@@ -11,12 +11,13 @@ use sap_rt::address::mapped;
 use sap_rt::{interrupt, notification, println, sys, tcb, vspace};
 
 use crate::support::{
-    CNODE, RW, VSPACE, fails, make, make_many, map_tables, ok, slot, try_retype, untyped_at_least,
+    CNODE, RW, VSPACE, addresses, fails, make, make_many, map_table, ok, slot, try_retype,
+    untyped_at_least,
 };
 
 /// Where the device tree and the clock's registers are mapped.
-const DEVICE_TREE_VA: usize = 0xa000_0000;
-const CLOCK_VA: usize = 0xe000_0000;
+const DEVICE_TREE_VA: usize = addresses(0);
+const CLOCK_VA: usize = addresses(1);
 
 const PAGE: usize = 4096;
 
@@ -54,7 +55,7 @@ pub fn registers(info: &BootInfo) {
     let scratch = base + 5;
     let blocks = base + 8;
 
-    make_many(parent, object::PAGE_TABLE, tables, 4);
+    make_many(parent, object::PAGE_TABLE, tables, 2);
     let has_clock = read_device_tree(info, tables);
     if !has_clock {
         ok("revoke", slot(parent).revoke());
@@ -75,7 +76,7 @@ pub fn registers(info: &BootInfo) {
     fails("a page table", table, error::INVALID_ARGUMENT);
 
     // The clock goes on.
-    map_tables(tables + 2, CLOCK_VA);
+    map_table(tables + 1, CLOCK_VA);
     let map = vspace::map_frame(frame, VSPACE, CLOCK_VA, RW, attr::EXECUTE_NEVER);
     ok("map the clock", map);
     let before = clock();
@@ -126,7 +127,7 @@ pub fn interrupts(info: &BootInfo) {
     let blocks = base + 12;
     let control = root_task::slot::INTERRUPT_CONTROL;
 
-    make_many(parent, object::PAGE_TABLE, tables, 4);
+    make_many(parent, object::PAGE_TABLE, tables, 2);
     if !read_device_tree(info, tables) {
         ok("revoke", slot(parent).revoke());
         println!("no clock to test interrupts with");
@@ -134,7 +135,7 @@ pub fn interrupts(info: &BootInfo) {
     }
     let (first, region) = device_region(info, CLOCK_ADDRESS);
     carve(first, region, CLOCK_ADDRESS, blocks, frame);
-    map_tables(tables + 2, CLOCK_VA);
+    map_table(tables + 1, CLOCK_VA);
     let map = vspace::map_frame(frame, VSPACE, CLOCK_VA, RW, attr::EXECUTE_NEVER);
     ok("map the clock", map);
 
@@ -279,11 +280,11 @@ fn rings(ntfn: usize) -> bool {
     wait_for(ntfn).is_some()
 }
 
-/// Map the device tree, with the page tables `tables` and the one after, check
-/// its header, and unmap it. Returns whether it has the clock.
-fn read_device_tree(info: &BootInfo, tables: usize) -> bool {
+/// Map the device tree, with the page table `table`, check its header, and
+/// unmap it. Returns whether it has the clock.
+fn read_device_tree(info: &BootInfo, table: usize) -> bool {
     assert!(!info.device_tree.is_empty(), "no device tree");
-    map_tables(tables, DEVICE_TREE_VA);
+    map_table(table, DEVICE_TREE_VA);
     let frames = info.device_tree.start..info.device_tree.end;
     for (i, frame) in frames.clone().enumerate() {
         let va = DEVICE_TREE_VA + i * PAGE;

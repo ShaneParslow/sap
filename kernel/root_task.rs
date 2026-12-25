@@ -17,7 +17,7 @@ use elf::abi::{EM_RISCV, ET_DYN, PF_R, PF_W, PF_X, PT_LOAD, R_RISCV_RELATIVE};
 use elf::endian::LittleEndian;
 use elf::segment::{ProgramHeader, SegmentTable};
 use sap_abi::root_task::{BootInfo, MAX_BOOT_UNTYPED, UntypedDesc, slot};
-use sap_abi::{SlotRange, rights};
+use sap_abi::{AddressRange, SlotRange, rights};
 
 use crate::arch::USER_END;
 use crate::arch::{self, AddressSpace, ArchCap, FRAME_RIGHTS_ALL, MAX_UNTYPED_BITS, PtMapping};
@@ -41,6 +41,8 @@ const STACK_TOP: usize = USER_END - PAGE_SIZE;
 /// guard page.
 const IPC_BUFFER_VA: usize = STACK_TOP - STACK_SIZE - 2 * PAGE_SIZE;
 const BOOT_INFO_VA: usize = IPC_BUFFER_VA - 2 * PAGE_SIZE;
+/// The addresses that nothing is mapped at end here, a guard page below those pages.
+const ADDRESSES_END: usize = BOOT_INFO_VA - PAGE_SIZE;
 /// The root task's address-space identifier.
 const ASID: u16 = 1;
 /// log2 of the number of slots in the root CNode, as seL4's default.
@@ -96,6 +98,12 @@ pub fn start(boot: &boot::BootInfo, mut alloc: BootAllocator) {
         end: 1 << CNODE_RADIX,
     };
     fill_boot_info(info, image_frames, image_paging, untyped, empty);
+    info.addresses = AddressRange {
+        // After a guard page.
+        start: LOAD_BASE + image.bytes.len() + PAGE_SIZE,
+        end: ADDRESSES_END,
+    };
+    info.user_end = USER_END;
     if let Some(blob) = boot.devicetree {
         info.device_tree = device_tree;
         info.device_tree_offset = blob.start % PAGE_SIZE;

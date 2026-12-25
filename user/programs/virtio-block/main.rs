@@ -39,7 +39,7 @@ use sap_process::process_slot;
 use sap_rpc::{Exception, Gives, Listener, MAX_CAPABILITIES, RETURN_WORDS, Request, Window};
 use sap_rt::abi::object;
 use sap_rt::channels::{Acceptor, MAX_ANSWER, MAX_CALL};
-use sap_rt::runtime::{self, Memory, Resources};
+use sap_rt::runtime::{self, Resources};
 use sap_rt::slots::{self, slot};
 use sap_rt::{account, print, println, startup, untyped};
 
@@ -52,24 +52,11 @@ const MAX_OBJECTS: usize = 4;
 // A write of `MAX_COUNT` blocks fits a call, with what that has more around it.
 const _: () = assert!(MAX_COUNT * BLOCK_SIZE / 8 + 32 <= MAX_CALL);
 
-/// Where the channels are mapped: addresses nothing else here uses.
-const CHANNELS: usize = 0x3c_0000_0000;
-
-/// Where the heap grows.
-const HEAP: core::ops::Range<usize> = 0x08_0000_0000..0x08_4000_0000;
-
 #[unsafe(no_mangle)]
 fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     // SAFETY: the loader started this process with its startup record.
     let startup = unsafe { startup::record(startup_record) };
-    let free = startup.free;
-    runtime::start(Resources {
-        cnode_radix: startup.cnode_radix,
-        slots: free.start..free.end,
-        memory: Memory::Account(process_slot::ACCOUNT),
-        vspace: process_slot::VSPACE,
-        heap: HEAP,
-    });
+    runtime::start(Resources::of(startup));
 
     let segments = [startup::bootstrap(startup)];
     let reader = Reader::new(SegmentArray::new(&segments), ReaderOptions::new());
@@ -127,7 +114,7 @@ fn new_objects() -> (usize, usize) {
 
 /// Answer the calls that `listener` receives, by the kernel and on channels.
 fn serve(mut service: Service, listener: &Listener) -> ! {
-    let mut channels = Acceptor::new(CHANNELS, MAX_OBJECTS);
+    let mut channels = Acceptor::new(MAX_OBJECTS);
     let mut answer = vec![0; MAX_ANSWER];
     let error = listener.run(&mut channels, &mut answer, |request, answer| {
         block_device::serve(&mut service, request, answer)

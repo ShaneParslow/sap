@@ -20,9 +20,6 @@ use sap_rt::untyped;
 use crate::hand::Hand;
 use crate::table::{Key, Table};
 
-/// Where the records of the pairs are mapped.
-const PAIRS: usize = 0x0a_0000_0000;
-
 /// A block of RAM, by the pair it is in and which half of it it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Block(Key);
@@ -90,7 +87,7 @@ impl Pool {
     /// A pool of nothing, and with no room for records yet.
     pub fn new(hand: Hand) -> Self {
         Pool {
-            pairs: Table::new(PAIRS),
+            pairs: Table::new(),
             hand,
             total: 0,
             free: 0,

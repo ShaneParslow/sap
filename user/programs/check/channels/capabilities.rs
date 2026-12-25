@@ -6,7 +6,6 @@ use core::sync::atomic::Ordering;
 
 use sap_channel::{Capabilities, Channel, Error, Give, MAX_CAPABILITIES, MORE, SLOT_BITS};
 use sap_interfaces::echo;
-use sap_loader::{Parent, Slots};
 use sap_process::process_slot;
 use sap_ring::PAGE;
 use sap_rt::abi::{object, rights};
@@ -15,7 +14,7 @@ use sap_rt::{println, untyped};
 
 use super::echo::stop_peer;
 use super::hostile::Rings;
-use super::{Connection, channel_resources, connect_peer, disconnect};
+use super::{Connection, Resources, channel_resources, connect_peer, disconnect};
 use crate::processes::Mode;
 use crate::{Env, expect, slot};
 
@@ -26,14 +25,14 @@ const SLOTS: usize = 1 << SLOT_BITS;
 const KIND: u32 = 7;
 
 pub fn check_capabilities(info: &Env) {
-    let (parent, mut slots) = channel_resources(info);
-    let test = Test::new(&parent, &mut slots);
+    let mut resources = channel_resources(info);
+    let test = Test::new(&mut resources);
     check_delivery(&test);
     check_missing(&test);
     check_many(&test);
     check_full(&test);
     check_hostile_capabilities(&test);
-    disconnect(&parent, slots);
+    disconnect(resources);
 
     check_across_processes(info);
     println!(
@@ -53,19 +52,21 @@ struct Test {
 }
 
 impl Test {
-    fn new(parent: &Parent, slots: &mut Slots) -> Self {
+    fn new(resources: &mut Resources) -> Self {
+        let from = resources.parent.untyped;
+        let slots = &mut resources.slots;
         let mut take = |count: usize| {
             slots.next += count;
             slots.next - count
         };
         let endpoint = take(1);
-        let made = untyped::retype(parent.untyped, object::ENDPOINT, 0, slot(endpoint), 1);
+        let made = untyped::retype(from, object::ENDPOINT, 0, slot(endpoint), 1);
         expect("endpoint", made, Ok(()));
 
         // Each end's CNode, and the capability that only puts into it.
         let cnodes = take(2);
         let puts = take(2);
-        let made = untyped::retype(parent.untyped, object::CNODE, SLOT_BITS, slot(cnodes), 2);
+        let made = untyped::retype(from, object::CNODE, SLOT_BITS, slot(cnodes), 2);
         expect("CNodes", made, Ok(()));
         for i in 0..2 {
             let put = slot(puts + i).copy_from(slot(cnodes + i), rights::WRITE);
@@ -325,11 +326,11 @@ fn check_across_processes(info: &Env) {
     let count_of = |id: usize| 8 + id % 8;
     let badge_of = |id: u64, i: usize| id * 16 + i as u64 + 1;
     const _: () = assert!(8 + 9 + 10 + 11 > SLOTS && 12 + 13 + 14 + 15 < 2 * SLOTS);
-    let (parent, mut slots) = channel_resources(info);
-    let test = Test::new(&parent, &mut slots);
+    let mut resources = channel_resources(info);
+    let test = Test::new(&mut resources);
     let mut buffer = [0u64; PAGE / 8];
     let Connection { mut channel, .. } =
-        connect_peer(&parent, &mut slots, Mode::EchoMessages, 1, &mut buffer);
+        connect_peer(&mut resources, Mode::EchoMessages, 1, &mut buffer);
 
     let mut returned = 0;
     let mut check = |message: sap_channel::Message| {
@@ -368,5 +369,5 @@ fn check_across_processes(info: &Env) {
     assert_eq!(returned, MESSAGES);
 
     stop_peer(&mut channel);
-    disconnect(&parent, slots);
+    disconnect(resources);
 }

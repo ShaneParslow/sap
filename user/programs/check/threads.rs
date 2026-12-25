@@ -11,9 +11,6 @@ use sap_rt::queue::Queue;
 use sap_rt::threads::Threads;
 use sap_rt::{notification, println};
 
-/// Where the threads' stacks are, used for nothing else.
-const STACKS: usize = 0x10_0000_0000;
-
 /// More than one page has room for.
 const OBJECTS: usize = 200;
 
@@ -31,7 +28,7 @@ pub fn check_threads() {
     let squares = Arc::new(Queue::new(answered, notification()));
 
     // It has the priority of the program, whose maximum is as high.
-    let mut threads = Threads::new(STACKS, 4, 255);
+    let mut threads = Threads::new(4, 255);
     for _ in 0..THREADS {
         let (from, to) = (numbers.clone(), squares.clone());
         let work = move || -> ! {

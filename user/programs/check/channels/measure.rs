@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use sap_interfaces::echo;
 use sap_process::process_slot;
 use sap_ring::as_bytes;
-use sap_ring::pages::MAX_LEN;
+use sap_ring::pages::{Frames, MAX_LEN};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::{attr, object, rights};
 use sap_rt::address::mapped;
@@ -19,9 +19,7 @@ use sap_rt::threads::Threads;
 use sap_rt::{endpoint, println, sys, vspace};
 
 use super::echo::stop_peer;
-use super::{
-    Connection, TRANSFER_HERE, channel_resources, connect_peer, disconnect, transfer_sender,
-};
+use super::{Connection, channel_resources, connect_peer, disconnect, transfer_sender};
 use crate::processes::Mode;
 use crate::{Env, slot};
 
@@ -67,10 +65,10 @@ pub fn time(info: &Env, mut round_trip: impl FnMut(u64)) -> u64 {
 /// Time messages of each of `SIZES` to a peer, which answers with their
 /// checksum, over a channel of `data_pages` data pages each way.
 fn time_channel(info: &Env, data: &[u8], data_pages: usize) -> [u64; SIZES.len()] {
-    let (parent, mut slots) = channel_resources(info);
+    let mut resources = channel_resources(info);
     let mut buffer = [0u64; 1];
     let Connection { mut channel, .. } =
-        connect_peer(&parent, &mut slots, Mode::SumBytes, data_pages, &mut buffer);
+        connect_peer(&mut resources, Mode::SumBytes, data_pages, &mut buffer);
 
     let times = SIZES.map(|n| {
         let sum = checksum(&data[..n]).to_le_bytes();
@@ -81,20 +79,20 @@ fn time_channel(info: &Env, data: &[u8], data_pages: usize) -> [u64; SIZES.len()
         })
     });
     stop_peer(&mut channel);
-    disconnect(&parent, slots);
+    disconnect(resources);
     times
 }
 
 /// As `time_channel`, by page transfer: written into frames by check, read in
 /// place by the peer. Also prints what one page costs.
 fn time_transfer(info: &Env, data: &[u8]) -> [u64; SIZES.len()] {
-    let (parent, mut slots) = channel_resources(info);
+    let mut resources = channel_resources(info);
     let mut buffer = [0u64; 1];
     let Connection {
         mut channel, ep, ..
-    } = connect_peer(&parent, &mut slots, Mode::SumBytes, 1, &mut buffer);
-    let (mut sender, first) = transfer_sender(&parent, &mut slots);
-    print_page_costs(info, first);
+    } = connect_peer(&mut resources, Mode::SumBytes, 1, &mut buffer);
+    let (mut sender, frames) = transfer_sender(&mut resources);
+    print_page_costs(info, frames);
 
     let label = echo::TRANSFER as usize;
     let times = SIZES.map(|n| {
@@ -110,13 +108,14 @@ fn time_transfer(info: &Env, data: &[u8]) -> [u64; SIZES.len()] {
         })
     });
     stop_peer(&mut channel);
-    disconnect(&parent, slots);
+    disconnect(resources);
     times
 }
 
 /// Print what the system calls each side makes for each page cost, with the
-/// frame in slot `first`.
-fn print_page_costs(info: &Env, first: usize) {
+/// first of `frames`.
+fn print_page_costs(info: &Env, frames: Frames) {
+    let Frames { first, base, .. } = frames;
     // The peer has only just started: let it get to where it waits, or the
     // first yield below would be charged for that.
     for _ in 0..4 {
@@ -136,26 +135,14 @@ fn print_page_costs(info: &Env, first: usize) {
         let _ = slot(first).identify();
     });
     let map_unmap = micro(&mut || {
-        let _ = vspace::map_frame(
-            first,
-            process_slot::VSPACE,
-            TRANSFER_HERE,
-            rw,
-            attr::EXECUTE_NEVER,
-        );
+        let _ = vspace::map_frame(first, process_slot::VSPACE, base, rw, attr::EXECUTE_NEVER);
         let _ = vspace::unmap_frame(first);
     });
     let null = micro(&mut || sys::yield_now());
     let touch = micro(&mut || {
-        let _ = vspace::map_frame(
-            first,
-            process_slot::VSPACE,
-            TRANSFER_HERE,
-            rw,
-            attr::EXECUTE_NEVER,
-        );
+        let _ = vspace::map_frame(first, process_slot::VSPACE, base, rw, attr::EXECUTE_NEVER);
         // SAFETY: just mapped read-write; nothing else uses it.
-        unsafe { mapped::<u64>(TRANSFER_HERE).write_volatile(1) };
+        unsafe { mapped::<u64>(base).write_volatile(1) };
         let _ = vspace::unmap_frame(first);
     });
     println!(
@@ -191,9 +178,6 @@ pub fn measure_transfer(info: &Env) {
     }
 }
 
-/// Where the stack of the thread that echoes is, used for nothing else.
-const STACK: usize = 0x10_1000_0000;
-
 /// The lengths of the short messages timed, in words.
 const SHORT: [usize; 5] = [1, 4, 16, 64, MAX_MESSAGE_LENGTH];
 
@@ -201,11 +185,11 @@ const SHORT: [usize; 5] = [1, 4, 16, 64, MAX_MESSAGE_LENGTH];
 /// calls it answers with `label`, or, for `CALL_IN_RING`, in the channel, with
 /// an empty call to wake it.
 fn time_calls(info: &Env, label: usize) -> [u64; SHORT.len()] {
-    let (parent, mut slots) = channel_resources(info);
+    let mut resources = channel_resources(info);
     let mut buffer = [0u64; MAX_MESSAGE_LENGTH];
     let Connection {
         mut channel, ep, ..
-    } = connect_peer(&parent, &mut slots, Mode::AnswerCalls, 4, &mut buffer);
+    } = connect_peer(&mut resources, Mode::AnswerCalls, 4, &mut buffer);
 
     let words: [u64; MAX_MESSAGE_LENGTH] = core::array::from_fn(|i| i as u64 * 3 + 1);
     let mut out = [0; MAX_MESSAGE_LENGTH];
@@ -225,7 +209,7 @@ fn time_calls(info: &Env, label: usize) -> [u64; SHORT.len()] {
     });
 
     endpoint::call(ep, echo::CALL_STOP, &[], &[], &mut []).expect("stop");
-    disconnect(&parent, slots);
+    disconnect(resources);
     times
 }
 
@@ -244,7 +228,7 @@ fn time_thread_calls(info: &Env) -> [u64; SHORT.len()] {
             call = endpoint::reply_recv(ep, reply, 0, &answer[..length], &[], &mut words);
         }
     };
-    let mut threads = Threads::new(STACK, 4, 255);
+    let mut threads = Threads::new(4, 255);
     threads.start(Box::new(echo)).expect("a thread");
 
     let words: [u64; MAX_MESSAGE_LENGTH] = core::array::from_fn(|i| i as u64 * 3 + 1);
@@ -260,10 +244,10 @@ fn time_thread_calls(info: &Env) -> [u64; SHORT.len()] {
 /// As `time_calls`, over a channel alone, each side sleeping on its
 /// notification until the other's message.
 fn time_short_messages(info: &Env) -> [u64; SHORT.len()] {
-    let (parent, mut slots) = channel_resources(info);
+    let mut resources = channel_resources(info);
     let mut buffer = [0u64; MAX_MESSAGE_LENGTH];
     let Connection { mut channel, .. } =
-        connect_peer(&parent, &mut slots, Mode::EchoMessages, 4, &mut buffer);
+        connect_peer(&mut resources, Mode::EchoMessages, 4, &mut buffer);
 
     let words: [u64; MAX_MESSAGE_LENGTH] = core::array::from_fn(|i| i as u64 * 3 + 1);
     let times = SHORT.map(|n| {
@@ -275,7 +259,7 @@ fn time_short_messages(info: &Env) -> [u64; SHORT.len()] {
         })
     });
     stop_peer(&mut channel);
-    disconnect(&parent, slots);
+    disconnect(resources);
     times
 }
 

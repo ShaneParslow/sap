@@ -18,11 +18,6 @@ pub const MAX_COUNT: usize = PAGE / BLOCK_SIZE;
 
 const PAGE: usize = 4096;
 
-/// Where the device's three pages are mapped.
-const REGISTERS: usize = 0x30_0000_0000;
-const QUEUE: usize = REGISTERS + PAGE;
-const BUFFER: usize = QUEUE + PAGE;
-
 /// Where the header and the status byte are, in the queue's page.
 const HEADER: usize = Queue::REST;
 const STATUS: usize = HEADER + size_of::<Header>();
@@ -122,8 +117,10 @@ pub struct Disk {
     longest: u64,
     alarm: Alarm,
     _timer: Timer,
-    /// The physical addresses of the two pages of RAM.
+    /// Where the two pages of RAM are mapped, and in physical memory.
+    queue_at: usize,
     queue_address: u64,
+    buffer_at: usize,
     buffer_address: u64,
     /// How many blocks it has.
     count: u64,
@@ -135,12 +132,13 @@ impl Disk {
     /// Start the device made of `parts`, whatever state it was left in.
     pub fn start(parts: Parts) -> Result<Self, StartError> {
         let granted = rights::READ | rights::WRITE;
-        mapping::map(parts.registers, REGISTERS, granted)?;
-        mapping::map(parts.queue, QUEUE, granted)?;
-        mapping::map(parts.buffer, BUFFER, granted)?;
+        let pages = [parts.registers, parts.queue, parts.buffer];
+        let registers = mapping::map_for_good(&pages, granted)?;
+        let queue_at = registers + PAGE;
+        let buffer_at = queue_at + PAGE;
 
         // SAFETY: the page is mapped for good, and holds a device's registers.
-        let registers = unsafe { Registers::new(REGISTERS) };
+        let registers = unsafe { Registers::new(registers) };
         if registers.device() != Some(device::BLOCK) {
             return Err(StartError::NotADisk);
         }
@@ -151,7 +149,7 @@ impl Disk {
         let queue_address = vspace::frame_address(parts.queue)?;
         // SAFETY: the page is mapped for good; this and the device alone use it,
         // and the rest of it is for the header and the status.
-        let queue = unsafe { Queue::new(QUEUE, queue_address) };
+        let queue = unsafe { Queue::new(queue_at, queue_address) };
         registers.start_queue(0, &queue)?;
 
         let timer = Timer::new(parts.notification, TIMER).map_err(StartError::Timer)?;
@@ -170,7 +168,9 @@ impl Disk {
             longest: LONGEST * parts.timer_hz,
             alarm: Alarm::new(timer.number()),
             _timer: timer,
+            queue_at,
             queue_address: queue_address as u64,
+            buffer_at,
             buffer_address: vspace::frame_address(parts.buffer)? as u64,
             count: high << 32 | low,
             features,
@@ -192,7 +192,7 @@ impl Disk {
         self.request(Kind::Read, first, out.len())?;
         // SAFETY: the buffer is mapped, a page long, and the device is done
         // with it.
-        unsafe { mapped::<u8>(BUFFER).copy_to_nonoverlapping(out.as_mut_ptr(), out.len()) };
+        unsafe { mapped::<u8>(self.buffer_at).copy_to_nonoverlapping(out.as_mut_ptr(), out.len()) };
         Ok(())
     }
 
@@ -203,7 +203,7 @@ impl Disk {
             return Err(Exception::failed("a read-only disk"));
         }
         // SAFETY: as in `read`: there is no request under way.
-        unsafe { mapped::<u8>(BUFFER).copy_from_nonoverlapping(data.as_ptr(), data.len()) };
+        unsafe { mapped::<u8>(self.buffer_at).copy_from_nonoverlapping(data.as_ptr(), data.len()) };
         self.request(Kind::Write, first, data.len())
     }
 
@@ -223,11 +223,11 @@ impl Disk {
             reserved: 0,
             first,
         };
-        let status = mapped::<u8>(QUEUE + STATUS);
+        let status = mapped::<u8>(self.queue_at + STATUS);
         // SAFETY: both are in the queue's page, past what the queue uses, and
         // the device is done with them.
         unsafe {
-            mapped::<Header>(QUEUE + HEADER).write_volatile(header);
+            mapped::<Header>(self.queue_at + HEADER).write_volatile(header);
             status.write_volatile(UNWRITTEN);
         }
 

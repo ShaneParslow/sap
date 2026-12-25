@@ -19,7 +19,9 @@ use sap_sys::abi::{attr, rights};
 use sap_sys::endpoint;
 use sap_sys::{sys, tcb, vspace};
 
-use super::{Error, PAGE, RINGS_SIZE, TABLE_SPAN, Tables, call, map_rings};
+use super::{Error, PAGE, RINGS_PAGES, map_rings};
+use crate::addresses::Addresses;
+use crate::parent::call;
 use crate::slots::{self, OwnedSlot, slot};
 use crate::timers::Timer;
 
@@ -27,8 +29,9 @@ use crate::timers::Timer;
 /// has around its params.
 pub const MAX_CALL: usize = BUFFER_PAGES * PAGE / size_of::<u64>();
 
-/// The addresses of one channel: its rings, then what its calls are received into.
-const PLACE_SIZE: usize = RINGS_SIZE + BUFFER_PAGES * PAGE;
+/// The addresses of one channel, in pages: its rings, then what its calls are received
+/// into.
+const PLACE_PAGES: usize = RINGS_PAGES + BUFFER_PAGES;
 
 /// What the slots of one channel are for, by the place of the first: the capabilities
 /// of the end, the pages its calls are received into, the capabilities that land with
@@ -90,12 +93,12 @@ impl Ends for Parent {
     }
 }
 
-/// What a channel in use has besides its `ClientChannel`: its number, and the first
-/// of its slots.
-#[derive(Clone, Copy)]
+/// What a channel in use has besides its `ClientChannel`: its number, the first of its
+/// slots, and where it is mapped.
 struct Place {
     id: u64,
     first: usize,
+    addresses: Addresses,
 }
 
 /// The channels of a server's clients.
@@ -104,10 +107,6 @@ struct Place {
 /// for a timer before that.
 pub struct Acceptor<E = Parent> {
     ends: E,
-    /// Where the channels are mapped, `PLACE_SIZE` for each, and the page tables of
-    /// what was in use so far.
-    address: usize,
-    tables: Vec<Tables>,
     /// How many objects each client may use by number.
     objects: usize,
     /// By place, and none in those not in use.
@@ -117,11 +116,10 @@ pub struct Acceptor<E = Parent> {
 }
 
 impl Acceptor {
-    /// Channels from the program's parent, mapped from `address` on, on each of which
-    /// the client may use `objects` objects by number, `sap_rpc::MAX_OBJECTS` at
-    /// most. The gigabyte around `address` must be used for nothing else.
-    pub fn new(address: usize, objects: usize) -> Self {
-        Acceptor::with(Parent, address, objects, false)
+    /// Channels from the program's parent, on each of which the client may use `objects`
+    /// objects by number, `sap_rpc::MAX_OBJECTS` at most.
+    pub fn new(objects: usize) -> Self {
+        Acceptor::with(Parent, objects, false)
     }
 
     /// A timer that the thread hears of while it waits for calls
@@ -149,12 +147,9 @@ impl Acceptor {
 impl<E: Ends> Acceptor<E> {
     /// The same with channels from `ends`. `is_bound` says whether the notification
     /// they signal is bound to the thread already.
-    pub fn with(ends: E, address: usize, objects: usize, is_bound: bool) -> Self {
-        assert!(address.is_multiple_of(TABLE_SPAN), "channels: an address");
+    pub fn with(ends: E, objects: usize, is_bound: bool) -> Self {
         Acceptor {
             ends,
-            address,
-            tables: Vec::new(),
             objects,
             clients: Vec::new(),
             places: Vec::new(),
@@ -172,42 +167,25 @@ impl<E: Ends> Acceptor<E> {
         Ok(())
     }
 
-    /// A place that isn't in use, with page tables for its addresses. None if there
-    /// is no memory for another one.
+    /// A place that isn't in use. None if there is no memory for another one.
     fn free_place(&mut self) -> Option<usize> {
         let free = self.places.iter().position(Option::is_none);
         let place = free.unwrap_or(self.places.len());
         if free.is_none() {
             self.places.try_reserve(1).ok()?;
             self.clients.try_reserve(1).ok()?;
-        }
-
-        while self.tables.len() * TABLE_SPAN < (place + 1) * PLACE_SIZE {
-            self.tables.try_reserve(1).ok()?;
-            let first = slots::alloc_range(Tables::SLOTS)?;
-            let address = self.address + self.tables.len() * TABLE_SPAN;
-            match Tables::new(first, address) {
-                Ok(tables) => self.tables.push(tables),
-                Err(_) => {
-                    slots::free_range(first, Tables::SLOTS);
-                    return None;
-                }
-            }
-        }
-
-        if free.is_none() {
             self.places.push(None);
             self.clients.push(None);
         }
         Some(place)
     }
 
-    /// The channel of the client with `badge`, in place `place`, using the empty
+    /// The channel of the client with `badge`, mapped at `addresses`, using the empty
     /// slots from `first`.
     fn take(
         &mut self,
         badge: u64,
-        place: usize,
+        addresses: &Addresses,
         first: usize,
     ) -> Option<(Taken, ClientChannel<'static>)> {
         let mut entries: Vec<Option<Entry>> = Vec::new();
@@ -215,9 +193,8 @@ impl<E: Ends> Acceptor<E> {
         entries.resize(self.objects, None);
 
         let taken = self.ends.take(badge, first)?;
-        let base = self.address + place * PLACE_SIZE;
         let bound = self.bind(first + NOTIFICATION);
-        let end = bound.and_then(|()| Ok(map_end(first, base)?));
+        let end = bound.and_then(|()| Ok(map_end(first, addresses)?));
         let Ok(end) = end else {
             self.ends.give_back(taken.id);
             return None;
@@ -227,7 +204,7 @@ impl<E: Ends> Acceptor<E> {
         // whoever had them before; they stay until `ended`, which drops the channel
         // first.
         let buffer = unsafe {
-            let words = sap_sys::address::mapped::<u64>(base + RINGS_SIZE);
+            let words = sap_sys::address::mapped::<u64>(addresses.page(RINGS_PAGES));
             core::slice::from_raw_parts_mut(words, MAX_CALL)
         };
         // SAFETY: it mapped the rings, too, for this end alone.
@@ -255,18 +232,18 @@ impl<E: Ends> Acceptor<E> {
 }
 
 /// Map the end of a channel whose capabilities are in the slots from `first`, and what
-/// its calls are received into, from address `base` on.
-fn map_end(first: usize, base: usize) -> Result<End, sys::Error> {
+/// its calls are received into, at `addresses`.
+fn map_end(first: usize, addresses: &Addresses) -> Result<End, sys::Error> {
     for page in 0..BUFFER_PAGES {
         vspace::map_frame(
             first + BUFFER + page,
             process_slot::VSPACE,
-            base + RINGS_SIZE + page * PAGE,
+            addresses.page(RINGS_PAGES + page),
             rights::READ | rights::WRITE,
             attr::EXECUTE_NEVER,
         )?;
     }
-    map_rings(first, base, first + LANDING)
+    map_rings(first, addresses.start(), first + LANDING)
 }
 
 impl<E: Ends> Channels<'static> for Acceptor<E> {
@@ -297,14 +274,21 @@ impl<E: Ends> Channels<'static> for Acceptor<E> {
         let Some(place) = self.free_place() else {
             return false;
         };
+        let Ok(addresses) = Addresses::new(PLACE_PAGES) else {
+            return false;
+        };
         let Some(first) = slots::alloc_range(ADOPTED + self.objects) else {
             return false;
         };
-        let Some((Taken { id, .. }, client)) = self.take(badge, place, first) else {
+        let Some((Taken { id, .. }, client)) = self.take(badge, &addresses, first) else {
             self.free_slots(first);
             return false;
         };
-        self.places[place] = Some(Place { id, first });
+        self.places[place] = Some(Place {
+            id,
+            first,
+            addresses,
+        });
         self.clients[place] = Some(client);
         true
     }
@@ -316,9 +300,11 @@ impl<E: Ends> Channels<'static> for Acceptor<E> {
         drop(unsafe { Box::from_raw(entries) });
         drop(client.channel);
 
-        if let Some(Place { id, first }) = self.places[place].take() {
-            self.free_slots(first);
-            self.ends.give_back(id);
+        if let Some(ended) = self.places[place].take() {
+            self.free_slots(ended.first);
+            // Nothing is mapped there now.
+            drop(ended.addresses);
+            self.ends.give_back(ended.id);
         }
     }
 }

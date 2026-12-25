@@ -38,9 +38,6 @@ const MAX_BITS: u8 = 40;
 const HOLDER_RIGHTS: usize = rights::WRITE | rights::GRANT_REPLY;
 const CONTROLLER_RIGHTS: usize = rights::WRITE | rights::GRANT_REPLY;
 
-/// Where the records of the accounts are mapped.
-const ACCOUNTS: usize = 0x0b_0000_0000;
-
 /// The root account, and the manager's own.
 pub const ROOT: usize = 0;
 pub const OWN: usize = 1;
@@ -154,7 +151,7 @@ impl Accounts {
     pub fn new(endpoint: usize, pool: Pool) -> Self {
         Accounts {
             endpoint,
-            accounts: Table::new(ACCOUNTS),
+            accounts: Table::new(),
             pool,
             next_id: 1,
             set_aside: 0,

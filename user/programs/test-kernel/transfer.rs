@@ -8,7 +8,9 @@ use sap_rt::cnode::SlotRef;
 use sap_rt::endpoint::Give;
 use sap_rt::{endpoint, notification, println, sys};
 
-use crate::support::{CNODE, fails, make, ok, slot, spawn, try_retype, untyped_at_least};
+use crate::support::{
+    CNODE, addresses, fails, make, ok, slot, spawn, try_retype, untyped_at_least,
+};
 
 /// The keeper's receive window and what it last received.
 static KEEP_CNODE: AtomicUsize = AtomicUsize::new(CNODE);
@@ -110,7 +112,7 @@ pub fn capabilities(info: &BootInfo) {
 
     KEEP_INDEX.store(window, Ordering::Relaxed);
     KEEP_COUNT.store(WINDOW_SLOTS, Ordering::Relaxed);
-    spawn(parent, keeper_slots, 0x20_0000_0000, keeper, [ep, reply, 0]);
+    spawn(parent, keeper_slots, addresses(0), keeper, [ep, reply, 0]);
     sys::yield_now(); // it waits in RECV
 
     // Two copies and a move arrive in order; the moved capability's slot
@@ -322,7 +324,7 @@ pub fn recognising(info: &BootInfo) {
     KEEP_INDEX.store(window, Ordering::Relaxed);
     KEEP_COUNT.store(1, Ordering::Relaxed);
     let keeper_arguments = [other, reply, 0];
-    spawn(parent, base + 60, 0x20_0000_0000, keeper, keeper_arguments);
+    spawn(parent, base + 60, addresses(0), keeper, keeper_arguments);
     sys::yield_now(); // it waits in RECV
 
     endpoint::set_receive_window(slot(mine), 1);

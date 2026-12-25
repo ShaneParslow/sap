@@ -25,7 +25,10 @@ use sap_rt::cnode::SlotRef;
 use sap_rt::{endpoint, notification, untyped};
 use sap_rt::{println, sys, tcb};
 
-use crate::support::{AUDIT, TCB, fails, make, ok, slot, spawn_with, try_retype, untyped_at_least};
+use crate::support::{
+    AUDIT, SPAWN_SLOTS, TCB, addresses, fails, make, ok, slot, spawn_with, try_retype,
+    untyped_at_least,
+};
 
 /// The big CNode's radix: deleting it, full of endpoints, takes longer than
 /// a time slice (about 80 ms on QEMU at 2^18).
@@ -33,9 +36,6 @@ const BIG_RADIX: usize = if AUDIT { 9 } else { 18 };
 
 /// The CNode found inside the big one, in its last slot.
 const INNER_RADIX: usize = if AUDIT { 5 } else { 12 };
-
-/// Where the deleter's thread lives in this address space.
-const DELETER_VA: usize = 0x1c_0000_0000;
 
 /// The deleter's progress: 0 before it starts, 1 while it deletes, then 2
 /// plus the error code its delete ended with.
@@ -135,7 +135,7 @@ impl Setup {
         let thread = spawn_with(
             self.thread_memory,
             self.thread_slots,
-            DELETER_VA,
+            addresses(0),
             deleter,
             args,
             false,
@@ -379,13 +379,10 @@ struct Closing {
     object: usize,
     holder: usize,
     bound_endpoint: usize,
-    /// Six slots for each waiter, then for the bound thread.
+    /// `SPAWN_SLOTS` for each waiter, then for the bound thread.
     thread_slots: usize,
     reuse: usize,
 }
-
-/// Where the waiters' threads live in this address space: 1 GiB each.
-const WAITER_VA: usize = 0x20_0000_0000;
 
 impl Closing {
     fn new(info: &BootInfo) -> Closing {
@@ -398,7 +395,7 @@ impl Closing {
             holder: base + 3,
             bound_endpoint: base + 4,
             thread_slots: base + 16,
-            reuse: base + 16 + 6 * (WAITERS + 1),
+            reuse: base + 16 + SPAWN_SLOTS * (WAITERS + 1),
         }
     }
 
@@ -413,10 +410,10 @@ impl Closing {
         );
     }
 
-    /// The six slots of waiter `index` (or the bound thread), from the
+    /// The slots of waiter `index` (or the bound thread), from the
     /// thread's own on.
     fn waiter_slots(&self, index: usize) -> usize {
-        self.thread_slots + 6 * index
+        self.thread_slots + SPAWN_SLOTS * index
     }
 
     /// Start waiter `index` (or the bound thread, `BOUND`), waiting on
@@ -424,11 +421,10 @@ impl Closing {
     fn spawn_waiter(&self, index: usize, how: Wait, cptr: usize) -> usize {
         RESULTS[index].store(NOT_YET, Ordering::Relaxed);
         let slots = self.waiter_slots(index);
-        let va = WAITER_VA + (index << 30);
         let how_and_index = how as usize | index << 8;
         // The thread is its first slot.
         let args = [how_and_index, cptr, slots];
-        let thread = spawn_with(self.threads, slots, va, waiter, args, false);
+        let thread = spawn_with(self.threads, slots, addresses(index), waiter, args, false);
         ok(
             "waiter priority",
             tcb::set_priority(thread, TCB, WAITER_PRIORITY),

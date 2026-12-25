@@ -62,7 +62,7 @@ use sap_process::process_slot;
 use sap_rpc::{Exception, Give, Gives, Listener, NoChannels, Request, Window};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::object;
-use sap_rt::runtime::{self, Memory, Resources};
+use sap_rt::runtime::{self, Resources};
 use sap_rt::slots::{self, slot};
 use sap_rt::{account, print, println, startup, untyped};
 use sap_virtio::device;
@@ -70,21 +70,11 @@ use sap_virtio::device;
 use crate::driver::Driver;
 use crate::machine::Machine;
 
-/// Where the heap grows.
-const HEAP: core::ops::Range<usize> = 0x08_0000_0000..0x08_4000_0000;
-
 #[unsafe(no_mangle)]
 fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     // SAFETY: the loader started this process with its startup record.
     let startup = unsafe { startup::record(startup_record) };
-    let free = startup.free;
-    runtime::start(Resources {
-        cnode_radix: startup.cnode_radix,
-        slots: free.start..free.end,
-        memory: Memory::Account(process_slot::ACCOUNT),
-        vspace: process_slot::VSPACE,
-        heap: HEAP,
-    });
+    runtime::start(Resources::of(startup));
 
     let segments = [startup::bootstrap(startup)];
     let reader = Reader::new(SegmentArray::new(&segments), ReaderOptions::new());

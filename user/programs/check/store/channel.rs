@@ -19,9 +19,6 @@ use crate::Env;
 use crate::channels::{microseconds, time};
 use crate::components::check_capnp::sample;
 
-/// Where check maps its end.
-const ROOM: usize = 0x3c_0000_0000;
-
 /// For the longest call and answer.
 const WORDS: usize = MAX_ANSWER + 32;
 
@@ -101,7 +98,7 @@ pub fn check_channel(info: &Env, client: &Client, top: usize) {
 
     let count = Room::slots(1);
     let first = slots::alloc_range(count).expect("slots");
-    let room = Room::new(first, ROOM, 1).expect("room for a channel");
+    let room = Room::new(first, 1).expect("room for a channel");
     let mut buffer = vec![0; WORDS];
     let mut kept = vec![0; 512];
     let opened = room.open(0, root.number(), &mut buffer);

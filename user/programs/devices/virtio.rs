@@ -73,7 +73,7 @@ fn device(
 
     // SAFETY: the page is mapped until it is put back, below, after the last use
     // of this; and it is a virtio device's, as the device tree says.
-    let registers = unsafe { Registers::new(page.mapped) };
+    let registers = unsafe { Registers::new(page.addresses.start()) };
     let kind = registers.device().filter(|kind| kinds.contains(kind));
     let Some(kind) = kind else {
         machine.put_back(page)?;

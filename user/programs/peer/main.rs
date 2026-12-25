@@ -12,8 +12,8 @@
 //!   its supervisor restarts it;
 //! - `callWhenAsked` and `crashWhenAsked`: end, or fault, once asked to finish.
 //!
-//! It has a heap only to serve clients that open channels: Cap'n Proto messages are built
-//! in a fixed buffer.
+//! It starts the runtime, and with it a heap, only for channels that a server or its
+//! supervisor makes: Cap'n Proto messages are built in a fixed buffer.
 
 #![no_std]
 #![no_main]
@@ -51,9 +51,6 @@ use sap_rt::address::mapped;
 use sap_rt::slots::slot;
 use sap_rt::{account, endpoint, println, startup, tcb, untyped};
 
-/// An address mapped only in the root task's address space.
-const PARENT_ONLY: usize = 0x38_0000_0000;
-
 /// What the bootstrap message gives: capabilities as slots of this
 /// process's CNode.
 #[derive(Clone, Copy)]
@@ -68,6 +65,8 @@ struct Peer {
     put_into: usize,
     /// The first of the empty slots.
     free: usize,
+    /// The first of the free addresses, where the parent maps the channel's rings.
+    rings: usize,
 }
 
 /// Why the bootstrap message couldn't be used.
@@ -109,6 +108,7 @@ fn read<'a>(
         take_from: 0,
         put_into: 0,
         free: 0,
+        rings: 0,
     };
     let channel = bootstrap.get_channel();
     let peer = match mode {
@@ -147,6 +147,7 @@ fn read<'a>(
             take_from: import(channel.get_take_from())?,
             put_into: import(channel.get_put_into())?,
             free: startup.free.start,
+            rings: startup.addresses.start,
         },
     };
     Ok((mode, peer))
@@ -177,12 +178,12 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
         Mode::ServeCalls(()) => calls::serve(peer),
         Mode::ServeOpened(()) => calls::serve_opened(peer, startup),
         Mode::OpenAndCrash(()) => {
-            calls::write_to_log(peer);
+            calls::write_to_log(peer, startup);
             crash();
         }
         Mode::KeepChannels(()) => calls::keep_channels(peer),
-        Mode::OpenAndExit(()) => calls::open_and_exit(peer),
-        Mode::OpenAndStay(()) => calls::open_and_stay(peer),
+        Mode::OpenAndExit(()) => calls::open_and_exit(peer, startup),
+        Mode::OpenAndStay(()) => calls::open_and_stay(peer, startup),
         Mode::StartAndExit(it) => start_and_exit(peer, it.expect("peer: a component"), true),
         Mode::StartAndFail(it) => start_and_exit(peer, it.expect("peer: a component"), false),
         Mode::Exit(code) => sap_rt::exit(code as usize),
@@ -310,8 +311,10 @@ fn call_parent(ep: usize) {
     let mut out = [0; 6];
     let reply = endpoint::call(ep, 1, &[1, 2, 3, 4, 5, 6], &[], &mut out).expect("peer: call");
     let sum: u64 = out[..reply.info.length()].iter().sum();
-    endpoint::call(ep, 2, &[sum], &[], &mut []).expect("peer: report");
+    // The answer is an address that something is mapped at in the parent only.
+    let mut address = [0];
+    endpoint::call(ep, 2, &[sum], &[], &mut address).expect("peer: report");
     // SAFETY: deliberately touches an address this process can't reach.
-    let _ = unsafe { core::ptr::read_volatile(mapped::<usize>(PARENT_ONLY)) };
+    let _ = unsafe { core::ptr::read_volatile(mapped::<usize>(address[0] as usize)) };
     println!("peer: read the parent's memory (isolation broken)");
 }

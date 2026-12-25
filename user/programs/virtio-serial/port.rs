@@ -20,9 +20,6 @@ use sap_virtio::{Buffer, Error, Offers, Queue, Registers, device};
 
 const PAGE: usize = 4096;
 
-/// Where the registers are mapped, and after them the pages of the queues.
-const REGISTERS: usize = 0x30_0000_0000;
-
 /// The most bytes written at a time: what the page has besides its queue.
 pub const MAX_WRITE: usize = PAGE - Queue::REST;
 
@@ -123,12 +120,10 @@ struct Shared {
 }
 
 impl Shared {
-    /// Map `frame` as page `index` after the registers.
-    fn map(frame: usize, index: usize) -> Result<Self, StartError> {
-        let at = REGISTERS + index * PAGE;
-        mapping::map(frame, at, rights::READ | rights::WRITE)?;
+    /// The page of `frame`, which it maps.
+    fn map(frame: usize) -> Result<Self, StartError> {
         Ok(Shared {
-            mapped: at,
+            mapped: mapping::map_for_good(&[frame], rights::READ | rights::WRITE)?,
             address: vspace::frame_address(frame)? as u64,
         })
     }
@@ -166,9 +161,9 @@ impl Port {
     /// Start the device made of `parts`, whatever state it was left in.
     pub fn start(parts: Parts) -> Result<Self, StartError> {
         let granted = rights::READ | rights::WRITE;
-        mapping::map(parts.registers, REGISTERS, granted)?;
+        let registers = mapping::map_for_good(&[parts.registers], granted)?;
         // SAFETY: the page is mapped for good, and holds a device's registers.
-        let registers = unsafe { Registers::new(REGISTERS) };
+        let registers = unsafe { Registers::new(registers) };
         if registers.device() != Some(device::CONSOLE) {
             return Err(StartError::NotSerial);
         }
@@ -177,10 +172,10 @@ impl Port {
             return Err(Error::Features.into());
         }
 
-        let events = Shared::map(parts.events, 1)?;
-        let requests = Shared::map(parts.requests, 2)?;
-        let input = Shared::map(parts.input, 3)?;
-        let output = Shared::map(parts.output, 4)?;
+        let events = Shared::map(parts.events)?;
+        let requests = Shared::map(parts.requests)?;
+        let input = Shared::map(parts.input)?;
+        let output = Shared::map(parts.output)?;
         let mut port = Port {
             registers,
             interrupt: parts.interrupt,

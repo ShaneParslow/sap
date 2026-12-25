@@ -10,7 +10,7 @@ use sap_ring::{as_bytes, as_bytes_mut};
 use sap_rt::{println, sys};
 
 use super::echo::{expect_kind, stop_peer};
-use super::{CHANNEL_HERE, Connection, RingLayout, channel_resources, connect_peer, disconnect};
+use super::{Connection, RingLayout, channel_resources, connect_peer, disconnect};
 use crate::Env;
 use crate::processes::Mode;
 
@@ -30,12 +30,12 @@ pub fn check_messages(info: &Env) {
 /// and as long as the peer takes; one longer than that comes back as an
 /// error, and the next message is fine.
 fn check_lengths(info: &Env) {
-    let (parent, mut slots) = channel_resources(info);
+    let mut resources = channel_resources(info);
     let mut buffer = vec![0u64; echo::EXCHANGE_WORDS];
     let Connection { mut channel, .. } =
-        connect_peer(&parent, &mut slots, Mode::EchoMessages, 1, &mut buffer);
+        connect_peer(&mut resources, Mode::EchoMessages, 1, &mut buffer);
 
-    let record = RingLayout::new(CHANNEL_HERE, 1).max_body();
+    let record = RingLayout::new(0, 1).max_body();
     let longest = echo::EXCHANGE_WORDS * 8;
     let lengths = [
         0,
@@ -80,7 +80,7 @@ fn check_lengths(info: &Env) {
     expect_kind(&mut channel, echo::BYTES, 101, "the message after it");
 
     stop_peer(&mut channel);
-    disconnect(&parent, slots);
+    disconnect(resources);
     println!(
         "messages of 0 to {} KiB come back whole and in order through a 4 KiB ring; a longer one \
          is refused alone",
@@ -91,10 +91,10 @@ fn check_lengths(info: &Env) {
 /// Both sides send a message many times longer than the ring at once, each
 /// taking in the other's while it waits for room.
 fn check_exchange(info: &Env) {
-    let (parent, mut slots) = channel_resources(info);
+    let mut resources = channel_resources(info);
     let mut buffer = vec![0u64; echo::EXCHANGE_WORDS];
     let Connection { mut channel, .. } =
-        connect_peer(&parent, &mut slots, Mode::Exchange, 1, &mut buffer);
+        connect_peer(&mut resources, Mode::Exchange, 1, &mut buffer);
 
     let mine = pattern(2, echo::EXCHANGE_WORDS);
     let theirs = pattern(1, echo::EXCHANGE_WORDS);
@@ -118,7 +118,7 @@ fn check_exchange(info: &Env) {
         (echo::SUM, Some(&1u64.to_le_bytes()[..])),
         "the peer should have received check's message"
     );
-    disconnect(&parent, slots);
+    disconnect(resources);
     println!("two processes send each other long messages at the same time");
 }
 
@@ -128,9 +128,9 @@ fn check_end(info: &Env) {
     let mut buffer = [0u64; 64];
 
     // It dies while check is elsewhere: its answer still arrives.
-    let (parent, mut slots) = channel_resources(info);
+    let mut resources = channel_resources(info);
     let Connection { mut channel, .. } =
-        connect_peer(&parent, &mut slots, Mode::AnswerThenCrash, 1, &mut buffer);
+        connect_peer(&mut resources, Mode::AnswerThenCrash, 1, &mut buffer);
     channel.send(echo::REQUEST, 7, &[]).expect("send");
     for _ in 0..20 {
         sys::yield_now();
@@ -145,19 +145,19 @@ fn check_end(info: &Env) {
         assert_eq!(channel.receive(), Err(Error::Closed), "receiving");
         assert_eq!(channel.send(echo::REQUEST, 8, &[]), Err(Error::Closed));
     }
-    disconnect(&parent, slots);
+    disconnect(resources);
 
     // It dies while check sleeps for room to send, having read one message.
-    let (parent, mut slots) = channel_resources(info);
+    let mut resources = channel_resources(info);
     let Connection { mut channel, .. } =
-        connect_peer(&parent, &mut slots, Mode::AnswerThenCrash, 1, &mut buffer);
+        connect_peer(&mut resources, Mode::AnswerThenCrash, 1, &mut buffer);
     channel.send(echo::REQUEST, 9, &[]).expect("send");
     let long = vec![0u8; 64 * 1024];
     let sent = channel.send(echo::REQUEST, 10, &long);
     assert_eq!(sent, Err(Error::Closed), "sending");
     expect_kind(&mut channel, echo::REPLY, 9, "its answer, afterwards");
     assert_eq!(channel.receive(), Err(Error::Closed));
-    disconnect(&parent, slots);
+    disconnect(resources);
 
     println!("a channel whose peer dies delivers what was sent, then says it is closed");
 }

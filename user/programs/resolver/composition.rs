@@ -24,9 +24,6 @@ use sap_rt::slots;
 use crate::plan::{Planned, Route};
 use crate::{Refused, refused};
 
-/// Where the channel to the supervisor is mapped.
-const CHANNEL: usize = 0x30_0000_0000;
-
 /// Whether the capability in slot `cap`, which a client passed, is one to
 /// `Compositions`, as the supervisor says who serves them. Anything else isn't
 /// called: a client's own endpoint might never answer.
@@ -55,7 +52,7 @@ impl Supervisor {
     /// the resolver runs.
     pub fn new(capability: usize) -> Self {
         let first = slots::alloc_range(Room::slots(1)).expect("resolver: slots");
-        let room = Room::new(first, CHANNEL, 1).expect("resolver: room for a channel");
+        let room = Room::new(first, 1).expect("resolver: room for a channel");
         let room: &Room = Box::leak(Box::new(room));
         // Its answers are short.
         let buffer = Box::leak(Box::new([0; MAX_MESSAGE_LENGTH]));

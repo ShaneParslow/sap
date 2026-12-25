@@ -15,7 +15,9 @@ use sap_rt::abi::syscall::recv_source;
 use sap_rt::abi::{object, rights};
 use sap_rt::{endpoint, notification, println, sys, tcb};
 
-use crate::support::{Entry, make, make_many, ok, slot, spawn_with, try_retype, untyped_at_least};
+use crate::support::{
+    Entry, addresses, make, make_many, ok, slot, spawn_with, try_retype, untyped_at_least,
+};
 
 /// Each region's size, in bits: room for the objects, or for the worker's
 /// thread, page tables, stack and IPC buffer.
@@ -23,10 +25,6 @@ const REGION_BITS: usize = 16;
 
 /// Pages in a region, which reusing it fills with frames.
 const REGION_PAGES: usize = 1 << (REGION_BITS - 12);
-
-/// Where the worker's stack and IPC buffer go: nothing else here uses this
-/// 1 GiB.
-const WORKER_VA: usize = 0x38_0000_0000;
 
 /// The states the worker is put in.
 #[derive(Clone, Copy, Debug)]
@@ -153,7 +151,7 @@ struct Slots {
     own_reply: usize,
     /// The handler capability the worker's faults go to.
     handler: usize,
-    /// The worker's region, and its thread's six slots.
+    /// The worker's region, and its thread's slots.
     worker_memory: usize,
     worker: usize,
     /// Where reusing a region puts its frames.
@@ -203,7 +201,7 @@ impl Slots {
         spawn_with(
             self.worker_memory,
             self.worker,
-            WORKER_VA,
+            addresses(0),
             entry,
             args,
             start,

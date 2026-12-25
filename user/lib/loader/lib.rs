@@ -26,8 +26,8 @@ mod image;
 mod parts;
 mod space;
 
-use sap_abi::{SlotRange, attr, object, reg, rights};
-use sap_process::{AddressRange, BOOTSTRAP_OFFSET, Startup, process_slot};
+use sap_abi::{AddressRange, SlotRange, attr, object, reg, rights};
+use sap_process::{BOOTSTRAP_OFFSET, Startup, process_slot};
 use sap_sys::cnode::{SlotRef, WORD};
 use sap_sys::sys::Error;
 use sap_sys::{tcb, untyped, vspace};
@@ -41,17 +41,7 @@ use crate::space::Space;
 const PAGE: usize = 4096;
 /// Where images are placed (as the kernel places the root task).
 const LOAD_BASE: usize = 0x1_0000;
-const USER_END: usize = 1 << 38;
-/// The stack ends a page below the top of user space, leaving a guard; the
-/// IPC buffer and then the startup pages sit below it, each after a guard
-/// page, as the root task's are.
-const STACK_TOP: usize = USER_END - PAGE;
 const DEFAULT_STACK_PAGES: usize = 4;
-/// Where the process's heap may grow.
-const HEAP: AddressRange = AddressRange {
-    start: 0x10_0000_0000,
-    end: 0x10_4000_0000,
-};
 /// log2 of a new process's slot count unless the caller asks for more;
 /// slot 0 stays empty.
 pub const DEFAULT_CNODE_RADIX: usize = 6;
@@ -67,21 +57,15 @@ pub struct Parent {
     pub authority: usize,
     /// Untyped memory every object of the new process is made from.
     pub untyped: usize,
-    /// The address of an unused page of the caller's address space, for filling pages,
-    /// with every page table it takes (`Parent::prepare`).
+    /// An unused page of the caller's addresses, with page tables in place, for
+    /// filling pages through.
     pub scratch: usize,
+    /// Every address a program may use is below this (`sap_process::Startup`).
+    pub user_end: usize,
     /// Ticks per second of the time counter, and what the machine offers
     /// (`sap_process::startup_flags`), passed on in startup records.
     pub timer_hz: u64,
     pub flags: usize,
-}
-
-impl Parent {
-    /// Add the page tables that the scratch address lacks, in the next of `slots`. They
-    /// are made from `untyped`: if that is one process's memory, they go with it.
-    pub fn prepare(&self, slots: &mut Slots) -> Result<(), LoadError> {
-        space::add_tables(self, slots, self.vspace, self.scratch)
-    }
 }
 
 /// What the new process starts with, besides its image.
@@ -190,6 +174,8 @@ pub struct Process {
     /// The CNode with the capabilities to all it is made of. The process ends when that
     /// goes, and what the caller has of the others.
     pub parts: usize,
+    /// Addresses in whole pages, with nothing mapped at them, for the process to use.
+    pub addresses: AddressRange,
 }
 
 impl Process {
@@ -276,9 +262,16 @@ fn retype(
     Ok(slot)
 }
 
-/// Where a process's stack and the pages below it are.
+/// Where a process's image, its stack and the pages below that are.
+///
+/// The stack ends a page below the top of user space, leaving a guard; the IPC buffer
+/// and then the startup pages sit below it, each after a guard page, as the root
+/// task's do. What is between those and the image, but for a guard page at either end, is
+/// for the process to use.
 struct Layout {
+    addresses: AddressRange,
     stack_bottom: usize,
+    stack_top: usize,
     ipc_buffer: usize,
     /// The first of the pages with the startup record and bootstrap message,
     /// and how many there are.
@@ -287,20 +280,30 @@ struct Layout {
 }
 
 impl Layout {
-    /// The layout `launch` needs, unless it reaches down to the heap.
-    fn new(launch: &Launch) -> Option<Layout> {
+    /// The layout that `launch` needs for an image of `image_size` bytes, in addresses
+    /// below `user_end`, unless there aren't as many.
+    fn new(launch: &Launch, image_size: usize, user_end: usize) -> Option<Layout> {
         let startup_pages = (BOOTSTRAP_OFFSET + launch.bootstrap.len()).div_ceil(PAGE);
         // With the guard pages above the IPC buffer and the startup pages,
         // and the buffer.
         let pages = launch.stack_pages.checked_add(startup_pages + 3)?;
-        let startup = STACK_TOP.checked_sub(pages.checked_mul(PAGE)?)?;
-        if startup < HEAP.end {
+        let stack_top = user_end - PAGE;
+        let startup = stack_top.checked_sub(pages.checked_mul(PAGE)?)?;
+
+        let image_end = LOAD_BASE.checked_add(image_size)?;
+        let addresses = AddressRange {
+            start: image_end.checked_next_multiple_of(PAGE)? + PAGE,
+            end: startup.checked_sub(PAGE)?,
+        };
+        if addresses.start > addresses.end {
             return None;
         }
 
-        let stack_bottom = STACK_TOP - launch.stack_pages * PAGE;
+        let stack_bottom = stack_top - launch.stack_pages * PAGE;
         Some(Layout {
+            addresses,
             stack_bottom,
+            stack_top,
             ipc_buffer: stack_bottom - 2 * PAGE,
             startup,
             startup_pages,
@@ -319,12 +322,11 @@ pub fn load(
     if first_free > 1 << launch.cnode_radix {
         return Err(LoadError::BadLaunch("too many imports"));
     }
-    let layout = Layout::new(launch);
+    let image = Image::parse(image)?;
+    let layout = Layout::new(launch, image.size()?, parent.user_end);
     let layout = layout.ok_or(LoadError::BadLaunch(
-        "too large a stack or bootstrap message",
+        "too large an image, a stack or a bootstrap message",
     ))?;
-    // The image's addresses, relative to the load base, end below the heap.
-    let image = Image::parse(image, HEAP.start - LOAD_BASE)?;
 
     let root = retype(parent, slots, object::PAGE_TABLE, 0)?;
     vspace::assign_asid(parent.asid_pool, root)?;
@@ -347,9 +349,10 @@ pub fn load(
         ipc_buffer: layout.ipc_buffer,
         stack: AddressRange {
             start: layout.stack_bottom,
-            end: STACK_TOP,
+            end: layout.stack_top,
         },
-        heap: HEAP,
+        addresses: layout.addresses,
+        user_end: parent.user_end,
         cnode_radix: launch.cnode_radix,
         imports: SlotRange {
             start: process_slot::FIRST_IMPORT,
@@ -380,7 +383,7 @@ pub fn load(
     tcb::set_mc_priority(thread, parent.authority, launch.max_priority)?;
     let mut regs = [0; reg::COUNT];
     regs[reg::PC] = LOAD_BASE.wrapping_add(image.entry());
-    regs[reg::SP] = STACK_TOP;
+    regs[reg::SP] = layout.stack_top;
     regs[reg::TP] = layout.ipc_buffer;
     regs[reg::A0] = layout.startup;
     tcb::write_registers(thread, false, &regs)?;
@@ -391,6 +394,7 @@ pub fn load(
         cnode_radix: launch.cnode_radix,
         vspace: root,
         parts: parts.cnode,
+        addresses: layout.addresses,
     };
     let from = |cap| SlotRef::new(parent.cnode, cap);
     process.give(parent, process_slot::CNODE, guarded, rights::ALL)?;

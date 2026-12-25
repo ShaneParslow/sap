@@ -14,6 +14,7 @@ use sap_interfaces::rpc::blob;
 use sap_rpc::{Connection, Give, Import, Object, Stash, Window};
 use sap_rt::abi::{object, rights};
 use sap_rt::account::Chunk;
+use sap_rt::addresses::Addresses;
 use sap_rt::channels::{MAX_ANSWER, Opened, Room};
 use sap_rt::cnode::SlotRef;
 use sap_rt::slots::{self, slot};
@@ -23,11 +24,6 @@ use crate::programs::Hash;
 
 const PAGE: usize = 4096;
 const PAGE_BITS: u32 = PAGE.ilog2();
-
-/// The addresses that a thread needs to read images: for the image, which is no longer
-/// than that, and then for the channel, whose page tables go with it.
-const SPAN: usize = 1 << 30;
-pub const ADDRESSES: usize = 2 * SPAN;
 
 /// Set aside in the component's account, and not used, for what the loader itself has for
 /// it meanwhile: a thread, page tables, and the messages.
@@ -48,7 +44,7 @@ pub enum Error {
     Call(sap_rpc::Error),
     /// It gave no bytes before the end, or more than it was asked for.
     BadAnswer,
-    /// Its size, more than there are addresses for.
+    /// Its size, more than this machine has addresses for.
     TooLong(u64),
     /// What it gave has another hash.
     OtherHash(Hash),
@@ -88,15 +84,14 @@ pub struct Image {
 }
 
 impl Image {
-    /// Read the one with `hash` from `source`, using the `ADDRESSES` addresses from
-    /// `address`.
-    pub fn read(source: &Source, hash: &Hash, address: usize) -> Result<Image, Error> {
-        let mut memory = Memory::new(source.account, address);
+    /// Read the one with `hash` from `source`.
+    pub fn read(source: &Source, hash: &Hash) -> Result<Image, Error> {
+        let mut memory = Memory::new(source.account);
         memory.allocate(RECORDS_BITS)?;
 
         let count = Room::slots(1);
         let first = slots::alloc_range(count).ok_or(Error::NoSlot)?;
-        let len = Room::new(first, address + SPAN, 1)
+        let len = Room::new(first, 1)
             .map_err(Error::Channel)
             .and_then(|room| read_into(&mut memory, source, &room));
         slots::free_range(first, count);
@@ -133,8 +128,7 @@ fn read_into(memory: &mut Memory, source: &Source, room: &Room) -> Result<usize,
     let on_source = connection.adopt(Give::copy(source.blob), &mut words)?;
 
     let size = size(&mut connection, &on_source, &mut words)?;
-    let len = usize::try_from(size).ok().filter(|&len| len <= SPAN);
-    let len = len.ok_or(Error::TooLong(size))?;
+    let len = usize::try_from(size).map_err(|_| Error::TooLong(size))?;
     memory.map(len.div_ceil(PAGE))?;
 
     // TODO: several calls at once, when a source is on another machine or core.
@@ -166,11 +160,11 @@ fn size(
     Ok(reply.get()?.get_size())
 }
 
-/// Memory of an account, mapped in one piece at an address, until it is dropped.
+/// Memory of an account, mapped in one piece, until it is dropped.
 struct Memory {
     account: usize,
-    address: usize,
-    /// How many pages are mapped, from the address on.
+    /// Where it is mapped, once it is, and how many pages are, from the first on.
+    addresses: Option<Addresses>,
     pages: usize,
     /// All that was allocated, each with the slot it is in.
     chunks: Vec<(Chunk, usize)>,
@@ -180,10 +174,10 @@ struct Memory {
 }
 
 impl Memory {
-    fn new(account: usize, address: usize) -> Memory {
+    fn new(account: usize) -> Memory {
         Memory {
             account,
-            address,
+            addresses: None,
             pages: 0,
             chunks: Vec::new(),
             slots: None,
@@ -217,13 +211,22 @@ impl Memory {
         let cnode = frame + 1;
         untyped::retype(memory, object::CNODE, radix, slot(cnode), 1)?;
 
-        while self.pages < count {
+        // All memory before the addresses, whose page tables are the loader's: whoever
+        // says that an image is long has to have as much.
+        let mut left = count;
+        let mut chunks = Vec::new();
+        while left > 0 {
             // The largest piece that isn't too large.
-            let bits = (count - self.pages).ilog2();
-            let chunk = self.allocate((bits + PAGE_BITS) as u8)?;
-            for _ in 0..1 << bits {
+            let bits = left.ilog2();
+            chunks.push((self.allocate((bits + PAGE_BITS) as u8)?, 1 << bits));
+            left -= 1 << bits;
+        }
+
+        let addresses = self.addresses.insert(Addresses::new(count)?);
+        for (chunk, pages) in chunks {
+            for _ in 0..pages {
                 untyped::retype(chunk, object::FRAME_4K, 0, slot(frame), 1)?;
-                let at = self.address + self.pages * PAGE;
+                let at = addresses.page(self.pages);
                 mapping::map(frame, at, rights::READ | rights::WRITE)?;
                 let kept = SlotRef {
                     root: cnode,
@@ -238,14 +241,20 @@ impl Memory {
     }
 
     fn bytes(&self) -> &[u8] {
-        let start = sap_rt::address::mapped::<u8>(self.address);
+        let Some(addresses) = &self.addresses else {
+            return &[];
+        };
+        let start = sap_rt::address::mapped::<u8>(addresses.start());
         // SAFETY: `map` mapped these pages, which are there until this is dropped, and
         // nobody else has them.
         unsafe { core::slice::from_raw_parts(start, self.pages * PAGE) }
     }
 
     fn bytes_mut(&mut self) -> &mut [u8] {
-        let start = sap_rt::address::mapped::<u8>(self.address);
+        let Some(addresses) = &self.addresses else {
+            return &mut [];
+        };
+        let start = sap_rt::address::mapped::<u8>(addresses.start());
         // SAFETY: as in `bytes`, and `self` is borrowed for as long.
         unsafe { core::slice::from_raw_parts_mut(start, self.pages * PAGE) }
     }
@@ -253,7 +262,7 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        // The frames, their mappings and the CNode go with it.
+        // The frames, their mappings and the CNode go with it, before the addresses do.
         for (chunk, at) in self.chunks.drain(..) {
             let _ = account::release(self.account, chunk.id);
             let _ = slot(at).delete();

@@ -40,7 +40,7 @@ use sap_rpc::{
 };
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::object;
-use sap_rt::runtime::{self, Memory, Resources};
+use sap_rt::runtime::{self, Resources};
 use sap_rt::slots::{self, slot};
 use sap_rt::{account, print, println, startup, tcb, untyped};
 
@@ -50,21 +50,11 @@ use port::{Parts, Port};
 /// besides its own words, and the results' two.
 const LONGEST: usize = (MAX_MESSAGE_LENGTH - RETURN_WORDS - 2) * size_of::<u64>();
 
-/// Where the heap grows.
-const HEAP: core::ops::Range<usize> = 0x08_0000_0000..0x08_4000_0000;
-
 #[unsafe(no_mangle)]
 fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     // SAFETY: the loader started this process with its startup record.
     let startup = unsafe { startup::record(startup_record) };
-    let free = startup.free;
-    runtime::start(Resources {
-        cnode_radix: startup.cnode_radix,
-        slots: free.start..free.end,
-        memory: Memory::Account(process_slot::ACCOUNT),
-        vspace: process_slot::VSPACE,
-        heap: HEAP,
-    });
+    runtime::start(Resources::of(startup));
 
     let segments = [startup::bootstrap(startup)];
     let reader = Reader::new(SegmentArray::new(&segments), ReaderOptions::new());

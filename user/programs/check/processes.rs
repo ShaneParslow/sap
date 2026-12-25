@@ -22,9 +22,10 @@ use sap_process::{parent, process_slot};
 use sap_ring::{as_bytes, as_bytes_mut};
 use sap_rpc::{CALL_WORDS, CAPABILITY_WORDS, Caller, Exception, Kind, Method, Object, Window};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
-use sap_rt::abi::{attr, error, fault, object, rights};
+use sap_rt::abi::{error, fault, object, rights};
+use sap_rt::addresses::Addresses;
 use sap_rt::sys::Error;
-use sap_rt::{account, endpoint, println, slots, sys, tcb, untyped, vspace};
+use sap_rt::{account, endpoint, mapping, println, slots, sys, tcb, untyped, vspace};
 
 /// The second program, built by this crate's build script.
 pub static PEER: &[u8] = include_bytes!(env!("PEER_ELF"));
@@ -126,9 +127,9 @@ pub fn check_process(info: &Env) {
         Ok(()),
     );
 
-    // The scratch region is where this process fills pages; the peer will
-    // try to read it.
-    let scratch = 0x38_0000_0000;
+    // Where this process fills pages; the peer will try to read it.
+    let scratch_page = Addresses::new(1).expect("an address");
+    let scratch = scratch_page.start();
     let parent = Parent {
         cnode: process_slot::CNODE,
         vspace: process_slot::VSPACE,
@@ -136,6 +137,7 @@ pub fn check_process(info: &Env) {
         authority: process_slot::TCB,
         untyped: parent_untyped,
         scratch,
+        user_end: info.user_end,
         timer_hz: info.timer_hz,
         flags: info.flags,
     };
@@ -152,9 +154,6 @@ pub fn check_process(info: &Env) {
         bootstrap: &bootstrap[..len],
         ..LAUNCH
     };
-
-    let prepared = parent.prepare(&mut slots);
-    prepared.expect("page tables for the scratch address");
 
     // Refused loads: errors, not panics, since the loader loads on others' behalf.
     let refused = |result: Result<loader::Process, LoadError>| result.err();
@@ -226,17 +225,10 @@ pub fn check_process(info: &Env) {
     );
     let marker = slots.next;
     slots.next += 1;
-    expect(
-        "map scratch",
-        vspace::map_frame(
-            marker,
-            process_slot::VSPACE,
-            scratch,
-            rights::READ | rights::WRITE,
-            attr::EXECUTE_NEVER,
-        ),
-        Ok(()),
-    );
+    let mapped = mapping::map(marker, scratch, rights::READ | rights::WRITE);
+    expect("map scratch", mapped, Ok(()));
+    let free = peer.addresses.start..peer.addresses.end;
+    assert!(free.contains(&scratch), "nothing is there in the peer");
     peer.start().expect("start the peer");
 
     let mut words = [0; 8];
@@ -255,8 +247,9 @@ pub fn check_process(info: &Env) {
         (2, 42),
         "the peer should report the sum of the reply"
     );
-    let fault_msg =
-        endpoint::reply_recv(ep, reply, 0, &[], &[], &mut words).expect("receive the peer's fault");
+    let told = [scratch as u64];
+    let fault_msg = endpoint::reply_recv(ep, reply, 0, &told, &[], &mut words)
+        .expect("receive the peer's fault");
     assert_eq!(
         (fault_msg.info.label(), words[fault::ADDRESS]),
         (fault::VM, scratch as u64),
@@ -316,10 +309,11 @@ pub fn check_process(info: &Env) {
     assert_eq!(
         refused_large,
         Some(LoadError::BadLaunch(
-            "too large a stack or bootstrap message"
+            "too large an image, a stack or a bootstrap message"
         ))
     );
     expect("revoke", slot(parent_untyped).revoke(), Ok(()));
+    drop(scratch_page);
     println!(
         "a second process, calls between address spaces, isolation and a bootstrap of several \
          pages behave"

@@ -23,9 +23,6 @@ use crate::held::{Held, Incoming, Number, Outgoing, Struct, check_length};
 use crate::long_calls::LongCalls;
 use crate::work::{Call, Done, Event, Job, Jobs};
 
-/// Where the channel is mapped: addresses nothing else here uses.
-const CHANNEL: usize = 0x3e_0000_0000;
-
 /// For the longest call and answer.
 const WORDS: usize = if MAX_CALL > MAX_ANSWER {
     MAX_CALL
@@ -42,7 +39,7 @@ pub fn work(
 ) -> ! {
     let window = window();
     let mut caller = OnChannel {
-        channel: ToServer::new(CHANNEL, window).expect("bridge: room for a channel"),
+        channel: ToServer::new(window).expect("bridge: room for a channel"),
         by_kernel: ByKernel {
             window,
             words: vec![0; WORDS],

@@ -1,22 +1,18 @@
 //! Channels to the servers a program calls, and to its own clients, made by
 //! the program's parent (`sap_process::parent::OPEN_CHANNEL`): the client
 //! opens one with any capability it has to call the server (`Room::open`),
-//! and the server accepts it (`Acceptor`, for a `sap_rpc::Listener`, which needs a
-//! heap). Each gets its end's capabilities and maps the rings; when a channel is
-//! dropped, its place is empty again and the parent hears of it.
+//! and the server accepts it (`Acceptor`, for a `sap_rpc::Listener`). Each gets
+//! its end's capabilities and maps the rings; when a channel is dropped, its place
+//! is empty again and the parent hears of it.
 //!
 //! A channel starts as a connection to nothing: the client says which objects
 //! it has capabilities to (`sap_rpc::Connection::adopt`), the one it opened the
 //! channel with included.
 
-#[cfg(feature = "heap")]
 mod acceptor;
-#[cfg(feature = "heap")]
 mod to_server;
 
-#[cfg(feature = "heap")]
 pub use acceptor::{Acceptor, Ends, MAX_CALL, Taken};
-#[cfg(feature = "heap")]
 pub use to_server::ToServer;
 
 use sap_channel::{Capabilities, Channel, End, MAX_CAPABILITIES, Release, signal};
@@ -27,18 +23,19 @@ use sap_process::channel::{
 use sap_process::{parent, process_slot};
 use sap_ring::Layout;
 use sap_rpc::{Connection, Object, Stash, Window, label};
-use sap_sys::abi::{attr, error, object, rights};
+use sap_sys::abi::{attr, rights};
 use sap_sys::endpoint::{self, Give};
-use sap_sys::{sys, untyped, vspace};
+use sap_sys::{sys, vspace};
 
-use crate::account;
+use crate::addresses::Addresses;
+use crate::parent::{Error as ParentError, call_at};
 use crate::slots::slot;
 use crate::timers::{self, Timer};
 
 const PAGE: usize = 4096;
 
-/// The addresses of a channel's rings.
-const RINGS_SIZE: usize = 2 * RING_PAGES * PAGE;
+/// The addresses of a channel's rings, in pages.
+const RINGS_PAGES: usize = 2 * RING_PAGES;
 
 /// The slots of a client's end: its capabilities, then those that land with messages,
 /// and the capability to call the server with.
@@ -53,9 +50,6 @@ const PLACE_SLOTS: usize = PARENT + 1;
 /// need them; and mapped pages for those that are longer still.
 pub const MAX_ANSWER: usize = Layout::new(0, DATA_PAGES).max_body() / size_of::<u64>();
 
-/// A page table of the lowest level maps this much.
-const TABLE_SPAN: usize = 2 << 20;
-
 /// Why there is no channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -64,9 +58,7 @@ pub enum Error {
     /// that server already, or too many. Or the server has no place for it.
     /// Calls through the kernel still work.
     Refused,
-    /// The room's memory couldn't be had.
-    Account(account::Error),
-    /// Nor a slot, or a timer.
+    /// There is no slot for it, or no timer.
     NoSlot,
     Timer(timers::Error),
     Kernel(sys::Error),
@@ -78,65 +70,22 @@ impl From<sys::Error> for Error {
     }
 }
 
-/// The page tables for `TABLE_SPAN` bytes of addresses, until dropped.
-struct Tables {
-    /// The first of its slots: the memory of the tables, then the tables.
-    slots: usize,
-    /// That memory, in the program's account.
-    memory: u64,
-}
-
-impl Tables {
-    /// How many tables there are at most, one for each level but the first, and log2
-    /// of the memory for as many.
-    const MOST: usize = 4;
-    const BITS: u8 = 14;
-    /// How many slots they take.
-    const SLOTS: usize = 1 + Self::MOST;
-
-    /// Those that are missing for the addresses from `address` on, using the
-    /// `Tables::SLOTS` empty slots from `slots`.
-    fn new(slots: usize, address: usize) -> Result<Self, Error> {
-        let chunk = account::allocate(process_slot::ACCOUNT, Self::BITS, slot(slots));
-        let tables = Tables {
-            slots,
-            memory: chunk.map_err(Error::Account)?.id,
-        };
-        tables.map(address)?;
-        Ok(tables)
-    }
-
-    fn map(&self, address: usize) -> Result<(), sys::Error> {
-        for table in self.slots + 1..self.slots + Self::SLOTS {
-            untyped::retype(self.slots, object::PAGE_TABLE, 0, slot(table), 1)?;
-            match vspace::map_page_table(table, process_slot::VSPACE, address) {
-                Ok(()) => {}
-                // Every level is there.
-                Err(e) if e.0 == error::DELETE_FIRST => return slot(table).delete(),
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Tables {
-    fn drop(&mut self) {
-        let _ = account::release(process_slot::ACCOUNT, self.memory);
-        for table in self.slots..self.slots + Self::SLOTS {
-            let _ = slot(table).delete();
+impl From<ParentError> for Error {
+    fn from(error: ParentError) -> Self {
+        match error {
+            ParentError::Refused => Error::Refused,
+            ParentError::Kernel(error) => Error::Kernel(error),
         }
     }
 }
 
-/// Room for a client's ends of channels: slots, and addresses with the page tables for
-/// them. No channel may be in it any more when it is dropped.
+/// Room for a client's ends of channels: slots and addresses. No channel may be in it
+/// any more when it is dropped.
 pub struct Room {
     /// The first of its slots.
     slots: usize,
-    address: usize,
+    addresses: Addresses,
     places: usize,
-    _tables: Tables,
 }
 
 /// A channel to a server, and the capability to call the server with on it,
@@ -171,30 +120,22 @@ impl<'r> Opened<'r> {
 impl Room {
     /// How many slots a room for `places` channels takes.
     pub const fn slots(places: usize) -> usize {
-        Tables::SLOTS + places * PLACE_SLOTS
+        places * PLACE_SLOTS
     }
 
-    /// Room for `places` channels at `address`, using the `Room::slots` empty
-    /// slots from `slots`, and 16 KiB of the program's account for page
-    /// tables. The gigabyte around `address` must be the room's alone: its
-    /// page tables go with it.
-    pub fn new(slots: usize, address: usize, places: usize) -> Result<Self, Error> {
-        assert!(
-            address.is_multiple_of(TABLE_SPAN) && places * RINGS_SIZE <= TABLE_SPAN,
-            "channels: a room is the start of 2 MiB"
-        );
+    /// Room for `places` channels, using the `Room::slots` empty slots from `slots`.
+    pub fn new(slots: usize, places: usize) -> Result<Self, Error> {
         Ok(Room {
             slots,
-            address,
+            addresses: Addresses::new(places * RINGS_PAGES)?,
             places,
-            _tables: Tables::new(slots, address)?,
         })
     }
 
     /// The first slot of place `place`.
     fn place(&self, place: usize) -> usize {
         assert!(place < self.places, "channels: no such place");
-        self.slots + Tables::SLOTS + place * PLACE_SLOTS
+        self.slots + place * PLACE_SLOTS
     }
 
     /// A channel in place `place` to the server that `server` calls, any
@@ -248,7 +189,7 @@ impl Room {
         if caps != CAPABILITIES {
             return Err(Error::Refused);
         }
-        let base = self.address + place * RINGS_SIZE;
+        let base = self.addresses.page(place * RINGS_PAGES);
         let end = map_rings(first, base, first + CAPABILITIES)?;
         // SAFETY: `map_rings` mapped both rings for this end alone, until `release`
         // is dropped, which the channel does last.
@@ -295,42 +236,6 @@ fn map_rings(first: usize, base: usize, landing: usize) -> Result<End, sys::Erro
             landing,
         }),
     })
-}
-
-/// Call the parent about channels, with `label`, `words` and `gives`: the words
-/// of its answer, and how many capabilities came with it, of at most `count`
-/// into the slots from `first`.
-pub(crate) fn call(
-    label: usize,
-    words: &[u64],
-    gives: &[Give],
-    first: usize,
-    count: usize,
-) -> Result<([u64; 2], usize), Error> {
-    call_at(process_slot::PARENT, label, words, gives, first, count)
-}
-
-/// The same for the parent that the capability in slot `parent` calls.
-fn call_at(
-    parent: usize,
-    label: usize,
-    words: &[u64],
-    gives: &[Give],
-    first: usize,
-    count: usize,
-) -> Result<([u64; 2], usize), Error> {
-    // The thread's own receive window is put back afterwards.
-    let (programs, programs_count) = endpoint::receive_window();
-    endpoint::set_receive_window(slot(first), count);
-    let mut out = [0; 2];
-    let reply = endpoint::call(parent, label, words, gives, &mut out);
-    endpoint::set_receive_window(programs, programs_count);
-
-    let info = reply?.info;
-    if info.label() != 0 {
-        return Err(Error::Refused);
-    }
-    Ok((out, info.extra_caps()))
 }
 
 /// End the use of channel `id`, whose capabilities are in the slots from

@@ -60,28 +60,21 @@ const _: () = assert!(
     "the root account is index 0"
 );
 
-/// Where the manager's heap grows, from its spare untyped.
-const HEAP: core::ops::Range<usize> = 0x08_0000_0000..0x08_4000_0000;
-
 /// The memory manager's entry point: take the RAM, then serve accounts,
 /// forever.
 #[unsafe(no_mangle)]
 fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     // SAFETY: the loader started this process with its startup record.
     let startup = unsafe { startup::record(startup_record) };
-    let free = startup.free;
-    let reply = free.start;
+    let mut resources = Resources::of(startup);
+    let reply = resources.slots.next().expect("memory: a free slot");
     untyped::retype(process_slot::UNTYPED, object::REPLY, 0, slot(reply), 1)
         .expect("memory: reply object");
-    runtime::start(Resources {
-        cnode_radix: startup.cnode_radix,
-        slots: free.start + 1..free.end,
-        memory: Memory::Untyped(process_slot::UNTYPED),
-        vspace: process_slot::VSPACE,
-        heap: HEAP,
-    });
+    // Its heap grows from its spare untyped memory, as it is there before any account.
+    resources.memory = Memory::Untyped(process_slot::UNTYPED);
+    runtime::start(resources);
 
-    let (endpoint, pool) = resources(startup).expect("memory: bootstrap message");
+    let (endpoint, pool) = given(startup).expect("memory: bootstrap message");
     println!(
         "memory: {} MiB of RAM in {} regions",
         pool.total >> 20,
@@ -95,7 +88,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
 
 /// The manager's endpoint and its RAM from its bootstrap message: the imports
 /// from `ram` to the end, each described by identifying it.
-fn resources(startup: &'static Startup) -> Result<(usize, Pool), capnp::Error> {
+fn given(startup: &'static Startup) -> Result<(usize, Pool), capnp::Error> {
     let segments = [startup::bootstrap(startup)];
     let reader = Reader::new(SegmentArray::new(&segments), ReaderOptions::new());
     let imports = reader.get_root::<memory_bootstrap::Reader>()?;

@@ -10,7 +10,7 @@ use sap_rt::vspace;
 use super::pool::{POOL, Pool, invocable, kind};
 use super::rng::Rng;
 use super::workers::{runs, undisturbed};
-use crate::support::{RW, slot, try_retype};
+use crate::support::{RW, addresses, slot, try_retype};
 
 /// What retyping makes: object types, with size bits. Types listed twice
 /// are made twice as often.
@@ -48,8 +48,8 @@ const BADGES: [u64; 4] = [1, 2, 3, 0x40];
 
 /// Where frames and page tables are mapped, in address spaces made here:
 /// two pages in one table, and two that need other tables.
-const VA: usize = 0x7_0000_0000;
-const VAS: [usize; 4] = [VA, VA + 0x1000, VA + 0x20_0000, VA + 0x4000_0000];
+const VA: usize = addresses(0);
+const VAS: [usize; 4] = [VA, VA + 0x1000, addresses(1), VA + 0x4000_0000];
 
 /// Make up to three objects of a random type in the slots from `dest` on,
 /// from the capability in `source` or, one time in four, from the region.

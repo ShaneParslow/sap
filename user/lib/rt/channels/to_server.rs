@@ -31,12 +31,11 @@ pub struct ToServer {
 unsafe impl Send for ToServer {}
 
 impl ToServer {
-    /// Not open yet. It is mapped at `address`, whose gigabyte it has for itself
-    /// (`Room::new`), and the capabilities in answers arrive in `window`. What this
-    /// allocates is never given back.
-    pub fn new(address: usize, window: Window) -> Result<Self, Error> {
+    /// Not open yet. The capabilities in answers arrive in `window`. What this allocates
+    /// is never given back.
+    pub fn new(window: Window) -> Result<Self, Error> {
         let first = slots::alloc_range(Room::slots(1)).ok_or(Error::NoSlot)?;
-        let room = Room::new(first, address, 1)?;
+        let room = Room::new(first, 1)?;
         Ok(ToServer {
             room: Box::leak(Box::new(room)),
             buffer: NonNull::from(Box::leak(vec![0; BUFFER].into_boxed_slice())),

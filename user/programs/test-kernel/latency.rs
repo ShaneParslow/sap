@@ -21,7 +21,9 @@ use sap_rt::abi::{object, rights};
 use sap_rt::cnode::SlotRef;
 use sap_rt::{println, sys, tcb};
 
-use crate::support::{AUDIT, TCB, make, ok, slot, spawn_with, try_retype, untyped_at_least};
+use crate::support::{
+    AUDIT, TCB, addresses, make, ok, slot, spawn_with, try_retype, untyped_at_least,
+};
 
 /// The largest CNode made here, in radix bits, and the untyped region it
 /// is made from (64-byte slots).
@@ -163,8 +165,14 @@ pub fn preemption(info: &BootInfo) {
 
     // The spinner has this thread's priority, so it runs only when this
     // thread's slice ends.
-    let va = 0x18_0000_0000;
-    let thread = spawn_with(spinner_memory, spinner_slots, va, spinner, [0; 3], false);
+    let thread = spawn_with(
+        spinner_memory,
+        spinner_slots,
+        addresses(0),
+        spinner,
+        [0; 3],
+        false,
+    );
     ok("spinner priority", tcb::set_priority(thread, TCB, 255));
     ok("start the spinner", tcb::resume(thread));
     sys::yield_now();
@@ -230,8 +238,14 @@ pub fn reset_preemption(info: &BootInfo) {
 
     // The spinner has this thread's priority, so it runs only when this
     // thread's slice ends.
-    let va = 0x18_0000_0000;
-    let thread = spawn_with(spinner_memory, spinner_slots, va, spinner, [0; 3], false);
+    let thread = spawn_with(
+        spinner_memory,
+        spinner_slots,
+        addresses(0),
+        spinner,
+        [0; 3],
+        false,
+    );
     ok("spinner priority", tcb::set_priority(thread, TCB, 255));
     ok("start the spinner", tcb::resume(thread));
     sys::yield_now();

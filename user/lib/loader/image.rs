@@ -22,8 +22,6 @@ pub struct Image<'a> {
     elf: ElfBytes<'a, LittleEndian>,
     /// The section with its relocations, if it has any.
     relocations: Option<SectionHeader>,
-    /// Where its addresses, relative to the load base, must end.
-    limit: usize,
 }
 
 /// A segment to load. Addresses are relative to the load base.
@@ -48,9 +46,8 @@ impl Segment {
 }
 
 impl<'a> Image<'a> {
-    /// The image in `bytes`, whose addresses must end at `limit` past the
-    /// load base.
-    pub fn parse(bytes: &'a [u8], limit: usize) -> Result<Image<'a>, LoadError> {
+    /// The image in `bytes`.
+    pub fn parse(bytes: &'a [u8]) -> Result<Image<'a>, LoadError> {
         let bad = LoadError::BadImage;
         let elf = ElfBytes::<LittleEndian>::minimal_parse(bytes);
         let elf = elf.map_err(|_| bad("not an ELF file"))?;
@@ -78,7 +75,6 @@ impl<'a> Image<'a> {
             bytes,
             elf,
             relocations,
-            limit,
         };
         for relocation in image.relocations() {
             if relocation.r_type != arch::RELATIVE {
@@ -104,8 +100,15 @@ impl<'a> Image<'a> {
             .flatten()
     }
 
-    /// The segments to load, each checked against the file and the
-    /// addresses the image may use.
+    /// Where its addresses end, relative to the load base.
+    pub fn size(&self) -> Result<usize, LoadError> {
+        self.segments().try_fold(0, |size, segment| {
+            let segment = segment?;
+            Ok(size.max(segment.start + segment.size))
+        })
+    }
+
+    /// The segments to load, each checked against the file.
     pub fn segments(&self) -> impl Iterator<Item = Result<Segment, LoadError>> {
         let headers = self.elf.segments().into_iter().flatten();
         headers
@@ -134,8 +137,8 @@ impl<'a> Image<'a> {
         if file_size > size || file_end.is_none_or(|end| end > self.bytes.len()) {
             return bad("segment outside the file");
         }
-        if start.checked_add(size).is_none_or(|end| end > self.limit) {
-            return bad("segment outside the image's address range");
+        if start.checked_add(size).is_none() {
+            return bad("segment beyond the last address");
         }
 
         let mut granted = rights::READ;

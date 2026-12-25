@@ -54,7 +54,7 @@ use sap_process::process_slot;
 use sap_rpc::{Listener, MAX_CAPABILITIES, Window};
 use sap_rt::abi::object::REPLY;
 use sap_rt::channels::{Acceptor, MAX_ANSWER};
-use sap_rt::runtime::{self, Memory, Resources};
+use sap_rt::runtime::{self, Resources};
 use sap_rt::slots::{self, slot};
 use sap_rt::{account, print, println, startup, untyped};
 
@@ -65,24 +65,11 @@ use crate::serve::{Limits, Service};
 /// capabilities to the others.
 const MAX_OBJECTS: usize = 32;
 
-/// Where the channels are mapped: addresses nothing else here uses.
-const CHANNELS: usize = 0x3c_0000_0000;
-
-/// Where the heap grows.
-const HEAP: core::ops::Range<usize> = 0x08_0000_0000..0x08_4000_0000;
-
 #[unsafe(no_mangle)]
 fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     // SAFETY: the loader started this process with its startup record.
     let startup = unsafe { startup::record(startup_record) };
-    let free = startup.free;
-    runtime::start(Resources {
-        cnode_radix: startup.cnode_radix,
-        slots: free.start..free.end,
-        memory: Memory::Account(process_slot::ACCOUNT),
-        vspace: process_slot::VSPACE,
-        heap: HEAP,
-    });
+    runtime::start(Resources::of(startup));
 
     let segments = [startup::bootstrap(startup)];
     let reader = Reader::new(SegmentArray::new(&segments), ReaderOptions::new());
@@ -106,7 +93,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     if let Some(log) = startup::import(startup, bootstrap.get_log()) {
         print::set_log(log);
     }
-    let mut channels = Acceptor::new(CHANNELS, MAX_OBJECTS);
+    let mut channels = Acceptor::new(MAX_OBJECTS);
     let hears = channels.hear_parent();
     hears.expect("store: its notification");
     let mut answer = vec![0; MAX_ANSWER];

@@ -2,10 +2,13 @@
 
 use core::ops::Range;
 
+use sap_process::{Startup, process_slot};
 use sap_sys::abi::object;
 use sap_sys::untyped;
 
 use crate::account;
+#[cfg(feature = "heap")]
+use crate::addresses;
 #[cfg(feature = "heap")]
 use crate::heap;
 use crate::slots::{self, slot};
@@ -33,12 +36,22 @@ pub struct Resources {
     pub slots: Range<usize>,
     /// Where the runtime's own objects, more slots and the heap come from.
     pub memory: Memory,
-    /// The program's address space, where the heap is mapped.
-    #[cfg(feature = "heap")]
-    pub vspace: usize,
-    /// An unused, page-aligned address range for the heap to grow into.
-    #[cfg(feature = "heap")]
-    pub heap: Range<usize>,
+    /// Addresses that nothing uses, in whole pages: the heap grows into them, and the
+    /// rest is handed out (`crate::addresses`).
+    pub addresses: Range<usize>,
+}
+
+impl Resources {
+    /// Those of a process whose parent gave it `startup`: its memory account, and all the
+    /// slots and addresses that are free.
+    pub fn of(startup: &Startup) -> Self {
+        Resources {
+            cnode_radix: startup.cnode_radix,
+            slots: startup.free.start..startup.free.end,
+            memory: Memory::Account(process_slot::ACCOUNT),
+            addresses: startup.addresses.start..startup.addresses.end,
+        }
+    }
 }
 
 /// Start the slot allocator and, with the `heap` feature, the heap. Call
@@ -64,11 +77,13 @@ pub fn start(resources: Resources) {
         }
     };
 
-    // A notification for each lock, from the next two free slots.
+    // A notification for each lock, from the next free slots: the slots', the heap's and
+    // the addresses'.
+    const LOCKS: usize = 3;
     let locks = free.start;
-    untyped::retype(untyped, object::NOTIFICATION, 0, slot(locks), 2)
+    untyped::retype(untyped, object::NOTIFICATION, 0, slot(locks), LOCKS)
         .expect("runtime: notifications");
-    free.start += 2;
+    free.start += LOCKS;
 
     let spare = [free.start, free.start + 1];
     slots::space::split(untyped, resources.cnode_radix, spare).expect("runtime: a larger space");
@@ -85,7 +100,7 @@ pub fn start(resources: Resources) {
             Memory::Untyped(_) => None,
             Memory::Account(_) => Some(FIRST_CHUNK / PAGE - 2),
         };
-        let vspace = resources.vspace;
-        heap::init(vspace, memory, untyped, left, resources.heap, locks + 1);
+        heap::init(memory, untyped, left, resources.addresses, locks + 1);
+        addresses::init(locks + 2);
     }
 }

@@ -38,7 +38,7 @@ use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::object;
 use sap_rt::channels::Acceptor;
 use sap_rt::print::Console;
-use sap_rt::runtime::{self, Memory, Resources};
+use sap_rt::runtime::{self, Resources};
 use sap_rt::slots::{self, slot};
 use sap_rt::{account, endpoint, startup, untyped};
 
@@ -49,12 +49,6 @@ const MAX_CLIENTS: usize = 16;
 /// How many capabilities to the log a client uses on its channel: it is one log,
 /// whichever it writes through.
 const MAX_OBJECTS: usize = 4;
-
-/// Where the channels are mapped: addresses nothing else here uses.
-const CHANNELS: usize = 0x3c_0000_0000;
-
-/// Where the heap grows.
-const HEAP: core::ops::Range<usize> = 0x08_0000_0000..0x08_4000_0000;
 
 struct Client {
     badge: u64,
@@ -123,14 +117,7 @@ fn endpoint(startup: &'static Startup) -> Result<usize, capnp::Error> {
 fn sap_main(a0: usize, _: usize, _: usize) -> ! {
     // SAFETY: the loader started this process with its startup record.
     let startup = unsafe { startup::record(a0) };
-    let free = startup.free;
-    runtime::start(Resources {
-        cnode_radix: startup.cnode_radix,
-        slots: free.start..free.end,
-        memory: Memory::Account(process_slot::ACCOUNT),
-        vspace: process_slot::VSPACE,
-        heap: HEAP,
-    });
+    runtime::start(Resources::of(startup));
 
     let endpoint = endpoint(startup).expect("log: bootstrap message");
     // A reply object, from a page of the service's account.
@@ -151,7 +138,7 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
             count: MAX_CAPABILITIES,
         },
     };
-    let mut channels = Acceptor::new(CHANNELS, MAX_OBJECTS);
+    let mut channels = Acceptor::new(MAX_OBJECTS);
     let mut service = Service {
         clients: [const { None }; MAX_CLIENTS],
         next: 0,

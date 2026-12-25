@@ -30,9 +30,6 @@ use crate::processes::{
     wait,
 };
 
-/// Where check maps its ends.
-const ROOM: usize = 0x3c_0000_0000;
-
 /// More than there may be channels at once, in the log and in all.
 const MANY: usize = 17;
 
@@ -51,7 +48,7 @@ pub fn check_opened(info: &Env) {
         first: first + Room::slots(2),
         count: MAX_CAPABILITIES,
     };
-    let room = Room::new(first, ROOM, 2).expect("room for channels");
+    let room = Room::new(first, 2).expect("room for channels");
 
     check_log_channel(info, &room);
     check_undeclared(info, &room);
@@ -107,7 +104,7 @@ fn check_limit(info: &Env) {
     });
 
     let first = slots::alloc_range(Room::slots(CHANNELS + 1)).expect("slots");
-    let room = Room::new(first, ROOM, CHANNELS + 1).expect("room for channels");
+    let room = Room::new(first, CHANNELS + 1).expect("room for channels");
     let last = servers[CHANNELS].1;
     let mut buffers = [[0; 8]; CHANNELS];
     let mut places = 0..CHANNELS;
@@ -168,7 +165,7 @@ fn check_deadlines(info: &Env) {
         first: first + Room::slots(modes.len()),
         count: MAX_CAPABILITIES,
     };
-    let room = Room::new(first, ROOM, modes.len()).expect("room for channels");
+    let room = Room::new(first, modes.len()).expect("room for channels");
     let mut buffers = [[0; WORDS]; 3];
     let [one, other, last] = &mut buffers;
     with_deadlines(info, &room, answers, one, window);
@@ -751,7 +748,7 @@ pub fn with_channel<R>(
 ) -> R {
     let count = Room::slots(1);
     let first = slots::alloc_range(count).expect("slots");
-    let room = Room::new(first, ROOM, 1).expect("room for a channel");
+    let room = Room::new(first, 1).expect("room for a channel");
     let mut buffer = vec![0; MAX_ANSWER + 32];
     let mut words = vec![0; MAX_ANSWER + 32];
 

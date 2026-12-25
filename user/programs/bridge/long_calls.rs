@@ -19,9 +19,6 @@ use crate::by_kernel::{Arrived, Failed, copy, gone, make, no_slot, window};
 use crate::held::{Struct, check_length};
 use crate::work::Call;
 
-/// Where the channel is mapped: addresses nothing else here uses.
-const CHANNEL: usize = 0x3f_0000_0000;
-
 /// For the longest call and answer.
 const WORDS: usize = if MAX_CALL > MAX_ANSWER {
     MAX_CALL
@@ -42,7 +39,7 @@ impl LongCalls {
     /// `notification` is what threads wait on for the channel.
     pub fn new(notification: usize) -> Self {
         let calls = Mutex::new(Channel {
-            channel: ToServer::new(CHANNEL, window()).expect("bridge: room for a channel"),
+            channel: ToServer::new(window()).expect("bridge: room for a channel"),
             words: vec![0; WORDS],
         });
         calls.set_notification(notification);

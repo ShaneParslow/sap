@@ -7,7 +7,7 @@ use sap_rt::address::mapped;
 use sap_rt::{println, vspace};
 
 use crate::support::{
-    RW, VSPACE, fails, make, make_many, map_data, map_tables, ok, slot, try_retype,
+    RW, VSPACE, addresses, fails, make, make_many, map_data, map_table, ok, slot, try_retype,
     untyped_at_least,
 };
 
@@ -26,28 +26,23 @@ pub fn mapping(info: &BootInfo) {
     let base = info.empty.start + 32;
     let parent = untyped_at_least(info, 22);
     let big = base;
-    let l1 = base + 1;
-    let l0 = base + 2;
-    let spare = base + 3;
-    let f1 = base + 4;
-    let f2 = base + 5;
-    let copy = base + 6;
+    let table = base + 1;
+    let spare = base + 2;
+    let f1 = base + 3;
+    let f2 = base + 4;
+    let copy = base + 5;
 
-    // Three page tables (one per level below the root, and a spare), two
-    // 4 KiB frames and a 2 MiB frame. The 2 MiB frame goes first so it is
-    // aligned at the start of the region.
+    // Two page tables, two 4 KiB frames and a 2 MiB frame. The 2 MiB frame
+    // goes first so it is aligned at the start of the region.
     make(parent, object::FRAME_2M, big);
-    make_many(parent, object::PAGE_TABLE, l1, 3);
+    make_many(parent, object::PAGE_TABLE, table, 2);
     make_many(parent, object::FRAME_4K, f1, 2);
 
-    // 1 GiB up: nothing of this program's is mapped there, so both tables
-    // are new.
-    let va: usize = 0x4000_0000;
+    let va = addresses(0);
     let map = |frame, at| vspace::map_frame(frame, VSPACE, at, RW, attr::EXECUTE_NEVER);
 
     fails("frame without tables", map(f1, va), error::FAILED_LOOKUP);
-    ok("map level-1 table", vspace::map_page_table(l1, VSPACE, va));
-    ok("map level-0 table", vspace::map_page_table(l0, VSPACE, va));
+    ok("map the table", vspace::map_page_table(table, VSPACE, va));
     let every_level = vspace::map_page_table(spare, VSPACE, va);
     fails("every level has a table", every_level, error::DELETE_FIRST);
     ok("map frame", map(f1, va));
@@ -58,9 +53,10 @@ pub fn mapping(info: &BootInfo) {
     fails("map frame twice", twice, error::INVALID_CAPABILITY);
     fails("map over a mapping", map(f2, va), error::DELETE_FIRST);
     fails("unaligned", map(f2, va + 1), error::ALIGNMENT_ERROR);
-    let kernel_va = 0xffff_ffc0_0000_0000;
-    let in_kernel = map(f2, kernel_va);
-    fails("kernel address", in_kernel, error::INVALID_ARGUMENT);
+    let past_the_end = map(f2, info.user_end);
+    fails("kernel address", past_the_end, error::INVALID_ARGUMENT);
+    let in_kernel = map(f2, usize::MAX - 0xfff);
+    fails("the last page", in_kernel, error::INVALID_ARGUMENT);
     let write_only = vspace::map_frame(f2, VSPACE, va + 0x1000, rights::WRITE, 0);
     fails("write-only", write_only, error::INVALID_ARGUMENT);
 
@@ -75,10 +71,10 @@ pub fn mapping(info: &BootInfo) {
     let back = unsafe { mapped::<u64>(va + 0x3000).read_volatile() };
     assert_eq!(back, VALUE, "value didn't survive remapping");
 
-    identifying(parent, big, l0, f1, copy);
+    identifying(parent, big, table, f1, copy);
 
-    // A 2 MiB frame goes straight into the level-1 table.
-    let big_va = va + 0x20_0000;
+    // A 2 MiB frame needs no table of the last level.
+    let big_va = addresses(1);
     ok("map 2 MiB frame", map(big, big_va));
     // SAFETY: mapped read-write.
     unsafe { mapped::<u64>(big_va + 0x1f_fff8).write_volatile(7) };
@@ -103,7 +99,10 @@ pub fn mapping(info: &BootInfo) {
     let twice = vspace::assign_asid(root_task::slot::ASID_POOL, root);
     fails("assign twice", twice, error::INVALID_CAPABILITY);
 
-    for table in [new_l1, new_l0] {
+    // It has no tables yet: it needs one for each level.
+    for (table, what) in [(new_l1, "without tables"), (new_l0, "without the last one")] {
+        let frame = vspace::map_frame(f2, root, va, RW, 0);
+        fails(what, frame, error::FAILED_LOOKUP);
         let mapped = vspace::map_page_table(table, root, va);
         ok("map table in new space", mapped);
     }
@@ -113,7 +112,7 @@ pub fn mapping(info: &BootInfo) {
     // Unmapping a page table detaches what is mapped through it: the frame
     // mapped through it must be unmapped and can't be mapped again until a
     // table is back.
-    ok("unmap level-0 table", vspace::unmap_page_table(l0));
+    ok("unmap the table", vspace::unmap_page_table(table));
     ok("unmap frame", vspace::unmap_frame(f1));
     let no_table = vspace::map_frame(f1, VSPACE, va, RW, 0);
     fails("needs the table again", no_table, error::FAILED_LOOKUP);
@@ -135,9 +134,9 @@ pub fn mapping(info: &BootInfo) {
 /// Identifying capabilities without invoking them: the type, whether the
 /// capability is the only one to its object (copies, including the one a
 /// thread keeps of its IPC buffer, make it shared), whether it is mapped, and
-/// whether others were derived from it. `f1` and `l0` are mapped, `big`
+/// whether others were derived from it. `f1` and `table` are mapped, `big`
 /// isn't, and `copy` is a free slot.
-fn identifying(parent: usize, big: usize, l0: usize, f1: usize, copy: usize) {
+fn identifying(parent: usize, big: usize, table: usize, f1: usize, copy: usize) {
     let exclusive = identify::EXCLUSIVE;
     let is_mapped = identify::MAPPED;
     let has_children = identify::HAS_CHILDREN;
@@ -168,8 +167,8 @@ fn identifying(parent: usize, big: usize, l0: usize, f1: usize, copy: usize) {
         "the TCB holds a copy of the IPC buffer"
     );
 
-    let table = Ok((object::PAGE_TABLE, exclusive | is_mapped));
-    assert_eq!(identified(l0), table, "a mapped page table");
+    let mapped = Ok((object::PAGE_TABLE, exclusive | is_mapped));
+    assert_eq!(identified(table), mapped, "a mapped page table");
     let unmapped = Ok((object::FRAME_2M, exclusive));
     assert_eq!(identified(big), unmapped, "an unmapped 2 MiB frame");
 
@@ -186,7 +185,7 @@ fn identifying(parent: usize, big: usize, l0: usize, f1: usize, copy: usize) {
 
 /// Frames in the region `reuse` fills, and the address they are mapped at.
 const REUSED_FRAMES: usize = 16;
-const REUSED_VA: usize = 0x28_0000_0000;
+const REUSED_VA: usize = addresses(0);
 
 /// Make `count` frames from `region` into the slots from `frames` on, and
 /// map them one after another from `REUSED_VA`. Returns the words they
@@ -212,13 +211,13 @@ pub fn reuse(info: &BootInfo) {
     let base = info.empty.start + 32;
     let parent = untyped_at_least(info, 18);
     let region = base;
-    let tables = base + 1;
-    let frames = base + 3;
+    let table = base + 1;
+    let frames = base + 2;
 
     let carve = try_retype(parent, object::UNTYPED, 16, region, 1);
     ok("carve the region", carve);
-    make_many(parent, object::PAGE_TABLE, tables, 2);
-    map_tables(tables, REUSED_VA);
+    make(parent, object::PAGE_TABLE, table);
+    map_table(table, REUSED_VA);
 
     let words = mapped_frames(region, frames, REUSED_FRAMES / 2);
     words.fill(VALUE);

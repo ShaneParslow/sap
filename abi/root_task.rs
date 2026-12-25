@@ -3,7 +3,7 @@
 //! part is platform-specific: only the root task reads it, and turns it
 //! into capabilities for everything else.
 
-use crate::SlotRange;
+use crate::{AddressRange, SlotRange};
 
 /// Slots of the root task's CNode (the root of its capability space) that
 /// the kernel fills at boot, so the root task can name its own objects.
@@ -58,6 +58,10 @@ pub struct BootInfo {
     pub cheri: usize,
     /// Address of the root task's IPC buffer.
     pub ipc_buffer: usize,
+    /// Addresses in whole pages, with nothing mapped at them, for the root task to use.
+    pub addresses: AddressRange,
+    /// Every address a program may use is below this.
+    pub user_end: usize,
     /// log2 of the number of slots in the root task's CNode.
     pub cnode_radix: usize,
     /// Slots the root task may use.

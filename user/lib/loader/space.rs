@@ -81,17 +81,6 @@ impl Space<'_> {
     }
 }
 
-/// Add page tables to address space `space` until `va` has every level.
-pub fn add_tables(
-    parent: &Parent,
-    slots: &mut Slots,
-    space: usize,
-    va: usize,
-) -> Result<(), LoadError> {
-    while add_table(parent, slots, space, va)?.is_some() {}
-    Ok(())
-}
-
 /// Add a page table to address space `space` at the first level that has none for `va`:
 /// its slot, unless every level was there.
 fn add_table(

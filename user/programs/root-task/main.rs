@@ -36,6 +36,7 @@ use sap_process::{parent, startup_flags};
 use sap_rt::abi::root_task::{BootInfo, UntypedDesc, slot as root_slot};
 use sap_rt::abi::{fault, object, rights};
 use sap_rt::address::mapped;
+use sap_rt::addresses::Addresses;
 use sap_rt::cnode::SlotRef;
 use sap_rt::runtime::{self, Memory, Resources};
 use sap_rt::slots::slot;
@@ -54,22 +55,23 @@ static SUPERVISOR_BOOTSTRAP: &[u8] =
 static LOADER: &[u8] = include_bytes!(env!("LOADER_ELF"));
 static LOADER_BOOTSTRAP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/loader-bootstrap.bin"));
 
-/// Where the root task's heap grows.
-const HEAP: core::ops::Range<usize> = 0x08_0000_0000..0x08_4000_0000;
-/// Where the loader fills pages for the processes the root task starts.
-const SCRATCH: usize = 0x38_0000_0000;
-
 /// log2 of the untyped memory the memory manager is made from, and of the
 /// part of it the manager gets for its heap.
 const MEMORY_BITS: usize = 22;
 const MEMORY_SPARE_BITS: usize = 20;
 /// log2 of the memory the supervisor's process is made from.
-const SUPERVISOR_BITS: u8 = 20;
-/// What the loader's process takes at most besides its image and its bootstrap message,
-/// which has all programs' images; and what its account has at least besides the process,
-/// for its heap and threads.
-const LOADER_EXTRA: usize = 1 << 20;
-const LOADER_HEAP: u64 = 2 << 20;
+const SUPERVISOR_BITS: u8 = process_bits(SUPERVISOR, SUPERVISOR_BOOTSTRAP);
+/// The same for the loader's, which is mostly its bootstrap message's; and what its
+/// account has at least, for its heap too.
+const LOADER_BITS: u8 = process_bits(LOADER, LOADER_BOOTSTRAP);
+const LOADER_MEMORY: u64 = (1 << LOADER_BITS) + (2 << 20);
+
+/// log2 of the memory for a process with `image` and `bootstrap`: they, and half a MiB
+/// for its CNode, stack and page tables.
+const fn process_bits(image: &[u8], bootstrap: &[u8]) -> u8 {
+    let bytes = image.len() + bootstrap.len() + (512 << 10);
+    bytes.next_power_of_two().trailing_zeros() as u8
+}
 
 /// Badges on the capabilities the two programs report their end through,
 /// faults included.
@@ -94,9 +96,10 @@ fn sap_main(boot_info: usize, _: usize, _: usize) -> ! {
         cnode_radix: info.cnode_radix,
         slots: info.empty.start..info.empty.end,
         memory: Memory::Untyped(own),
-        vspace: root_slot::VSPACE,
-        heap: HEAP,
+        addresses: info.addresses.start..info.addresses.end,
     });
+    // For filling the pages of the processes it starts.
+    let scratch = Addresses::new(1).expect("root task: an address");
 
     let ends = new_object(own, object::ENDPOINT, 0);
     let parent = Parent {
@@ -105,7 +108,8 @@ fn sap_main(boot_info: usize, _: usize, _: usize) -> ! {
         asid_pool: root_slot::ASID_POOL,
         authority: root_slot::TCB,
         untyped: own,
-        scratch: SCRATCH,
+        scratch: scratch.start(),
+        user_end: info.user_end,
         timer_hz: info.timer_hz,
         flags: if info.cheri != 0 {
             startup_flags::CHERI
@@ -113,16 +117,6 @@ fn sap_main(boot_info: usize, _: usize, _: usize) -> ! {
             0
         },
     };
-
-    // For the scratch address, which all of them are filled at.
-    const TABLES: usize = 4;
-    let tables = slots::alloc_range(TABLES).expect("root task: slots for page tables");
-    let mut tables = Slots {
-        next: tables,
-        end: tables + TABLES,
-    };
-    let prepared = parent.prepare(&mut tables);
-    prepared.expect("root task: page tables");
 
     let ram: Vec<usize> = regions(info)
         .map(|(cap, _)| cap)
@@ -149,8 +143,7 @@ fn sap_main(boot_info: usize, _: usize, _: usize) -> ! {
     };
     // More threads, if programs come from sources that don't answer (`loader/pool.rs`).
     let usage = account::usage(account).expect("root task: the root account");
-    let reservation = LOADER_HEAP + (1 << loader_bits());
-    let made = account::child(account, reservation, usage.limit, slot(between.account));
+    let made = account::child(account, LOADER_MEMORY, usage.limit, slot(between.account));
     made.expect("root task: an account for the loader");
     start_supervisor(&parent, account, [status, machine], &between, ends);
     start_loader(&parent, &between);
@@ -290,17 +283,11 @@ fn start_supervisor(
     start("the supervisor", SUPERVISOR, &parent, launch, end);
 }
 
-/// log2 of the memory that the loader's process is made from.
-fn loader_bits() -> u8 {
-    let size = LOADER.len() + LOADER_BOOTSTRAP.len() + LOADER_EXTRA;
-    size.next_power_of_two().ilog2() as u8
-}
-
 /// Start the loader, made from memory of its account, with its share of `between`. Its
 /// parent is the supervisor.
 fn start_loader(parent: &Parent, between: &Between) {
     let memory = new_slot();
-    account::allocate(between.account, loader_bits(), slot(memory))
+    account::allocate(between.account, LOADER_BITS, slot(memory))
         .expect("root task: memory for the loader");
     let parent = Parent {
         untyped: memory,

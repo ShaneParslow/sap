@@ -7,62 +7,40 @@ use alloc::vec::Vec;
 use core::alloc::Layout;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use sap_process::process_slot;
-use sap_rt::abi::{attr, object, reg, rights};
-use sap_rt::{account, heap, notification, println, slots, sync, sys, tcb, untyped, vspace};
+use sap_rt::abi::{object, reg, rights};
+use sap_rt::addresses::Addresses;
+use sap_rt::{account, heap, mapping, notification, println, slots, sync, sys, tcb, untyped};
 
 /// How many slots `spawn` uses.
-pub const SPAWN_SLOTS: usize = 5;
+pub const SPAWN_SLOTS: usize = 3;
 
-/// Start a thread in this address space at `entry(args)`, with a 4 KiB
-/// stack and an IPC buffer in a fresh 1 GiB-aligned region at `va`. Uses
-/// `SPAWN_SLOTS` slots from `slots` and memory from `untyped`.
+/// Start a thread in this address space at `entry(args)`, with a 4 KiB stack and an IPC
+/// buffer. Uses `SPAWN_SLOTS` slots from `slots` and memory from `untyped`. Returns where
+/// the stack and the buffer are mapped, to be kept for as long as they are.
 pub fn spawn(
     untyped: usize,
     slots: usize,
-    va: usize,
     entry: extern "C" fn(usize, usize, usize) -> !,
     args: [usize; 3],
-) {
-    let thread = slots;
-    let tables = slots + 1;
-    let frames = slots + 3;
-    let buffer = va + 0x2000;
-    let me = process_slot::VSPACE;
+) -> Addresses {
+    let (thread, frames) = (slots, slots + 1);
     let rw = rights::READ | rights::WRITE;
+    let made = untyped::retype(untyped, object::TCB, 0, slot(thread), 1);
+    expect("spawn: tcb", made, Ok(()));
+    let made = untyped::retype(untyped, object::FRAME_4K, 0, slot(frames), 2);
+    expect("spawn: frames", made, Ok(()));
 
-    expect(
-        "spawn: tcb",
-        untyped::retype(untyped, object::TCB, 0, slot(thread), 1),
-        Ok(()),
-    );
-    expect(
-        "spawn: tables",
-        untyped::retype(untyped, object::PAGE_TABLE, 0, slot(tables), 2),
-        Ok(()),
-    );
-    expect(
-        "spawn: frames",
-        untyped::retype(untyped, object::FRAME_4K, 0, slot(frames), 2),
-        Ok(()),
-    );
-
-    expect("spawn: map", vspace::map_page_table(tables, me, va), Ok(()));
-    expect(
-        "spawn: map",
-        vspace::map_page_table(tables + 1, me, va),
-        Ok(()),
-    );
-    expect(
-        "spawn: stack",
-        vspace::map_frame(frames, me, va, rw, attr::EXECUTE_NEVER),
-        Ok(()),
-    );
+    // An address that nothing is mapped at is below each.
+    let place = Addresses::new(4).expect("spawn: addresses");
+    let (stack, stack_top, buffer) = (place.page(1), place.page(2), place.page(3));
+    expect("spawn: stack", mapping::map(frames, stack, rw), Ok(()));
     expect(
         "spawn: buffer",
-        vspace::map_frame(frames + 1, me, buffer, rw, attr::EXECUTE_NEVER),
+        mapping::map(frames + 1, buffer, rw),
         Ok(()),
     );
 
+    let me = process_slot::VSPACE;
     expect(
         "spawn: configure",
         tcb::configure(thread, process_slot::CNODE, me, Some((frames + 1, buffer))),
@@ -76,7 +54,7 @@ pub fn spawn(
 
     let mut regs = [0; reg::COUNT];
     regs[reg::PC] = (entry as *const ()).addr();
-    regs[reg::SP] = va + 0x1000;
+    regs[reg::SP] = stack_top;
     regs[reg::TP] = buffer;
     regs[reg::A0..reg::A0 + 3].copy_from_slice(&args);
     expect(
@@ -84,6 +62,7 @@ pub fn spawn(
         tcb::write_registers(thread, true, &regs),
         Ok(()),
     );
+    place
 }
 
 const HEAP_ROUNDS: usize = 40_000;
@@ -195,6 +174,7 @@ pub fn check_heap(info: &Env) {
         untyped::retype(parent, object::NOTIFICATION, 0, slot(done), 1),
         Ok(()),
     );
+    let mut stacks = Vec::new();
     for which in 0..2 {
         let badged = done + 1 + which;
         expect(
@@ -203,13 +183,8 @@ pub fn check_heap(info: &Env) {
             Ok(()),
         );
         let thread_slots = slots::alloc_range(SPAWN_SLOTS).expect("slots");
-        spawn(
-            parent,
-            thread_slots,
-            0x0c_0000_0000 + which * 0x4000_0000,
-            heap_worker,
-            [which, badged, thread_slots],
-        );
+        let args = [which, badged, thread_slots];
+        stacks.push(spawn(parent, thread_slots, heap_worker, args));
     }
     let mut finished = 0;
     while finished != 0b11 {
@@ -243,13 +218,8 @@ pub fn check_heap(info: &Env) {
     let held = HANDOFF.lock();
     let before = sync::sleeps();
     let thread_slots = slots::alloc_range(SPAWN_SLOTS).expect("slots");
-    spawn(
-        parent,
-        thread_slots,
-        0x0e_0000_0000,
-        handoff_worker,
-        [handoff_done, thread_slots, 0],
-    );
+    let args = [handoff_done, thread_slots, 0];
+    stacks.push(spawn(parent, thread_slots, handoff_worker, args));
     while sync::sleeps() == before {
         sys::yield_now();
     }
@@ -268,6 +238,10 @@ pub fn check_heap(info: &Env) {
         7,
         "the woken thread should have taken the lock"
     );
+    // The threads and all else goes, and only then the addresses.
+    expect("remove the threads", slot(parent).revoke(), Ok(()));
+    drop(stacks);
+
     println!(
         "heap grows, aligns, reuses memory and serves two threads ({} KiB mapped); a mutex \
          sleeps and wakes",

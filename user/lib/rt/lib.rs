@@ -1,11 +1,11 @@
 //! The runtime for sap user programs: the entry point, text output (to the
 //! log, or the kernel's debug console), the panic handler, a slot
 //! allocator, locks, and (with the `heap` feature, on by default) a heap
-//! for `alloc`; calls on memory accounts (`account`); mapping frames
-//! (`mapping`); channels to servers and clients (`channels`); timers (`timers`); being
-//! asked to finish (`parent`);
-//! threads, and queues between them (`threads`, `queue`); small kernel objects
-//! (`objects`). A program provides `sap_main`, and starts the runtime with
+//! for `alloc`; calls on memory accounts (`account`); addresses to map things at
+//! (`addresses`), and mapping frames (`mapping`); channels to servers and clients
+//! (`channels`); timers (`timers`); being asked to finish (`parent`); threads, and
+//! queues between them (`threads`, `queue`); small kernel objects (`objects`). A
+//! program provides `sap_main`, and starts the runtime with
 //! `runtime::start` before it uses slots, locks or the heap.
 //!
 //! The system-call wrappers are `sap-sys`, re-exported here. Rings and the
@@ -26,7 +26,10 @@
 extern crate alloc;
 
 pub mod account;
+#[cfg(feature = "heap")]
+pub mod addresses;
 mod arch;
+#[cfg(feature = "heap")]
 pub mod channels;
 #[cfg(feature = "heap")]
 pub mod heap;

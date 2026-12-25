@@ -25,9 +25,6 @@ use crate::entries::Entry;
 use crate::installed::Contents;
 use crate::read_message;
 
-/// Where the channel to the resolver is mapped.
-const CHANNEL: usize = 0x30_0000_0000;
-
 /// What is passed for a composition, by index.
 const PASSED_STATE: u32 = 0;
 const PASSED_TEMPORARY: u32 = 1;
@@ -88,7 +85,7 @@ impl Runner {
         Runner {
             supervisor,
             resolver,
-            room: Room::new(room, CHANNEL, 1).expect("launcher: room for a channel"),
+            room: Room::new(room, 1).expect("launcher: room for a channel"),
             window: Window {
                 space: process_slot::CNODE,
                 first: slots::alloc_range(COUNT).expect("launcher: slots"),
