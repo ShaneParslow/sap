@@ -33,7 +33,7 @@ const LONGEST: u64 = 50_000;
 /// What `on_channel` leaves on the disk.
 const CHANNEL_SEED: u64 = 100;
 
-/// A device manager that runs, with the drivers of disks and random devices: the
+/// A device manager that runs, with the drivers of all but serial ports: the
 /// capability to end it, and to call it.
 pub struct Manager {
     handle: usize,
@@ -52,6 +52,7 @@ impl Manager {
         root.set_log(3);
         root.set_virtio_block(&info.virtio_block_hash);
         root.set_virtio_random(&info.virtio_random_hash);
+        root.set_virtio_ethernet(&info.virtio_ethernet_hash);
 
         let bootstrap = message.get_segments_for_output()[0].to_vec();
         let component = Component {

@@ -133,6 +133,11 @@ pub mod power_capnp {
 }
 
 #[allow(clippy::all)]
+pub mod ethernet_capnp {
+    include!(concat!(env!("OUT_DIR"), "/system/ethernet_capnp.rs"));
+}
+
+#[allow(clippy::all)]
 pub mod random_capnp {
     include!(concat!(env!("OUT_DIR"), "/system/random_capnp.rs"));
 }

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Boot a kernel image under QEMU, on the machine sap is developed on: QEMU's
-# virt board with a disk and a random device. `cargo run` and tools/test-run.sh use this.
+# Boot a kernel image under QEMU, on the machine sap is developed on: QEMU's virt board
+# with a disk, a network card and a random device. `cargo run` and tools/test-run.sh use
+# this.
 #
 #   tools/qemu.sh [--cheri] <kernel image>
 #
@@ -42,12 +43,15 @@ if [ -n "${SAP_SERIAL:-}" ]; then
     -device virtio-serial-device -device virtserialport,chardev=serial)
 fi
 
+# The network is one that QEMU makes up, with itself as the router, 10.0.2.2.
+#
 # By default QEMU's virtio devices have only the interface from before the
 # standard (force-legacy), which sap's drivers don't use.
 exec "${qemu[@]}" -machine virt -nographic \
   -global virtio-mmio.force-legacy=false \
   -drive "if=none,id=disk,format=raw,file=$disk" \
   -device virtio-blk-device,drive=disk \
+  -netdev user,id=network -device virtio-net-device,netdev=network \
   -device virtio-rng-device \
   "${serial[@]}" \
   -kernel "$1"

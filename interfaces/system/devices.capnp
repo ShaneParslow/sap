@@ -9,6 +9,7 @@
 # can name one; tell of devices that come and go.
 
 using BlockDevice = import "block.capnp".BlockDevice;
+using EthernetDevice = import "ethernet.capnp".EthernetDevice;
 using Random = import "random.capnp".Random;
 using SerialPort = import "serial.capnp".SerialPort;
 
@@ -28,4 +29,9 @@ interface Devices {
   # (`random.capnp`).
   randomDevices @4 () -> (count :UInt32);
   randomDevice @5 (number :UInt32) -> (device :Random);
+
+  # The same for Ethernet devices. Programs that talk to others over the network ask the
+  # program `network` (`network.capnp`).
+  ethernetDevices @6 () -> (count :UInt32);
+  ethernetDevice @7 (number :UInt32) -> (device :EthernetDevice);
 }

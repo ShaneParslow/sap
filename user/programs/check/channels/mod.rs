@@ -24,7 +24,7 @@ pub use capnp::check_capnp;
 pub use clients::check_many_clients;
 pub use echo::{check_echo_service, check_word_echo};
 pub use hostile::{Random, check_hostile};
-pub use later::check_later;
+pub use later::{Place, check_later};
 pub use measure::{measure_calls, measure_transfer, microseconds, time};
 pub use messages::check_messages;
 pub use opened::{check_opened, wait_until_used, with_channel};

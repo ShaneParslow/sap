@@ -48,6 +48,8 @@ struct CheckBootstrap $Component.program("check")
   # The hashes of the driver of random devices, and of `random`.
   virtioRandomHash @15 :Data $Component.imageHash("virtio-random");
   randomHash @16 :Data $Component.imageHash("random");
+  # And of the driver of Ethernet devices.
+  virtioEthernetHash @17 :Data $Component.imageHash("virtio-ethernet");
 }
 
 enum Part {

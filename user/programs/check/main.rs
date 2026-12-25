@@ -27,6 +27,7 @@ mod channels;
 #[cfg(target_arch = "riscv64")]
 mod cheri;
 mod disk;
+mod ethernet;
 mod images;
 mod installed;
 mod launcher;
@@ -90,6 +91,7 @@ use channels::{
 use cheri::check_cheri;
 use components::check_capnp::{Part, check_bootstrap};
 use disk::check_disk;
+use ethernet::check_ethernet;
 use images::check_images;
 use launcher::check_launcher;
 use processes::{
@@ -132,6 +134,7 @@ struct Env {
     devices_hash: [u8; 32],
     virtio_block_hash: [u8; 32],
     virtio_random_hash: [u8; 32],
+    virtio_ethernet_hash: [u8; 32],
     random_hash: [u8; 32],
     resolver: usize,
     /// Whether user mode may use CHERI capabilities.
@@ -213,6 +216,7 @@ fn env(startup: &'static Startup) -> Result<Env, capnp::Error> {
         devices_hash: hash(imports.get_devices_hash()?),
         virtio_block_hash: hash(imports.get_virtio_block_hash()?),
         virtio_random_hash: hash(imports.get_virtio_random_hash()?),
+        virtio_ethernet_hash: hash(imports.get_virtio_ethernet_hash()?),
         random_hash: hash(imports.get_random_hash()?),
         resolver: import(imports.get_resolver()),
         #[cfg(target_arch = "riscv64")]
@@ -305,6 +309,7 @@ fn check_services(mut env: Env) {
     check_launcher(&env);
     check_disk(&env);
     check_random(&env);
+    check_ethernet(&env);
     check_saved(&env);
     check_accounts(&env);
     check_attacks(&env);

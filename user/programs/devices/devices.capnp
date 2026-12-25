@@ -29,4 +29,6 @@ struct DevicesBootstrap $Component.program("devices")
   virtioSerial @5 :Data $Component.imageHash("virtio-serial");
   # And of virtio entropy devices.
   virtioRandom @6 :Data $Component.imageHash("virtio-random");
+  # And of virtio network devices.
+  virtioEthernet @7 :Data $Component.imageHash("virtio-ethernet");
 }

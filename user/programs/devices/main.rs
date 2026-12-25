@@ -44,6 +44,13 @@ mod components {
         ));
     }
     #[allow(clippy::all, dead_code)]
+    pub mod virtio_ethernet_capnp {
+        include!(concat!(
+            env!("OUT_DIR"),
+            "/virtio-ethernet/virtio_ethernet_capnp.rs"
+        ));
+    }
+    #[allow(clippy::all, dead_code)]
     pub mod virtio_random_capnp {
         include!(concat!(
             env!("OUT_DIR"),
@@ -92,11 +99,13 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     print::set_log(import(bootstrap.get_log()));
 
     let block = bootstrap.get_virtio_block();
+    let ethernet = bootstrap.get_virtio_ethernet();
     let serial = bootstrap.get_virtio_serial();
     let random = bootstrap.get_virtio_random();
     // Whoever starts this may leave some out, and those devices are left alone.
     let drivers = [
         driver::block(block.expect("devices: a driver's hash")),
+        driver::ethernet(ethernet.expect("devices: a driver's hash")),
         driver::serial(serial.expect("devices: a driver's hash")),
         driver::random(random.expect("devices: a driver's hash")),
     ];
@@ -136,6 +145,7 @@ fn new_reply() -> usize {
 #[derive(Default)]
 struct Service {
     disks: Vec<usize>,
+    ethernet_devices: Vec<usize>,
     serial_ports: Vec<usize>,
     random_devices: Vec<usize>,
 }
@@ -157,6 +167,7 @@ impl Service {
             let driver = driver.expect("devices: only kinds with a driver are looked for");
             let devices = match place.kind {
                 device::BLOCK => &mut service.disks,
+                device::NETWORK => &mut service.ethernet_devices,
                 device::ENTROPY => &mut service.random_devices,
                 _ => &mut service.serial_ports,
             };
@@ -166,8 +177,9 @@ impl Service {
             }
         }
         println!(
-            "{} disks, {} serial ports, {} random devices",
+            "{} disks, {} Ethernet devices, {} serial ports, {} random devices",
             service.disks.len(),
+            service.ethernet_devices.len(),
             service.serial_ports.len(),
             service.random_devices.len()
         );
@@ -241,6 +253,29 @@ impl devices::Server for Service {
         gives: &mut Gives,
     ) -> Result<(), Exception> {
         let device = numbered(&self.random_devices, params.get_number())?;
+        results.give_device(gives, device);
+        Ok(())
+    }
+
+    fn ethernet_devices(
+        &mut self,
+        _: &Request,
+        _: methods::ethernet_devices_params::Reader,
+        mut results: methods::ethernet_devices_results::Builder,
+        _: &mut Gives,
+    ) -> Result<(), Exception> {
+        results.set_count(self.ethernet_devices.len() as u32);
+        Ok(())
+    }
+
+    fn ethernet_device(
+        &mut self,
+        _: &Request,
+        params: methods::ethernet_device_params::Reader,
+        mut results: methods::ethernet_device_results::Builder,
+        gives: &mut Gives,
+    ) -> Result<(), Exception> {
+        let device = numbered(&self.ethernet_devices, params.get_number())?;
         results.give_device(gives, device);
         Ok(())
     }

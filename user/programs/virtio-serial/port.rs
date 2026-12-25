@@ -182,9 +182,9 @@ impl Port {
             registers,
             interrupt: parts.interrupt,
             notification: parts.notification,
-            events: (events, Offers::new(events.queue())),
+            events: (events, Offers::of_room(events.queue())),
             requests: (requests, requests.queue()),
-            input: (input, Offers::new(input.queue())),
+            input: (input, Offers::of_room(input.queue())),
             output: (output, output.queue()),
             arrived: 0..0,
         };

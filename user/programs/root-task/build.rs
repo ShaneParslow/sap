@@ -12,7 +12,7 @@ include!("../../build_program.rs");
 
 /// The programs that can be started, by crate name under
 /// user/programs/.
-const PROGRAMS: [&str; 17] = [
+const PROGRAMS: [&str; 18] = [
     "bridge",
     "check",
     "composer",
@@ -28,6 +28,7 @@ const PROGRAMS: [&str; 17] = [
     "store",
     "tally",
     "virtio-block",
+    "virtio-ethernet",
     "virtio-random",
     "virtio-serial",
 ];

@@ -100,7 +100,7 @@ impl Source {
         Ok(Source {
             registers,
             interrupts,
-            offers: Offers::new(queue),
+            offers: Offers::of_room(queue),
             buffer: mapped(queue_at + BUFFER),
             buffer_address: (queue_address + BUFFER) as u64,
         })

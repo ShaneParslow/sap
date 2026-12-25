@@ -14,7 +14,7 @@ use sap_interfaces::component_capnp::limits;
 use sap_interfaces::native_capnp;
 use sap_interfaces::rpc::supervisor;
 use sap_interfaces::supervisor_capnp::{OnEnd, component};
-use sap_interfaces::{block_capnp, log_capnp, random_capnp, serial_capnp};
+use sap_interfaces::{block_capnp, ethernet_capnp, log_capnp, random_capnp, serial_capnp};
 use sap_process::process_slot;
 use sap_ring::as_bytes_mut;
 use sap_rpc::{Object, Window};
@@ -24,6 +24,7 @@ use sap_rt::slots::{self, slot};
 use sap_virtio::device;
 
 use crate::components::virtio_block_capnp::virtio_block_bootstrap;
+use crate::components::virtio_ethernet_capnp::virtio_ethernet_bootstrap;
 use crate::components::virtio_random_capnp::virtio_random_bootstrap;
 use crate::components::virtio_serial_capnp::virtio_serial_bootstrap;
 use crate::machine::{self, DmaMemory, Machine, PAGE};
@@ -62,6 +63,19 @@ pub fn block(image_hash: &[u8]) -> Driver<'_> {
     }
 }
 
+/// The driver of virtio network devices, whose image has `image_hash`.
+pub fn ethernet(image_hash: &[u8]) -> Driver<'_> {
+    Driver {
+        kind: device::NETWORK,
+        name: "ethernet",
+        image_hash,
+        pages: 7,
+        interface: ethernet_capnp::ethernet_device::TYPE_ID,
+        takes_channels: true,
+        bootstrap: ethernet_bootstrap,
+    }
+}
+
 /// The driver of virtio serial ports, whose image has `image_hash`.
 pub fn serial(image_hash: &[u8]) -> Driver<'_> {
     Driver {
@@ -97,6 +111,23 @@ fn block_bootstrap(registers_offset: u32) -> Vec<u8> {
         root.set_queue(3);
         root.set_buffer(4);
         root.set_log(5);
+    })
+}
+
+fn ethernet_bootstrap(registers_offset: u32) -> Vec<u8> {
+    message::<virtio_ethernet_bootstrap::Owned>(|mut root| {
+        root.set_endpoint(0);
+        root.set_registers(1);
+        root.set_registers_offset(registers_offset);
+        root.set_interrupt(2);
+        root.set_queues(3);
+        root.set_received0(4);
+        root.set_received1(5);
+        root.set_received2(6);
+        root.set_received3(7);
+        root.set_sent0(8);
+        root.set_sent1(9);
+        root.set_log(10);
     })
 }
 

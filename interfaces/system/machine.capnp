@@ -22,7 +22,7 @@ const interruptControl :UInt32 = 1;
 # log2 of its size. It never goes back to the memory manager, since a device
 # whose driver is gone may still write to it.
 const dmaMemory :UInt32 = 2;
-const dmaMemoryBits :UInt8 = 16;
+const dmaMemoryBits :UInt8 = 18;
 
 # The firmware's description of the machine, a flattened device tree: the
 # read-only frames that hold it, in consecutive slots from this one, up to the

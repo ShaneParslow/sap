@@ -58,8 +58,8 @@ pub fn check_later(info: &Env) {
     );
 }
 
-/// A place for a channel, and the memory for calls on it.
-struct Place {
+/// A place for a channel, and the memory for calls on it, as many open at once as may be.
+pub struct Place {
     first: usize,
     room: Room,
     buffer: Vec<u64>,
@@ -68,7 +68,7 @@ struct Place {
 }
 
 impl Place {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let first = slots::alloc_range(Room::slots(1)).expect("slots");
         Place {
             first,
@@ -80,7 +80,7 @@ impl Place {
     }
 
     /// A channel to `server`, its object on that, and memory for a call.
-    fn connect(&mut self, server: usize) -> (Connection<'_>, Import, &mut [u64]) {
+    pub fn connect(&mut self, server: usize) -> (Connection<'_>, Import, &mut [u64]) {
         let opened = self.room.open(0, server, &mut self.buffer);
         let stash = Stash {
             words: &mut self.stash,
@@ -92,7 +92,7 @@ impl Place {
     }
 
     /// Give the slots back.
-    fn end(self) {
+    pub fn end(self) {
         drop(self.room);
         slots::free_range(self.first, Room::slots(1));
     }

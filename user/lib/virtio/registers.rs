@@ -50,6 +50,8 @@ mod status {
 
 /// The kinds of device used here (the specification, 5).
 pub mod device {
+    /// Network cards.
+    pub const NETWORK: u32 = 1;
     pub const BLOCK: u32 = 2;
     /// Serial ports, and consoles.
     pub const CONSOLE: u32 = 3;

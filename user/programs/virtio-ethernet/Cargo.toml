@@ -1,0 +1,22 @@
+[package]
+name = "virtio-ethernet"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "virtio-ethernet"
+path = "main.rs"
+test = false
+bench = false
+
+[dependencies]
+capnp = { version = "0.27.2", default-features = false }
+sap-channel = { path = "../../lib/channel" }
+sap-interfaces = { path = "../../lib/interfaces" }
+sap-process = { path = "../../lib/process" }
+sap-rpc = { path = "../../lib/rpc" }
+sap-rt = { path = "../../lib/rt" }
+sap-virtio = { path = "../../lib/virtio" }
+
+[build-dependencies]
+sap-bindings = { path = "../../../tools/bindings" }
