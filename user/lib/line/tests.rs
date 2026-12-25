@@ -1,6 +1,6 @@
 //! Frames on lines that lose and change bytes, and connections that end anyhow.
 
-use super::{Decoder, Error, Frame, MAX_PAYLOAD, Session, checksum, stuff, unstuff};
+use super::{Decoder, Error, Frame, MAX_PAYLOAD, Session, begin, checksum, stuff, unstuff};
 
 /// Bytes of all kinds, with zeros in different places.
 fn samples() -> Vec<Vec<u8>> {
@@ -108,4 +108,19 @@ fn losses() {
     }
     let result = received(&mut Session::open(3), Decoder::new().take(&second));
     assert_eq!(result, Err(Error::Lost));
+}
+
+/// An end that starts again ends the connections that there were, but not one that it has
+/// yet to hear of.
+#[test]
+fn starting_again() {
+    let mut here = Session::open(7);
+    let begun = || Decoder::new().take(&begin()).remove(0);
+    assert!(!here.has(&begun()), "nothing has arrived on this one");
+    assert!(Session::accept(&begun()).is_none(), "it opens nothing");
+    assert_eq!(Session::refuse(&begun()), [], "nor is it answered");
+
+    let answer = Decoder::new().take(&Session::open(7).send(b"yes"));
+    assert_eq!(received(&mut here, answer), Ok(b"yes".to_vec()));
+    assert_eq!(received(&mut here, vec![begun()]), Err(Error::Ended));
 }

@@ -6,7 +6,9 @@
 //! that opens it chooses at random, its place among the frames sent that way on the
 //! connection, a checksum, and a piece of what the connection carries. A frame without
 //! any says goodbye, which the other end answers with its own: only then has all that was
-//! sent before arrived for certain. On the line there is a zero before and after each
+//! sent before arrived for certain. The end that others connect to says goodbye to `ALL`
+//! when it starts (`begin`): the line doesn't tell them that the one they knew is gone, as
+//! after a restart of the machine. On the line there is a zero before and after each
 //! frame and none in it (`stuff`), so that a reader that starts anywhere is right again
 //! at the next frame.
 //!
@@ -32,6 +34,9 @@ use alloc::vec::Vec;
 
 /// The most bytes of a connection's in one frame.
 pub const MAX_PAYLOAD: usize = 4096;
+
+/// Instead of a connection's number: all that there were before.
+const ALL: u64 = 0;
 
 /// What a frame has before its payload: its connection, its place, and the checksum of
 /// all but itself, each in little-endian order.
@@ -170,6 +175,14 @@ impl Decoder {
     }
 }
 
+/// What the end that others connect to sends when it starts: it knows of no connection, so
+/// those that there were are over.
+pub fn begin() -> Vec<u8> {
+    let mut out = Vec::new();
+    encode(ALL, 0, &[], &mut out);
+    out
+}
+
 /// Why a connection can't go on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -190,7 +203,7 @@ pub struct Session {
 
 impl Session {
     /// The end that opens a connection, with a number that no other on the line has had:
-    /// chosen at random.
+    /// chosen at random, and not 0.
     pub fn open(connection: u64) -> Self {
         Session {
             connection,
@@ -202,7 +215,7 @@ impl Session {
     /// The other end of the connection that `frame` opens, if it opens one: the frame is
     /// to be given to `receive` then.
     pub fn accept(frame: &Frame) -> Option<Self> {
-        let opens = frame.place == 0 && !frame.payload.is_empty();
+        let opens = frame.connection != ALL && frame.place == 0 && !frame.payload.is_empty();
         opens.then(|| Session::open(frame.connection))
     }
 
@@ -220,13 +233,18 @@ impl Session {
         self.connection
     }
 
-    /// Whether `frame` is of this connection.
+    /// Whether `frame` is of this connection, or of all that there were and this is one.
+    /// While nothing has arrived on it, it isn't: the other end may only be starting, and
+    /// find what opens this one next.
     pub fn has(&self, frame: &Frame) -> bool {
-        frame.connection == self.connection
+        frame.connection == self.connection || (frame.connection == ALL && self.received > 0)
     }
 
     /// The bytes that `frame` brings, the next of this connection.
     pub fn receive(&mut self, frame: Frame) -> Result<Vec<u8>, Error> {
+        if frame.connection == ALL {
+            return Err(Error::Ended);
+        }
         if frame.place != self.received {
             return Err(Error::Lost);
         }

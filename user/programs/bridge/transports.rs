@@ -67,14 +67,15 @@ enum Transport {
 }
 
 impl<'b> Transports<'b> {
-    /// Those by the serial port `port` and by `sockets`, as far as there are these.
+    /// Those by the serial port `port` and by `sockets`, as far as there are these. Whoever
+    /// was connected by the port before is told that this is over.
     pub fn new(
         identity: Identity,
         port: Option<Port<'b>>,
         sockets: Option<Sockets<'b>>,
         second: u64,
     ) -> Self {
-        Transports {
+        let mut transports = Transports {
             identity,
             port,
             decoder: Decoder::new(),
@@ -84,7 +85,9 @@ impl<'b> Transports<'b> {
             connections: BTreeMap::new(),
             last: 0,
             second,
-        }
+        };
+        transports.write(&sap_line::begin());
+        transports
     }
 
     /// Whether there is nothing to do here before the thread sleeps.
