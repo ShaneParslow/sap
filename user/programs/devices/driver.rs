@@ -84,7 +84,7 @@ pub fn serial(image_hash: &[u8]) -> Driver<'_> {
         image_hash,
         pages: 4,
         interface: serial_capnp::serial_port::TYPE_ID,
-        takes_channels: false,
+        takes_channels: true,
         bootstrap: serial_bootstrap,
     }
 }

@@ -121,7 +121,7 @@ impl Card {
             unsafe { Queue::new(queues + at, queues_address + at) }
         };
         let receive = Offers::of_room(queue(0));
-        let send = Offers::of_content(queue(Queue::REST));
+        let send = Offers::of_content(queue(Queue::REST)).without_interrupts();
         registers.start_queue(RECEIVE, receive.queue())?;
         registers.start_queue(SEND, send.queue())?;
 

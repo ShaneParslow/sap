@@ -9,20 +9,14 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use sap_interfaces::rpc::serial_port;
 use sap_line::{Decoder, Frame, Session};
-use sap_rpc::{CALL_WORDS, Object};
-use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::println;
 use sap_rt::sys::time;
 use sap_secure::{PublicKey, Secure};
 
 use crate::identity::Identity;
+use crate::port::Port;
 use crate::sockets::{self, Sockets};
-
-/// The most bytes sent by one call on the port: what a kernel message has room for,
-/// besides the call's own words, and the params' two.
-const MAX_WRITE: usize = (MAX_MESSAGE_LENGTH - CALL_WORDS - 2) * size_of::<u64>();
 
 /// How long somebody may take to show who they are, in seconds, and how many may be about to
 /// at once: the first of more is cut off.
@@ -43,7 +37,7 @@ pub enum Heard {
 pub struct Transports<'b> {
     identity: Identity,
     /// The serial port, if the machine has one, and the frames that come from it.
-    port: Option<serial_port::Client<Object>>,
+    port: Option<Port<'b>>,
     decoder: Decoder,
     /// The connection that has the line.
     on_line: Option<u64>,
@@ -76,13 +70,13 @@ impl<'b> Transports<'b> {
     /// Those by the serial port `port` and by `sockets`, as far as there are these.
     pub fn new(
         identity: Identity,
-        port: Option<usize>,
+        port: Option<Port<'b>>,
         sockets: Option<Sockets<'b>>,
         second: u64,
     ) -> Self {
         Transports {
             identity,
-            port: port.map(|port| serial_port::Client(Object::new(port))),
+            port,
             decoder: Decoder::new(),
             on_line: None,
             told: None,
@@ -95,19 +89,37 @@ impl<'b> Transports<'b> {
 
     /// Whether there is nothing to do here before the thread sleeps.
     pub fn sleeps(&mut self) -> bool {
-        self.sockets.as_mut().is_none_or(Sockets::sleeps)
+        // Both have to be asked, as each prepares to be woken.
+        let port_sleeps = self.port.as_mut().is_none_or(Port::sleeps);
+        let sockets_sleep = self.sockets.as_mut().is_none_or(Sockets::sleeps);
+        port_sleeps && sockets_sleep
     }
 
     pub fn woke(&mut self, signals: u64) {
+        if let Some(port) = &mut self.port {
+            port.woke(signals);
+        }
         if let Some(sockets) = &mut self.sockets {
             sockets.woke(signals);
         }
     }
 
-    /// Take `bytes`, the next that came from the serial port: what is heard with them.
-    pub fn take_from_line(&mut self, bytes: &[u8]) -> Vec<Heard> {
+    /// Take what came from the serial port. The next is asked for by `go_on`.
+    ///
+    /// Panics if the port's driver is gone, so that this program is started again, and finds
+    /// the next one.
+    pub fn take_from_line(&mut self) -> Vec<Heard> {
         let mut heard = Vec::new();
-        for frame in self.decoder.take(bytes) {
+        let Some(port) = &mut self.port else {
+            return heard;
+        };
+        let bytes = port.take().expect("bridge: the serial port");
+        if port.has_lost()
+            && let Some(last) = self.on_line
+        {
+            self.cut_off(last, &mut heard);
+        }
+        for frame in self.decoder.take(&bytes) {
             self.take_frame(frame, &mut heard);
         }
         heard
@@ -136,8 +148,11 @@ impl<'b> Transports<'b> {
         heard
     }
 
-    /// Ask for what comes next by TCP, and have sent what there is to send.
+    /// Ask for what comes next, and have sent what there is to send.
     pub fn go_on(&mut self) {
+        if let Some(port) = &mut self.port {
+            port.go_on().expect("bridge: the serial port");
+        }
         if let Some(sockets) = &mut self.sockets {
             sockets.go_on().expect("bridge: the network");
         }
@@ -343,21 +358,10 @@ impl<'b> Transports<'b> {
         }
     }
 
-    /// Write `bytes` to the serial port. If its driver fails, the other end finds something
-    /// missing.
-    /// TODO: from a thread of its own, or on a channel, as another end that doesn't read what
-    /// it is sent keeps sap's callers waiting for as long.
+    /// Write `bytes`, whole frames, to the serial port.
     fn write(&mut self, bytes: &[u8]) {
-        let Some(port) = &mut self.port else {
-            return;
-        };
-        for piece in bytes.chunks(MAX_WRITE) {
-            let mut words = [0; MAX_MESSAGE_LENGTH];
-            let written = port.write(&mut words, |mut params, _| params.set_data(piece));
-            if let Err(error) = written {
-                println!("write to the port: {error:?}");
-                return;
-            }
+        if let Some(port) = &mut self.port {
+            port.send(bytes);
         }
     }
 }

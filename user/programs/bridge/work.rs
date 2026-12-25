@@ -3,10 +3,9 @@
 //! The main one has all that is remembered of the other machine, and never waits for
 //! anything but the next event (`bridge`). The calls on sap's objects are for others,
 //! which may wait: one has the channel to the first object's server (`on_channel`), and as
-//! many as are needed call through the kernel (`by_kernel`). One more reads from the port.
+//! many as are needed call through the kernel (`by_kernel`).
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 
 use sap_remote::CallId;
 use sap_rpc::{Exception, Import, Method};
@@ -16,8 +15,6 @@ use crate::held::{Held, Incoming, Outgoing, Struct};
 
 /// For the main thread.
 pub enum Event {
-    /// These bytes came from the port. The next are read once these are dealt with.
-    Received(Vec<u8>),
     /// A call has been made.
     Done(Done),
     /// An object with this number, on that channel, isn't in use any more.

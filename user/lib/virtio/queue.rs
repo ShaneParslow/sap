@@ -219,17 +219,22 @@ impl Offers {
         }
     }
 
-    /// Buffers for the device to read, none yet, in `queue`, which is new. It doesn't
-    /// interrupt when it is done with one: the driver looks when it needs one.
+    /// Buffers for the device to read, none yet, in `queue`, which is new.
     pub fn of_content(queue: Queue) -> Self {
-        let shared = queue.shared.as_ptr();
-        // SAFETY: in the queue's memory (`Queue::new`). The device has yet to hear of it.
-        unsafe { ptr::write_volatile(&raw mut (*shared).available.flags, NO_INTERRUPT) };
         Offers {
             queue,
             device_writes: false,
             taken: 0,
         }
+    }
+
+    /// The same, whose device doesn't interrupt when it is done with one: the driver looks
+    /// when it needs one. For a queue that the device has yet to hear of.
+    pub fn without_interrupts(self) -> Self {
+        let shared = self.queue.shared.as_ptr();
+        // SAFETY: in the queue's memory (`Queue::new`).
+        unsafe { ptr::write_volatile(&raw mut (*shared).available.flags, NO_INTERRUPT) };
+        self
     }
 
     /// The queue, to give the device.

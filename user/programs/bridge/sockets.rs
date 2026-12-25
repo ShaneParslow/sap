@@ -23,7 +23,7 @@ const MAX_WRITE: usize = (MAX_ANSWER - CALL_WORDS - 1) * size_of::<u64>();
 
 /// The most bytes that may wait for the other end to take them. One that has more coming
 /// asks and doesn't read the answers, and is cut off.
-const MAX_UNSENT: usize = 1 << 20;
+pub const MAX_UNSENT: usize = 1 << 20;
 
 /// How many connections there may be at once. Each is an object on the channel, as are the
 /// network, the listener and the next to be accepted.
@@ -303,7 +303,7 @@ impl Socket {
 }
 
 /// None if the server had no room for a call, which is made again when it has.
-fn unless_full<Q>(asked: Result<Q, Error>) -> Result<Option<Q>, Error> {
+pub fn unless_full<Q>(asked: Result<Q, Error>) -> Result<Option<Q>, Error> {
     match asked {
         Ok(question) => Ok(Some(question)),
         Err(Error::NoRoom) => Ok(None),

@@ -2,8 +2,8 @@
 //! it gets as arguments, as a `SerialPort` (`interfaces/system/serial.capnp`). `port`
 //! talks to the device; this file is the server around it.
 //!
-//! A read that finds nothing is answered later, when the device interrupts. A write is
-//! done before anything else is. When the device breaks, so does this program: its
+//! Nothing here waits for the device: a read is answered once there are bytes, and a write
+//! once the device has taken them all. When the device breaks, so does this program: its
 //! supervisor starts it again, which resets the device.
 
 #![no_std]
@@ -28,27 +28,31 @@ mod components {
     }
 }
 
+use alloc::vec;
+use alloc::vec::Vec;
+
 use capnp::message::{Reader, ReaderOptions, SegmentArray};
 use components::virtio_serial_capnp::virtio_serial_bootstrap;
-use sap_interfaces::methods as ordinals;
+use sap_interfaces::methods::serial_port as ordinals;
 use sap_interfaces::rpc::serial_port;
 use sap_interfaces::serial_capnp::serial_port as methods;
 use sap_process::process_slot;
 use sap_rpc::{
-    Answer, Answered, Exception, Gives, Listener, NoChannels, Postponed, RETURN_WORDS, Request,
-    Serve, Window,
+    Answer, Answered, Answers, Exception, Listener, MAX_CAPABILITIES, Request, Serve, Waiting,
+    Window,
 };
-use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::object;
+use sap_rt::channels::{Acceptor, MAX_ANSWER};
+use sap_rt::objects::Pool;
+use sap_rt::queue::server_signal;
 use sap_rt::runtime::{self, Resources};
-use sap_rt::slots::{self, slot};
-use sap_rt::{account, print, println, startup, tcb, untyped};
+use sap_rt::{print, println, slots, startup};
 
 use port::{Parts, Port};
 
-/// The most bytes that one read returns: what an answer by the kernel has room for,
-/// besides its own words, and the results' two.
-const LONGEST: usize = (MAX_MESSAGE_LENGTH - RETURN_WORDS - 2) * size_of::<u64>();
+/// How many objects a client may use on its channel: the port, and it may bring that more
+/// than once.
+const OBJECTS: usize = 2;
 
 #[unsafe(no_mangle)]
 fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
@@ -64,12 +68,17 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let import = |index| startup::import(startup, index).expect("virtio-serial: no such import");
     print::set_log(import(bootstrap.get_log()));
 
-    let objects = Objects::new();
+    // The device's interrupts signal the notification that clients' channels do.
+    let mut channels = Acceptor::new(OBJECTS);
+    let own = channels.notification();
+    let own = own.expect("virtio-serial: its notification");
+    let signal = server_signal(own.number()).expect("virtio-serial: a signal for interrupts");
+
     let port = Port::start(Parts {
         registers: import(bootstrap.get_registers()),
         registers_offset: bootstrap.get_registers_offset() as usize,
         interrupt: import(bootstrap.get_interrupt()),
-        notification: objects.notification,
+        signal,
         events: import(bootstrap.get_events()),
         requests: import(bootstrap.get_requests()),
         input: import(bootstrap.get_input()),
@@ -78,142 +87,168 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let port = port.expect("virtio-serial: start the device");
     println!("a serial port");
 
-    let listener = Listener {
-        endpoint: import(bootstrap.get_endpoint()),
-        reply: objects.replies[0],
-        space: process_slot::CNODE,
-        // It has no objects to give, and no call on it brings capabilities.
-        outgoing: 0,
-        window: Window::NONE,
-    };
     let mut service = Service {
         port,
         reader: None,
-        reply: objects.replies[1],
+        writer: None,
+        replies: Pool::new(object::REPLY),
     };
-    let mut answer = [0; MAX_MESSAGE_LENGTH];
-    let error = listener.run_with(&mut NoChannels, &mut answer, &mut service);
+    let window = slots::alloc_range(MAX_CAPABILITIES).expect("virtio-serial: slots");
+    let listener = Listener {
+        endpoint: import(bootstrap.get_endpoint()),
+        reply: service.next_reply(),
+        space: process_slot::CNODE,
+        // It has no objects to give.
+        outgoing: 0,
+        window: Window {
+            space: process_slot::CNODE,
+            first: window,
+            count: MAX_CAPABILITIES,
+        },
+    };
+    let mut answer = vec![0; MAX_ANSWER];
+    let error = listener.run_with(&mut channels, &mut answer, &mut service);
     panic!("virtio-serial: receive: {error:?}");
-}
-
-/// What the driver has of the kernel's, from a page of its account.
-struct Objects {
-    /// Bound to the program's thread, for the device's interrupts.
-    notification: usize,
-    /// One for the call that waits, and one for the others.
-    replies: [usize; 2],
-}
-
-impl Objects {
-    fn new() -> Self {
-        let page = slots::alloc().expect("virtio-serial: a slot");
-        account::allocate(process_slot::ACCOUNT, 12, slot(page))
-            .expect("virtio-serial: a page of its account");
-        let new = |kind| {
-            let made = slots::alloc().expect("virtio-serial: a slot");
-            untyped::retype(page, kind, 0, slot(made), 1).expect("virtio-serial: an object");
-            made
-        };
-
-        let notification = new(object::NOTIFICATION);
-        tcb::bind_notification(process_slot::TCB, notification)
-            .expect("virtio-serial: bind its notification");
-        Objects {
-            notification,
-            replies: [new(object::REPLY), new(object::REPLY)],
-        }
-    }
 }
 
 /// The port, as every client has it.
 struct Service {
     port: Port,
-    /// The read that waits for something to arrive.
-    reader: Option<Postponed>,
-    /// The reply object that isn't in use, if there is no such read.
-    reply: usize,
+    /// The read that waits for something to arrive, and the write under way.
+    reader: Option<Waiting>,
+    writer: Option<Writer>,
+    replies: Pool,
+}
+
+/// A write under way.
+struct Writer {
+    waiting: Waiting,
+    bytes: Vec<u8>,
+    /// How many of them the device was given.
+    given: usize,
 }
 
 impl Service {
-    /// Answer the read that waits, if there is something for it now.
-    fn answer_reader(&mut self) {
-        if self.port.available() == 0 {
-            return;
+    /// Have `request` answered once it is done, if nothing else of its kind is under way.
+    fn begin(&mut self, request: &Request<'_>) -> Result<(), Exception> {
+        let busy = || Exception::failed("another call waits for that already");
+        if request.method.interface != serial_port::INTERFACE {
+            return Err(Exception::unimplemented());
         }
-        let Some(reader) = self.reader.take() else {
-            return;
-        };
-        let mut words = [0; MAX_MESSAGE_LENGTH];
-        self.reply = reader.results::<methods::read_results::Owned>(&mut words, |results| {
-            read_into(&mut self.port, results);
-            Ok(())
-        });
+        match usize::from(request.method.ordinal) {
+            ordinals::READ if self.reader.is_some() => Err(busy()),
+            ordinals::READ => {
+                self.reader = Some(request.wait());
+                Ok(())
+            }
+            ordinals::WRITE if self.writer.is_some() => Err(busy()),
+            ordinals::WRITE => {
+                let params = request.params::<methods::write_params::Owned>()?;
+                self.writer = Some(Writer {
+                    waiting: request.wait(),
+                    bytes: params.get_data()?.into(),
+                    given: 0,
+                });
+                self.write_on();
+                Ok(())
+            }
+            _ => Err(Exception::unimplemented()),
+        }
     }
-}
 
-/// Put the next bytes of `port` into `results`.
-fn read_into(port: &mut Port, results: methods::read_results::Builder) {
-    let length = port.available().min(LONGEST);
-    port.read(results.init_data(length as u32));
+    /// Give the device what comes next of the write under way, if it takes more.
+    fn write_on(&mut self) {
+        if let Some(writer) = &mut self.writer {
+            writer.given += self.port.write(&writer.bytes[writer.given..]);
+        }
+    }
+
+    fn is_read(&self) -> bool {
+        self.reader.is_some() && self.port.available() > 0
+    }
+
+    fn is_written(&self) -> bool {
+        let is_given = |writer: &Writer| writer.given == writer.bytes.len();
+        self.writer.as_ref().is_some_and(is_given) && self.port.is_written()
+    }
+
+    /// Answer the call `waiting` with what `write` makes of it. It comes back if there is no
+    /// room for the answer now.
+    fn give(
+        replies: &mut Pool,
+        answers: &mut Answers<'_, '_, '_>,
+        waiting: Waiting,
+        write: impl FnOnce(Answer<'_>) -> Answered,
+    ) -> Option<Waiting> {
+        match answers.give(waiting, write) {
+            Ok(reply) => {
+                if let Some(reply) = reply {
+                    replies.give_back(reply);
+                }
+                None
+            }
+            Err(waiting) => Some(waiting),
+        }
+    }
 }
 
 impl Serve for Service {
     fn call(&mut self, request: &Request<'_>, answer: Answer<'_>) -> Answered {
-        let method = request.method;
-        let is_read = method.interface == serial_port::INTERFACE
-            && usize::from(method.ordinal) == ordinals::serial_port::READ;
-        if is_read && self.reader.is_some() {
-            return answer.exception(&Exception::failed("another call waits for it already"));
+        match self.begin(request) {
+            // At once, if it is done already (`has_answers`).
+            Ok(()) => answer.postponed(),
+            Err(exception) => answer.exception(&exception),
         }
-
-        if is_read && self.port.available() == 0 {
-            return match request.postpone() {
-                Some(reader) => {
-                    self.reader = Some(reader);
-                    answer.postponed()
-                }
-                None => answer.exception(&Exception::failed("a read that nobody waits for")),
-            };
-        }
-        let answered = serial_port::serve(self, request, answer);
-        // A write may have waited while something arrived.
-        self.answer_reader();
-        answered
     }
 
     fn signalled(&mut self) {
         self.port.look();
-        self.answer_reader();
+        self.write_on();
+    }
+
+    fn has_answers(&self) -> bool {
+        self.is_read() || self.is_written()
+    }
+
+    fn answer_waiting(&mut self, answers: &mut Answers<'_, '_, '_>) {
+        if self.is_read()
+            && let Some(reader) = self.reader.take()
+        {
+            let port = &mut self.port;
+            let read = |answer: Answer<'_>| give_bytes(port, answer);
+            self.reader = Self::give(&mut self.replies, answers, reader, read);
+        }
+
+        if self.is_written()
+            && let Some(writer) = self.writer.take()
+        {
+            let written =
+                |answer: Answer<'_>| answer.results::<methods::write_results::Owned>(|_, _| Ok(()));
+            let waits = Self::give(&mut self.replies, answers, writer.waiting, written);
+            self.writer = waits.map(|waiting| Writer { waiting, ..writer });
+        }
+    }
+
+    fn client_ended(&mut self, badge: u64) {
+        let is_theirs = |waiting: &Waiting| waiting.client() == Some(badge);
+        self.reader.take_if(|reader| is_theirs(reader));
+        self.writer.take_if(|writer| is_theirs(&writer.waiting));
     }
 
     fn next_reply(&mut self) -> usize {
-        self.reply
+        self.replies.take().expect("virtio-serial: a reply object")
     }
 }
 
-impl serial_port::Server for Service {
-    /// There is something to read.
-    fn read(
-        &mut self,
-        _: &Request,
-        _: methods::read_params::Reader,
-        results: methods::read_results::Builder,
-        _: &mut Gives,
-    ) -> Result<(), Exception> {
-        read_into(&mut self.port, results);
-        Ok(())
-    }
+/// Answer a read with the next bytes of `port`, as many as there are and fit.
+fn give_bytes(port: &mut Port, answer: Answer<'_>) -> Answered {
+    /// The words of the results besides the bytes.
+    const RESULTS: usize = 1;
 
-    fn write(
-        &mut self,
-        _: &Request,
-        params: methods::write_params::Reader,
-        _: methods::write_results::Builder,
-        _: &mut Gives,
-    ) -> Result<(), Exception> {
-        for bytes in params.get_data()?.chunks(port::MAX_WRITE) {
-            self.port.write(bytes);
-        }
+    let most = (answer.room() - RESULTS) * size_of::<u64>();
+    let length = port.available().min(most);
+    answer.results::<methods::read_results::Owned>(|results, _| {
+        port.read(results.init_data(length as u32));
         Ok(())
-    }
+    })
 }

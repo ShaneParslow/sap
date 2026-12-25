@@ -18,7 +18,6 @@ use sap_remote::{
 };
 use sap_rpc::{Answer, Answered, Exception, Kind, Method, Postponed, Request, Serve};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
-use sap_rt::notification;
 use sap_rt::objects::Pool;
 use sap_rt::println;
 use sap_rt::queue::Queue;
@@ -47,8 +46,6 @@ pub struct Shared {
     pub by_kernel: Jobs<Call>,
     /// For both, for long calls on other servers' objects.
     pub long_calls: Arc<LongCalls>,
-    /// Signalled when what was read from the port is dealt with.
-    pub was_received: usize,
 }
 
 pub struct Bridge<'b> {
@@ -504,12 +501,6 @@ impl Serve for Bridge<'_> {
     fn signalled(&mut self) {
         while let Some(event) = self.shared.events.try_take() {
             match event {
-                Event::Received(bytes) => {
-                    let heard = self.transports.take_from_line(&bytes);
-                    self.hear(heard);
-                    let read_on = notification::signal(self.shared.was_received);
-                    read_on.expect("bridge: signal");
-                }
                 Event::Done(done) => self.finish_call(done),
                 Event::Unused(channel, import) => {
                     let release = Job::Release(channel, import);
@@ -517,6 +508,8 @@ impl Serve for Bridge<'_> {
                 }
             }
         }
+        let heard = self.transports.take_from_line();
+        self.hear(heard);
         let heard = self.transports.take_from_sockets();
         self.hear(heard);
         self.look_for_unused();

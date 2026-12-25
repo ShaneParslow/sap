@@ -4,15 +4,14 @@
 //!
 //! `sap_remote` is the protocol between the machines, standard Cap'n Proto RPC. Under it,
 //! `sap_secure` encrypts each connection, and says who is at the other end (`identity`).
-//! `transports` has the connections: on the serial port (`interfaces/system/serial.capnp`),
-//! where `sap_line` tells the bytes of one from those of the next, and by TCP (`sockets`).
+//! `transports` has the connections: on the serial port (`port`), where `sap_line` tells the
+//! bytes of one from those of the next, and by TCP (`sockets`).
 //! To sap's servers this program is a client like any other, which holds the capabilities
 //! the other machines use (`held`), for as long as they have a use for them. To sap's
 //! programs it is the server of the other machines' objects (`stubs`).
 //!
 //! The main thread has all that is remembered, and never waits for a server (`bridge`),
-//! except for the store with a new owner, and for the serial port to take what is sent.
-//! The others wait for it: one for what comes from the port, one with a channel
+//! except for the store with a new owner. The others wait for it: one with a channel
 //! (`on_channel`), and one for each call through the kernel at the same time
 //! (`by_kernel`), or on a channel if it is too long for the kernel (`long_calls`). `work` is
 //! what they say to each other.
@@ -34,6 +33,7 @@ mod held;
 mod identity;
 mod long_calls;
 mod on_channel;
+mod port;
 mod sockets;
 mod stubs;
 mod transports;
@@ -55,9 +55,9 @@ use alloc::vec;
 use capnp::message::{Reader, ReaderOptions, SegmentArray};
 use components::bridge_capnp::bridge_bootstrap;
 use sap_interfaces::component_capnp::NO_IMPORT;
-use sap_interfaces::rpc::{devices, serial_port};
+use sap_interfaces::rpc::devices;
 use sap_process::process_slot;
-use sap_rpc::{Error, Give, Listener, Object, Window};
+use sap_rpc::{Asker, Error, Give, Import, Listener, Object, Window};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::object;
 use sap_rt::channels::{Acceptor, MAX_ANSWER, Room};
@@ -66,14 +66,15 @@ use sap_rt::queue::{Queue, server_signal};
 use sap_rt::runtime::{self, Resources};
 use sap_rt::slots::{self, OwnedSlot};
 use sap_rt::threads::Threads;
-use sap_rt::{notification, print, println, startup};
+use sap_rt::{print, println, startup};
 
 use bridge::{Bridge, Shared, Start};
 use identity::Identity;
 use long_calls::LongCalls;
+use port::Port;
 use sockets::Sockets;
 use transports::Transports;
-use work::{Event, Jobs};
+use work::Jobs;
 
 /// How large the stacks of the threads are.
 const STACK_PAGES: usize = 6;
@@ -130,15 +131,9 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
             notification: for_kernel,
         },
         long_calls: Arc::new(LongCalls::new(notification())),
-        was_received: notification(),
     });
 
     let mut threads = Threads::new(STACK_PAGES, PRIORITY);
-    if let Some(port) = &port {
-        let (from, to_read) = (port.number(), shared.clone());
-        let reading = threads.start(Box::new(move || read(from, &to_read)));
-        reading.expect("bridge: a thread that reads");
-    }
     let to_call = shared.clone();
     let calling = threads.start(Box::new(move || {
         let shared = &*to_call;
@@ -162,19 +157,19 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     }));
     calling.expect("bridge: a thread that calls");
 
-    let place = slots::alloc_range(Room::slots(1)).expect("bridge: slots");
-    let room = Room::new(place, 1).expect("bridge: room for a channel");
-    let mut buffer = vec![0; MAX_ANSWER];
+    let places = slots::alloc_range(Room::slots(2)).expect("bridge: slots");
+    let room = Room::new(places, 2).expect("bridge: room for channels");
+    let mut buffers = [vec![0; MAX_ANSWER], vec![0; MAX_ANSWER]];
+    let [for_port, for_network] = &mut buffers;
+    let port = port.map(|port| {
+        let (asker, object) = ask(&room, 0, port.number(), for_port);
+        Port::new(asker, object)
+    });
     let sockets = network.map(|network| {
-        let asker = room.open_asker(0, network, Window::NONE, &mut buffer);
-        let mut asker = asker.expect("bridge: a channel to the network");
-        let mut words = [0; MAX_MESSAGE_LENGTH];
-        let object = asker.adopt(Give::copy(network), &mut words);
-        let object = object.expect("bridge: the network");
+        let (asker, object) = ask(&room, 1, network, for_network);
         Sockets::new(asker, object, bootstrap.get_port())
     });
     let second = startup.timer_hz;
-    let port = port.as_ref().map(OwnedSlot::number);
     let mut transports = Transports::new(identity, port, sockets, second);
     transports.go_on();
 
@@ -206,18 +201,20 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     panic!("receiving failed: {error:?}");
 }
 
-/// Read from the serial port `port`, a piece at a time.
-fn read(port: usize, shared: &Shared) -> ! {
-    let mut port = serial_port::Client(Object::new(port));
-    let mut words = vec![0; MAX_MESSAGE_LENGTH];
-    loop {
-        let read = port.read(&mut words, |_, _| ());
-        let read = read.expect("bridge: read from the port");
-        let read = read.get().expect("bridge: what was read");
-        let bytes = read.get_data().expect("bridge: what was read");
-        shared.events.add(Event::Received(bytes.into()));
-        notification::wait(shared.was_received).expect("bridge: wait");
-    }
+/// A channel in place `place` of `room` for asking the server that `object` is to, without
+/// waiting for its answers, and the object there. They arrive in `buffer`.
+fn ask<'r>(
+    room: &'r Room,
+    place: usize,
+    object: usize,
+    buffer: &'r mut [u64],
+) -> (Asker<'r>, Import) {
+    // Neither of them gives capabilities, but for numbers on the channel.
+    let asker = room.open_asker(place, object, Window::NONE, buffer);
+    let mut asker = asker.expect("bridge: a channel");
+    let mut words = [0; MAX_MESSAGE_LENGTH];
+    let object = asker.adopt(Give::copy(object), &mut words);
+    (asker, object.expect("bridge: an object on its channel"))
 }
 
 /// The first serial port of the device manager at `devices`, if there is any.

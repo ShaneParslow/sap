@@ -5,28 +5,31 @@
 //! in which the device says what happens to its ports, *requests*, which tell it about
 //! them, and the port's *input* and *output*.
 //!
-//! The device also says when the other end opens the line and when it closes it. That
-//! isn't used: it is in another queue than the bytes, so which of them came before can't
-//! be told.
+//! The device also says when the other end opens the line and when it closes it. Whoever
+//! uses the port isn't told: that is in another queue than the bytes, so which of them came
+//! before isn't known.
 //!
-//! If the other end hangs up while something is written to it, QEMU's device takes no more
-//! output until the next one has hung up, too (`flush_buf` in its `virtio-console.c` holds
-//! back the port after the close that would have freed it). Not even a reset helps, so
-//! whoever ends a conversation here has to say all that is left to say at once.
+//! If the other end hangs up while something is written to it, QEMU's device does two things
+//! that a driver has to live with. It never gives back the buffer that it was writing, so
+//! that is taken as given back when the device says that the line is closed. And if it only
+//! notices by failing to write, it takes no more output until the next one has hung up, too
+//! (`flush_buf` in its `virtio-console.c` holds back the port after the close that would have
+//! freed it). Nothing the driver does helps then, so whoever ends a conversation here has to
+//! say all that is left to say at once.
 
+use alloc::vec::Vec;
 use core::ops::Range;
 
-use sap_channel::signal;
 use sap_rt::abi::rights;
 use sap_rt::address::mapped;
-use sap_rt::slots::{self, slot};
-use sap_rt::{account, interrupt, mapping, notification, sys, vspace};
-use sap_virtio::{Buffer, Error, Offers, Queue, Registers, device};
+use sap_rt::{interrupt, mapping, sys, vspace};
+use sap_virtio::{Error, Offers, Queue, Registers, device};
 
 const PAGE: usize = 4096;
 
-/// The most bytes written at a time: what the page has besides its queue.
-pub const MAX_WRITE: usize = PAGE - Queue::REST;
+/// The most bytes that go through the input's or the output's page at a time: what it has
+/// besides its queue.
+const BUFFER: usize = PAGE - Queue::REST;
 
 /// The device has ports with numbers, and says what happens to them: a feature, as a
 /// bit.
@@ -52,7 +55,8 @@ mod event {
     pub const DEVICE_ADD: u16 = 1;
     /// To the device: the driver uses the port.
     pub const PORT_READY: u16 = 3;
-    /// To the device: the driver has opened the port.
+    /// To the device: the driver has opened the port. From it: the other end has, or has
+    /// closed it, if the value is 0.
     pub const PORT_OPEN: u16 = 6;
 }
 
@@ -70,6 +74,8 @@ struct Message {
 /// device drops an event that finds none.
 const EVENT: usize = 64;
 const EVENTS: usize = Queue::SIZE as usize;
+/// How many messages may be on their way to the device: more than it is ever told at once.
+const REQUESTS: usize = Queue::SIZE as usize;
 
 /// The capabilities a port is made of.
 pub struct Parts {
@@ -78,8 +84,8 @@ pub struct Parts {
     pub registers: usize,
     pub registers_offset: usize,
     pub interrupt: usize,
-    /// The notification that the program's thread waits on.
-    pub notification: usize,
+    /// What the interrupt is to signal.
+    pub signal: usize,
     /// Four frames of RAM for the device.
     pub events: usize,
     pub requests: usize,
@@ -94,20 +100,12 @@ pub enum StartError {
     /// The registers aren't those of a virtio serial device.
     NotSerial,
     Device(Error),
-    Account(account::Error),
     Kernel(sys::Error),
-    NoSlot,
 }
 
 impl From<Error> for StartError {
     fn from(error: Error) -> Self {
         StartError::Device(error)
-    }
-}
-
-impl From<account::Error> for StartError {
-    fn from(error: account::Error) -> Self {
-        StartError::Account(error)
     }
 }
 
@@ -154,11 +152,14 @@ impl Shared {
 pub struct Port {
     registers: Registers,
     interrupt: usize,
-    notification: usize,
     events: (Shared, Offers),
-    requests: (Shared, Queue),
+    requests: (Shared, Offers),
+    /// Which of the buffers for requests the device doesn't have.
+    free: Vec<usize>,
     input: (Shared, Offers),
-    output: (Shared, Queue),
+    output: (Shared, Offers),
+    /// Whether the device has the output buffer.
+    is_writing: bool,
     /// Where in the input buffer there are bytes that weren't read yet. If there are
     /// none, the device has the buffer.
     arrived: Range<usize>,
@@ -186,23 +187,25 @@ impl Port {
         let mut port = Port {
             registers,
             interrupt: parts.interrupt,
-            notification: parts.notification,
             events: (events, Offers::of_room(events.queue())),
-            requests: (requests, requests.queue()),
+            requests: (
+                requests,
+                Offers::of_content(requests.queue()).without_interrupts(),
+            ),
+            free: (0..REQUESTS).collect(),
             input: (input, Offers::of_room(input.queue())),
-            output: (output, output.queue()),
+            output: (output, Offers::of_content(output.queue())),
+            is_writing: false,
             arrived: 0..0,
         };
         let registers = &port.registers;
         registers.start_queue(queue::EVENTS, port.events.1.queue())?;
-        registers.start_queue(queue::REQUESTS, &port.requests.1)?;
+        registers.start_queue(queue::REQUESTS, port.requests.1.queue())?;
         registers.start_queue(queue::INPUT, port.input.1.queue())?;
-        registers.start_queue(queue::OUTPUT, &port.output.1)?;
+        registers.start_queue(queue::OUTPUT, port.output.1.queue())?;
 
         // From here on its interrupts arrive.
-        let signal = slots::alloc().ok_or(StartError::NoSlot)?;
-        slot(signal).mint_from(slot(parts.notification), rights::WRITE, signal::OWN)?;
-        interrupt::set_notification(parts.interrupt, signal)?;
+        interrupt::set_notification(parts.interrupt, parts.signal)?;
         interrupt::acknowledge(parts.interrupt)?;
         registers.ready();
 
@@ -243,34 +246,47 @@ impl Port {
         }
     }
 
-    /// Send `bytes`, at most `MAX_WRITE`, and wait until the device has taken them.
-    pub fn write(&mut self, bytes: &[u8]) {
-        assert!(bytes.len() <= MAX_WRITE);
+    /// Whether the device has taken all that was written. It interrupts when it has.
+    pub fn is_written(&self) -> bool {
+        !self.is_writing
+    }
+
+    /// Send the first of `bytes`, as many as there is room for: how many. None while the
+    /// device has yet to take what was written before.
+    pub fn write(&mut self, bytes: &[u8]) -> usize {
+        if bytes.is_empty() || !self.is_written() {
+            return 0;
+        }
+        let bytes = &bytes[..bytes.len().min(BUFFER)];
         let (to, address) = self.output.0.rest(0);
         // SAFETY: the buffer is mapped and long enough, and the device is done with it.
         unsafe { mapped::<u8>(to).copy_from_nonoverlapping(bytes.as_ptr(), bytes.len()) };
-        let buffer = Buffer {
-            address,
-            length: bytes.len() as u32,
-            device_writes: false,
-        };
-        // SAFETY: the driver's own page, which nothing touches until `wait` returns.
-        unsafe { self.output.1.submit(&[buffer]) };
+        // SAFETY: the driver's own page, which nothing touches until `is_written`. If the
+        // device still reads it then, what it reads is wrong, and nothing else is.
+        unsafe { self.output.1.offer(0, address, bytes.len() as u32) };
+        self.is_writing = true;
         self.registers.notify(queue::OUTPUT);
-        self.wait(|port| port.output.1.is_done());
-        self.look();
+        bytes.len()
     }
 
-    /// Look at what the device has to say, which it interrupts for.
+    /// Look at what the device did, which it interrupts for.
+    ///
+    /// Panics if it broke. The driver is started again then, which resets it.
     pub fn look(&mut self) {
-        self.take_interrupt();
-        loop {
-            // Again after each event: what that asks of the device may have been waited
-            // for, and an interrupt for more input taken with it.
-            self.look_at_input();
-            let Some((number, length)) = self.events.1.take() else {
-                return;
-            };
+        self.registers.take_interrupt();
+        // What the device did up to here is seen below; what it does from here on interrupts
+        // again.
+        interrupt::acknowledge(self.interrupt).expect("virtio-serial: acknowledge");
+        assert!(
+            !self.registers.is_broken(),
+            "virtio-serial: the device is broken"
+        );
+
+        self.look_at_input();
+        while self.output.1.take().is_some() {
+            self.is_writing = false;
+        }
+        while let Some((number, length)) = self.events.1.take() {
             assert!(number < EVENTS, "virtio-serial: the device is broken");
             let (at, _) = self.events.0.rest(number * EVENT);
             // SAFETY: the buffer is mapped, and the device is done with it.
@@ -289,7 +305,7 @@ impl Port {
             return;
         };
         // As the device says, which isn't trusted with what else is in the page.
-        self.arrived = 0..length.min(PAGE - Queue::REST);
+        self.arrived = 0..length.min(BUFFER);
         if self.arrived.is_empty() {
             self.offer_input();
         }
@@ -297,32 +313,42 @@ impl Port {
 
     /// Do what an event of the port asks for: use the port, once the device has it.
     fn act(&mut self, message: Message) {
-        if message.event != event::DEVICE_ADD {
-            return;
-        }
-        for event in [event::PORT_READY, event::PORT_OPEN] {
-            self.request(Message {
-                port: PORT,
-                event,
-                value: 1,
-            });
+        match message.event {
+            event::DEVICE_ADD => {
+                for event in [event::PORT_READY, event::PORT_OPEN] {
+                    self.request(Message {
+                        port: PORT,
+                        event,
+                        value: 1,
+                    });
+                }
+            }
+            // Closed: the device is done with all output, whether it says so or not.
+            event::PORT_OPEN if message.value == 0 => self.is_writing = false,
+            _ => {}
         }
     }
 
     /// Tell the device something about a port.
     fn request(&mut self, message: Message) {
-        let (to, address) = self.requests.0.rest(0);
-        // SAFETY: as in `write`.
+        while let Some((number, _)) = self.requests.1.take() {
+            assert!(
+                number < REQUESTS && !self.free.contains(&number),
+                "virtio-serial: the device is broken"
+            );
+            self.free.push(number);
+        }
+        let number = self.free.pop();
+        let number = number.expect("virtio-serial: the device doesn't listen");
+
+        let (to, address) = self.requests.0.rest(number * size_of::<Message>());
+        // SAFETY: the buffer is mapped, with room for `REQUESTS` of these, and the device
+        // doesn't have this one.
         unsafe { mapped::<Message>(to).write_volatile(message) };
-        let buffer = Buffer {
-            address,
-            length: size_of::<Message>() as u32,
-            device_writes: false,
-        };
-        // SAFETY: as in `write`.
-        unsafe { self.requests.1.submit(&[buffer]) };
+        let length = size_of::<Message>() as u32;
+        // SAFETY: the driver's own page; nothing touches the buffer until `take` returned it.
+        unsafe { self.requests.1.offer(number, address, length) };
         self.registers.notify(queue::REQUESTS);
-        self.wait(|port| port.requests.1.is_done());
     }
 
     /// Give the device buffer `number` for events, which it doesn't have.
@@ -337,31 +363,11 @@ impl Port {
     fn offer_input(&mut self) {
         let (_, address) = self.input.0.rest(0);
         // SAFETY: as above.
-        unsafe { self.input.1.offer(0, address, (PAGE - Queue::REST) as u32) };
+        unsafe { self.input.1.offer(0, address, BUFFER as u32) };
         self.registers.notify(queue::INPUT);
-    }
-
-    /// Sleep until `is_done`, which the device interrupts for. What else it interrupts for
-    /// meanwhile is there to be looked at afterwards.
-    fn wait(&mut self, is_done: impl Fn(&Self) -> bool) {
-        while !is_done(self) {
-            let waited = notification::wait(self.notification);
-            waited.expect("virtio-serial: wait for an interrupt");
-            self.take_interrupt();
-        }
-    }
-
-    /// Let the device interrupt again. What it did up to here is seen by whoever looks
-    /// after this.
-    fn take_interrupt(&mut self) {
-        self.registers.take_interrupt();
-        interrupt::acknowledge(self.interrupt).expect("virtio-serial: acknowledge");
-        assert!(
-            !self.registers.is_broken(),
-            "virtio-serial: the device is broken"
-        );
     }
 }
 
 // Each kind of buffer fits what its page has besides the queue.
-const _: () = assert!(EVENTS * EVENT <= PAGE - Queue::REST);
+const _: () = assert!(EVENTS * EVENT <= BUFFER);
+const _: () = assert!(REQUESTS * size_of::<Message>() <= BUFFER);
