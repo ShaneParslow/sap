@@ -80,6 +80,16 @@ impl Identity {
         }
     }
 
+    /// The kernel address of the object, if it is one that the kernel uses itself: a frame
+    /// may be device memory, which isn't in the direct map.
+    pub fn address(&self) -> Option<usize> {
+        let is_frame = matches!(
+            self.object_type,
+            object::FRAME_4K | object::FRAME_2M | object::FRAME_1G
+        );
+        (!is_frame).then(|| crate::arch::phys_to_virt(self.pa))
+    }
+
     fn end(&self) -> usize {
         self.pa + (1 << self.bits)
     }

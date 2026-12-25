@@ -117,7 +117,9 @@ pub fn register_root_task(cnode: Cap, tcb: *mut Tcb) {
 fn slots(ledger: &mut Ledger) {
     for i in 0..ledger.entries().len() {
         let container = ledger.entries()[i];
-        let address = crate::arch::phys_to_virt(container.identity.pa);
+        let Some(address) = container.identity.address() else {
+            continue;
+        };
 
         match container.identity.object_type {
             object::CNODE => {
@@ -147,7 +149,7 @@ fn slots(ledger: &mut Ledger) {
         }
     }
 
-    for line in 1..crate::interrupt::audit::count() {
+    for line in crate::interrupt::audit::numbers() {
         check_slot(ledger, crate::interrupt::audit::checked_slot(line));
     }
 }
@@ -213,7 +215,9 @@ fn waiting(ledger: &mut Ledger) {
         if !entry.live {
             continue;
         }
-        let address = crate::arch::phys_to_virt(entry.identity.pa);
+        let Some(address) = entry.identity.address() else {
+            continue;
+        };
 
         // SAFETY: the ledger says a live object of this type is at `address`,
         // so its memory holds it; the checks only read it.

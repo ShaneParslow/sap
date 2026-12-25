@@ -126,7 +126,8 @@ pub fn revocation(info: &BootInfo) {
     ok("copy", slot(copy).copy_from(slot(clock), rights::ALL));
     ok("arm", timer::arm(clock, sys::time() + soon));
     ok("delete one", slot(clock).delete());
-    assert!(signals_within(own, info.timer_hz), "through the other");
+    let signals = signals_within(own, soon + info.timer_hz);
+    assert!(signals, "through the other");
     ok("arm", timer::arm(copy, sys::time() + soon));
     ok("delete the other", slot(copy).delete());
     assert!(!signals_within(own, after(info)), "a deleted timer");

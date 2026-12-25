@@ -203,10 +203,17 @@ pub fn release(number: usize) {
 pub mod audit {
     //! What the audit (`crate::audit`) needs to know about the lines.
 
-    use super::{LINES, Line, Slot, line, notification_slot};
+    use core::ops::Range;
 
-    /// How many lines there are, 0 among them.
-    pub fn count() -> usize {
+    use super::{LINES, Line, Slot, controller, line, notification_slot};
+
+    /// The numbers of the lines that devices can have.
+    pub fn numbers() -> Range<usize> {
+        controller::FIRST_LINE..count()
+    }
+
+    /// How many lines there is memory for, from number 0 on.
+    fn count() -> usize {
         // SAFETY: one field read, set once at boot; the reference ends here.
         unsafe { LINES.get() }.count
     }
