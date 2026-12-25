@@ -121,7 +121,8 @@ fn read<'a>(
         | Mode::AskOthers(())
         | Mode::OpenAndExit(())
         | Mode::OpenAndStay(())
-        | Mode::StartAndExit(_) => Peer {
+        | Mode::StartAndExit(_)
+        | Mode::StartAndFail(_) => Peer {
             endpoint: import(bootstrap.get_endpoint())?,
             free: startup.free.start,
             ..nothing
@@ -179,7 +180,8 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
         Mode::KeepChannels(()) => calls::keep_channels(peer),
         Mode::OpenAndExit(()) => calls::open_and_exit(peer),
         Mode::OpenAndStay(()) => calls::open_and_stay(peer),
-        Mode::StartAndExit(call) => start_and_exit(peer, call.expect("peer: a call")),
+        Mode::StartAndExit(it) => start_and_exit(peer, it.expect("peer: a component"), true),
+        Mode::StartAndFail(it) => start_and_exit(peer, it.expect("peer: a component"), false),
         Mode::Exit(code) => sap_rt::exit(code as usize),
         Mode::Crash(()) => crash(),
         Mode::Restartable(()) => restartable(peer),
@@ -199,9 +201,9 @@ fn crash() {
     let _ = unsafe { core::ptr::read_volatile(mapped::<usize>(0x1000)) };
 }
 
-/// Start the component that `description` has, a message, wait for it to end, and exit:
-/// with 0 if both worked.
-fn start_and_exit(peer: Peer, description: &[u8]) {
+/// Start the component that `description` has, a message, and exit: once it has ended,
+/// with 0 if both worked, or without waiting for it (`waits`), with 3.
+fn start_and_exit(peer: Peer, description: &[u8], waits: bool) {
     let segments = [description];
     let reader = Reader::new(SegmentArray::new(&segments), ReaderOptions::new());
     let component = reader.get_root::<component::Reader>();
@@ -221,6 +223,9 @@ fn start_and_exit(peer: Peer, description: &[u8]) {
         set.expect("peer: a component that can be read");
     });
     let started = started.expect("peer: start");
+    if !waits {
+        sap_rt::exit(3);
+    }
     let results = started.get().expect("peer: start's results");
     let handle = results.instance_slot(&started.capabilities());
 

@@ -4,9 +4,9 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use sap_interfaces::loader_capnp::{LOADERS_PARENT, LOADING};
 use sap_interfaces::rpc;
 use sap_interfaces::supervisor_capnp::{component, composition};
-use sap_loader::Parent;
 use sap_process::parent;
 use sap_rpc::{Exception, Kind};
 use sap_rt::abi::message::MAX_EXTRA_CAPS;
@@ -18,10 +18,10 @@ use crate::channels::Channel;
 use crate::composed::Composed;
 use crate::exports::{Client, Server};
 use crate::instance::Instance;
+use crate::loads::{Ending, Load};
 use crate::message::{Kept, text};
 use crate::objects::{new_object, slot};
 use crate::overhead::Overhead;
-use crate::programs::Programs;
 use crate::serve::Reply;
 
 /// The part of the badge on a capability to the supervisor that is an index; what
@@ -38,6 +38,13 @@ pub const HANDLE_BADGE: u64 = 3 << 56;
 pub const COMPOSED_BADGE: u64 = 4 << 56;
 /// The badge on the capability to the supervisor's own `Compositions`.
 pub const COMPOSITIONS_BADGE: u64 = 5 << 56;
+/// Badges on the loader's capabilities: to `Loading`, which it has from the start, and
+/// to the `Running` of each load, plus its number.
+pub const LOADING_BADGE: u64 = 6 << 56;
+pub const RUNNING_BADGE: u64 = 7 << 56;
+
+/// Whoever started the loader gave it the first, and one as instance 0 has.
+const _: () = assert!(LOADING_BADGE == LOADING && INSTANCE_BADGE == LOADERS_PARENT);
 
 /// The rights of a client's capability to an export: call, and pass
 /// capabilities both ways.
@@ -49,33 +56,28 @@ pub enum StartError {
     /// The composition is malformed, or names a capability the supervisor
     /// doesn't hold or an export nobody declares.
     BadComponent,
-    /// The supervisor has no program with its hash.
-    NoSuchProgram,
     /// Its limits exceed the supervisor's own, or its account's.
     OverLimit,
     /// The supervisor has no free slots, nor memory for more.
     Full,
-    /// Too little memory, or the loader failed.
-    LoadFailed,
 }
 
 impl From<StartError> for Exception {
     fn from(error: StartError) -> Exception {
         match error {
             StartError::BadComponent => Exception::failed("malformed, or more than it may have"),
-            StartError::NoSuchProgram => Exception::failed("no such program"),
             StartError::OverLimit => {
                 Exception::new(Kind::Overloaded, "more memory than the account has")
             }
             StartError::Full => {
                 Exception::new(Kind::Overloaded, "the supervisor is out of memory or slots")
             }
-            StartError::LoadFailed => Exception::failed("the program couldn't be loaded"),
         }
     }
 }
 
-/// The kernel objects it hears of everything by, by their slots.
+/// The kernel objects it hears of everything by, and what it needs to make more, by their
+/// slots.
 pub struct Objects {
     /// Where messages arrive.
     pub endpoint: usize,
@@ -83,6 +85,12 @@ pub struct Objects {
     pub notification: usize,
     /// Signals that `Supervisor::start_paused` is to be called.
     pub timer: usize,
+    /// Untyped memory for its own objects.
+    pub memory: usize,
+    /// The loader's notification.
+    pub loader: usize,
+    /// Ticks per second of the time counter.
+    pub timer_hz: u64,
 }
 
 /// The supervisor's state. Capabilities are named by their slots in its
@@ -97,11 +105,9 @@ pub struct Supervisor {
     /// Where capabilities made for a reply wait for it: as many. The reply
     /// moves them out.
     pub outgoing: usize,
-    /// What the loader needs of the supervisor to build processes; its
-    /// untyped memory is what the supervisor's own objects are made from.
-    pub parent: Parent,
-    /// The programs it can start.
-    pub programs: Programs,
+    /// The untyped memory that its own objects are made from.
+    pub memory: usize,
+    pub timer_hz: u64,
 
     /// The capabilities it holds, by name, for compositions to route from.
     pub held: Vec<(String, usize)>,
@@ -124,6 +130,13 @@ pub struct Supervisor {
 
     /// What runs, by index, and none where nothing does.
     pub instances: Vec<Option<Instance>>,
+    /// What the loader is to make run, or is at, in order; the next one's number; and
+    /// the memory that is given back once it is done (`crate::loads`).
+    pub loads: Vec<Load>,
+    pub next_load: u64,
+    pub ending: Vec<Ending>,
+    /// What to signal when there is one more.
+    pub loader: usize,
     /// Components added through its own `Compositions`, kept until
     /// `enact`.
     pub pending: Vec<Kept>,
@@ -140,9 +153,8 @@ pub struct Supervisor {
 }
 
 impl Supervisor {
-    /// A supervisor that holds and runs nothing yet, and is reached through `objects`;
-    /// `parent` is what the loader needs, and `programs` what it can start.
-    pub fn new(objects: Objects, parent: Parent, programs: Programs) -> Self {
+    /// A supervisor that holds and runs nothing yet, and is reached through `objects`.
+    pub fn new(objects: Objects) -> Self {
         let window =
             slots::alloc_range(MAX_EXTRA_CAPS).expect("supervisor: slots for the receive window");
         let outgoing =
@@ -152,8 +164,8 @@ impl Supervisor {
             notification: objects.notification,
             window,
             outgoing,
-            parent,
-            programs,
+            memory: objects.memory,
+            timer_hz: objects.timer_hz,
             held: Vec::new(),
             grants: Vec::new(),
             servers: Vec::new(),
@@ -164,6 +176,10 @@ impl Supervisor {
             channels: Vec::new(),
             next_channel: 1,
             instances: Vec::new(),
+            loads: Vec::new(),
+            next_load: 0,
+            ending: Vec::new(),
+            loader: objects.loader,
             pending: Vec::new(),
             composed: Vec::new(),
             spare_replies: Vec::new(),
@@ -229,6 +245,8 @@ impl Supervisor {
             API_BADGE => rpc::supervisor::INTERFACE,
             HANDLE_BADGE => rpc::instance::INTERFACE,
             COMPOSED_BADGE | COMPOSITIONS_BADGE => rpc::compositions::INTERFACE,
+            LOADING_BADGE => rpc::loading::INTERFACE,
+            RUNNING_BADGE => rpc::running::INTERFACE,
             _ => return Reply::label(parent::NOT_MINE),
         };
         Reply {
@@ -240,7 +258,7 @@ impl Supervisor {
     /// A reply object for the next receive, after the last one was kept.
     pub fn fresh_reply(&mut self) -> usize {
         self.spare_replies.pop().unwrap_or_else(|| {
-            new_object(self.parent.untyped, object::REPLY, 0).expect("supervisor: reply object")
+            new_object(self.memory, object::REPLY, 0).expect("supervisor: reply object")
         })
     }
 }

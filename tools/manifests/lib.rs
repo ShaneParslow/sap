@@ -5,8 +5,8 @@
 //!   with the annotations of `interfaces/system/component.capnp` on its
 //!   bootstrap struct;
 //! - `boot`: the bootstrap messages of the programs that start first (the
-//!   memory manager, the supervisor and the resolver), with the programs the
-//!   supervisor can start and the boot request.
+//!   memory manager, the supervisor, the loader and the resolver), with the programs
+//!   that can be started and the boot request.
 //!
 //! Which component serves which import isn't decided here: that is the
 //! resolver's, at runtime.
@@ -14,7 +14,7 @@
 mod boot;
 mod declarations;
 
-pub use boot::{Program, Request, memory_bootstrap, supervisor_bootstrap};
+pub use boot::{Program, Request, loader_bootstrap, memory_bootstrap, supervisor_bootstrap};
 pub use declarations::manifests;
 
 // The generated code of programs' schemas names the system's schemas as the
@@ -26,6 +26,10 @@ extern crate self as sap_interfaces;
 #[allow(dead_code, clippy::all)]
 pub mod component_capnp {
     include!(concat!(env!("OUT_DIR"), "/system/component_capnp.rs"));
+}
+#[allow(dead_code, clippy::all)]
+pub mod loader_capnp {
+    include!(concat!(env!("OUT_DIR"), "/system/loader_capnp.rs"));
 }
 #[allow(dead_code, clippy::all)]
 pub mod memory_capnp {
@@ -43,6 +47,9 @@ pub mod supervisor_capnp {
 /// The programs' bootstrap messages.
 #[allow(dead_code, clippy::all)]
 mod components {
+    pub mod loader_capnp {
+        include!(concat!(env!("OUT_DIR"), "/loader/loader_capnp.rs"));
+    }
     pub mod memory_capnp {
         include!(concat!(env!("OUT_DIR"), "/memory/memory_capnp.rs"));
     }

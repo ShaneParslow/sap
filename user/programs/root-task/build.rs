@@ -1,9 +1,8 @@
 //! Builds every program the system boots with and writes the bootstrap
-//! messages of the two the root task starts, for `main.rs` to include:
-//! the memory manager's, and the supervisor's, which holds the programs the
-//! supervisor can start (each named by the BLAKE3 hash of its image) and,
-//! through the resolver's, their manifests and the boot request
-//! (`tools/manifests`).
+//! messages of the three the root task starts, for `main.rs` to include: the memory
+//! manager's; the supervisor's, which holds, through the resolver's, the manifests of the
+//! programs that can be started and the boot request; and the loader's, which holds those
+//! programs, each named by the BLAKE3 hash of its image (`tools/manifests`).
 
 use std::path::{Path, PathBuf};
 
@@ -11,7 +10,7 @@ use sap_manifests::{Program, Request};
 
 include!("../../build_program.rs");
 
-/// The programs the supervisor can start, by crate name under
+/// The programs that can be started, by crate name under
 /// user/programs/.
 const PROGRAMS: [&str; 14] = [
     "bridge",
@@ -113,10 +112,17 @@ fn main() {
 
     let supervisor = sap_manifests::supervisor_bootstrap(&programs, &request);
     std::fs::write(out.join("supervisor-bootstrap.bin"), supervisor).unwrap();
+    let loader = sap_manifests::loader_bootstrap(&programs);
+    std::fs::write(out.join("loader-bootstrap.bin"), loader).unwrap();
     let memory = sap_manifests::memory_bootstrap();
     std::fs::write(out.join("memory-bootstrap.bin"), memory).unwrap();
 
-    for (name, variable) in [("memory", "MEMORY_ELF"), ("supervisor", "SUPERVISOR_ELF")] {
+    let first = [
+        ("memory", "MEMORY_ELF"),
+        ("supervisor", "SUPERVISOR_ELF"),
+        ("loader", "LOADER_ELF"),
+    ];
+    for (name, variable) in first {
         let elf = build_user_program(&user, name);
         println!("cargo:rustc-env={variable}={}", elf.display());
     }

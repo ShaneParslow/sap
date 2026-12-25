@@ -1,18 +1,20 @@
 //! The supervisor: starts the components of a composition
 //! (`interfaces/system/supervisor.capnp`), gives each the capabilities its
 //! description routes to it, enforces its limits, and restarts or ends it
-//! when it fails. It is an ordinary process: what it runs, the programs it
-//! can start and what it holds come from whoever starts it (its bootstrap
+//! when it fails. It is an ordinary process: what it runs and what it
+//! holds come from whoever starts it (its bootstrap
 //! message, `supervisor.capnp`), and the memory it gives out is its own
-//! account's. The root task starts the one that runs the system.
+//! account's. The root task starts the one that runs the system, and with it the loader,
+//! which makes components run: the supervisor knows nothing of processes or images.
 //!
 //! Terms, and where each is:
 //!
-//! - A *component* is a description: a program (`programs`), its limits, and
-//!   where its imports come from (`message` reads and keeps them). An
-//!   *instance* is one running (`instance`: starting, restarting, ending),
-//!   its process built by `launch` from its `memory`. What the supervisor
-//!   itself needs to run it is its `overhead`, on an account of its own.
+//! - A *component* is a description: a program, its limits, and where its
+//!   imports come from (`message` reads and keeps them). An *instance* is one
+//!   running (`instance`: starting, restarting, ending) in its `memory`. What it
+//!   is given is put together by `launch`, and the loader makes it run (`loads`).
+//!   What the supervisor itself needs for it is its `overhead`, on an account of
+//!   its own.
 //! - A component's *exports* are what it serves, on one endpoint that the
 //!   supervisor owns, and their *clients* the components given capabilities
 //!   to them (`exports`). A client may ask for a *channel* to its server
@@ -47,11 +49,11 @@ mod composed;
 mod exports;
 mod instance;
 mod launch;
+mod loads;
 mod memory;
 mod message;
 mod objects;
 mod overhead;
-mod programs;
 mod serve;
 mod supervisor;
 
@@ -68,30 +70,27 @@ use alloc::boxed::Box;
 use capnp::message::{Reader, ReaderOptions, SegmentArray};
 use components::supervisor_capnp::supervisor_bootstrap;
 use sap_channel::signal;
-use sap_loader::Parent;
 use sap_process::{Startup, process_slot};
 use sap_rpc::{Listener, MAX_CAPABILITIES, Window};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::{object, rights};
 use sap_rt::channels::Acceptor;
-use sap_rt::runtime::{self, Memory, Resources};
+use sap_rt::runtime::{self, Resources};
 use sap_rt::{account, startup, tcb, timer};
 
+use crate::memory::Memory;
 use crate::objects::{new_badged, new_object, new_slot, slot};
-use crate::programs::Programs;
 use crate::serve::Service;
 use crate::supervisor::{Objects, Supervisor};
 
 /// Where the heap grows.
 const HEAP: core::ops::Range<usize> = 0x08_0000_0000..0x08_4000_0000;
-/// Where the loader fills pages for the processes the supervisor starts.
-const SCRATCH: usize = 0x38_0000_0000;
 /// Where its ends of channels are mapped, and how many objects each client may use on
 /// one: a client's own few, as compositions are released once they are filled.
 const CHANNELS: usize = 0x30_0000_0000;
 const OBJECTS: usize = 16;
 /// log2 of the untyped memory the supervisor's own objects are made from:
-/// its endpoint, its timer with a notification, and reply objects.
+/// its timer with a notification, and reply objects.
 const OBJECTS_BITS: u8 = 12;
 
 /// The supervisor's entry point: start its composition, then serve its
@@ -104,41 +103,41 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     runtime::start(Resources {
         cnode_radix: startup.cnode_radix,
         slots: free.start..free.end,
-        memory: Memory::Account(process_slot::ACCOUNT),
+        memory: runtime::Memory::Account(process_slot::ACCOUNT),
         vspace: process_slot::VSPACE,
         heap: HEAP,
     });
 
     let bootstrap = read_bootstrap(startup);
-    let asid_pool = startup::import(startup, bootstrap.get_asid_pool())
-        .expect("supervisor: no ASID pool import");
+    let import = |index| startup::import(startup, index).expect("supervisor: no such import");
 
     let memory = new_slot().expect("supervisor: a slot");
     account::allocate(process_slot::ACCOUNT, OBJECTS_BITS, slot(memory))
         .expect("supervisor: memory for its objects");
-    let objects = Objects::new(memory);
+    let mut supervisor = Supervisor::new(Objects::new(
+        memory,
+        import(bootstrap.get_endpoint()),
+        import(bootstrap.get_loader()),
+        startup.timer_hz,
+    ));
 
-    let list = bootstrap.get_programs().expect("supervisor: its programs");
-    let programs = Programs::read(list).expect("supervisor: its programs");
-    let parent = Parent {
-        cnode: process_slot::CNODE,
-        vspace: process_slot::VSPACE,
-        asid_pool,
-        authority: process_slot::TCB,
-        untyped: memory,
-        scratch: SCRATCH,
-        timer_hz: startup.timer_hz,
-        flags: startup.flags,
+    // Into slots like other instances'.
+    let own = |index| {
+        let at = new_slot().expect("supervisor: a slot");
+        let moved = slot(at).move_from(slot(import(index)));
+        moved.expect("supervisor: the loader's account");
+        at
     };
+    let loaders = Memory {
+        account: own(bootstrap.get_loaders_account()),
+        control: own(bootstrap.get_loaders_control()),
+    };
+    let adopted = supervisor.adopt_loader(loaders);
+    adopted.expect("supervisor: the loader");
 
-    let mut supervisor = Supervisor::new(objects, parent, programs);
-    supervisor.hold("asidPool", asid_pool);
-    let memory_status = startup::import(startup, bootstrap.get_memory_status())
-        .expect("supervisor: no memory status import");
-    supervisor.hold("memoryStatus", memory_status);
-    let machine =
-        startup::import(startup, bootstrap.get_machine()).expect("supervisor: no machine import");
-    supervisor.hold("machine", machine);
+    supervisor.hold("asidPool", import(bootstrap.get_asid_pool()));
+    supervisor.hold("memoryStatus", import(bootstrap.get_memory_status()));
+    supervisor.hold("machine", import(bootstrap.get_machine()));
     let compositions = supervisor
         .compositions()
         .expect("supervisor: its compositions");
@@ -155,12 +154,9 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
 }
 
 impl Objects {
-    /// Make them from the untyped memory `memory`, so that this thread hears of the
-    /// notification's signals while it receives.
-    fn new(memory: usize) -> Self {
-        let endpoint = new_object(memory, object::ENDPOINT, 0);
-        let endpoint = endpoint.expect("supervisor: its endpoint");
-
+    /// Make those it lacks from the untyped memory `memory`, so that this thread hears of
+    /// the notification's signals while it receives on `endpoint`.
+    fn new(memory: usize, endpoint: usize, loader: usize, timer_hz: u64) -> Self {
         let notification = new_object(memory, object::NOTIFICATION, 0);
         let notification = notification.expect("supervisor: its notification");
         let bound = tcb::bind_notification(process_slot::TCB, notification);
@@ -175,12 +171,14 @@ impl Objects {
             endpoint,
             notification,
             timer,
+            memory,
+            loader,
+            timer_hz,
         }
     }
 }
 
-/// The supervisor's bootstrap message, read in place: it holds every
-/// program's image.
+/// The supervisor's bootstrap message, read in place.
 fn read_bootstrap(startup: &'static Startup) -> supervisor_bootstrap::Reader<'static> {
     let segment: &'static [&'static [u8]] = Box::leak(Box::new([startup::bootstrap(startup)]));
     let mut options = ReaderOptions::new();

@@ -78,9 +78,8 @@ struct AccountTerms {
   # In bytes: what the account is guaranteed, and what it may hold at most.
   reservation @0 :UInt64;
   limit @1 :UInt64;
-  # log2 of the chunk the instance is built from: its image, CNode,
-  # stack, page tables. Its supervisor needs memory of its own for each page
-  # there may be in it, 64 bytes and as much again, so no more than it takes.
+  # log2 of the chunk the instance is built from: its image, CNode, stack and page
+  # tables, and 64 bytes for each of these.
   processBits @2 :UInt8;
 }
 

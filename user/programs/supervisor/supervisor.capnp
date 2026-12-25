@@ -2,7 +2,7 @@
 # The supervisor as a component (`interfaces/system/component.capnp`): it
 # runs the composition it is given, and compositions others start through it
 # (`interfaces/system/supervisor.capnp`). The root task starts the first
-# one.
+# one, and the loader (`user/programs/loader`), which makes them run.
 
 using Component = import "/system/component.capnp";
 using Supervisor = import "/system/supervisor.capnp";
@@ -16,25 +16,19 @@ struct SupervisorBootstrap $Component.program("supervisor") {
   # What components added to that composition at runtime may have of what the
   # supervisor holds.
   grants @1 :List(Resolver.Grant);
-  # The programs it can start.
-  # TODO: read them from the store, by hash (M9).
-  programs @2 :List(Program);
-  # The authority to give address spaces their identifiers, which building
-  # a process takes. Components may be granted it too, as "asidPool".
-  asidPool @3 :UInt32 $Component.held("asidPool");
-  # What the machine's memory is used for (`MemoryStatus`), to grant as
-  # "memoryStatus" to components that look after the machine.
-  memoryStatus @4 :UInt32 $Component.held("memoryStatus");
-  # The machine's devices (`machine.capnp`), to grant as "machine" to the
-  # device manager.
-  machine @5 :UInt32 $Component.held("machine");
-}
+  # What it holds under these names, to grant to components: the authority to give
+  # address spaces their identifiers, which building a process takes; what the machine's
+  # memory is used for (`MemoryStatus`); and the machine's devices (`machine.capnp`).
+  asidPool @2 :UInt32 $Component.held("asidPool");
+  memoryStatus @3 :UInt32 $Component.held("memoryStatus");
+  machine @4 :UInt32 $Component.held("machine");
 
-struct Program {
-  # Its crate's name, for people.
-  name @0 :Text;
-  # The BLAKE3 hash of its image, which names it.
-  hash @1 :Data;
-  # Its executable: a static, position-independent ELF.
-  image @2 :Data;
+  # The endpoint it receives on, with all rights: whoever starts it makes that, to give
+  # the loader capabilities to it (`loader.capnp`).
+  endpoint @5 :UInt32;
+  # The loader: what to signal when there is something for it to do, and its memory
+  # account with the control of that.
+  loader @6 :UInt32;
+  loadersAccount @7 :UInt32;
+  loadersControl @8 :UInt32;
 }

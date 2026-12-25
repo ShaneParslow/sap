@@ -51,7 +51,7 @@ pub struct Composed {
     pub members: Vec<String>,
     pub pending: Vec<Kept>,
 
-    /// How it ended, while nobody has waited for it yet.
+    /// How it ended, until somebody who waited for that has heard.
     pub ended: Option<End>,
     /// The call that waits for it to end.
     pub waiter: Option<Postponed>,
@@ -162,8 +162,8 @@ impl Supervisor {
     }
 
     /// End composition `c`, as `end`: stop its members that still run, give
-    /// back what it holds, and answer its waiter. If nobody waits, keep how
-    /// it ended for a later `wait`, or, not `keep` (its caller is gone),
+    /// back what it holds, and answer its waiter once its memory is back. If nobody
+    /// waits, keep how it ended for a later `wait`, or, not `keep` (its caller is gone),
     /// forget it. Once answered or forgotten, its handle stops working.
     pub fn end_composed(&mut self, c: usize, end: End, keep: bool) {
         let Some(mut composed) = self.composed[c].take() else {
@@ -171,7 +171,7 @@ impl Supervisor {
         };
         if composed.ended.is_some() {
             // It ended before: only its handle is left.
-            if keep {
+            if keep || composed.waiter.is_some() {
                 self.composed[c] = Some(composed);
             } else {
                 composed.forget();
@@ -183,20 +183,46 @@ impl Supervisor {
         self.forget_exports(&composed.members);
         composed.release();
 
-        if let Some(waiter) = composed.waiter.take() {
+        if keep || composed.waiter.is_some() {
+            composed.ended = Some(end);
+            composed.pending.clear();
+            composed.members.clear();
+            self.composed[c] = Some(composed);
+            self.answer_waiters();
+        } else {
+            composed.forget();
+        }
+    }
+
+    /// How composition `c`, which exists, ended, if it has and its memory is back.
+    pub fn ended(&self, c: usize) -> Option<End> {
+        let end = self.composed(c).ended;
+        end.filter(|_| !self.is_ending(c))
+    }
+
+    /// Answer those who wait for a composition that has ended, and forget it.
+    pub fn answer_waiters(&mut self) {
+        for c in 0..self.composed.len() {
+            let is_waited_for = self.composed[c]
+                .as_ref()
+                .is_some_and(|composed| composed.waiter.is_some());
+            if !is_waited_for {
+                continue;
+            }
+            let Some(end) = self.ended(c) else {
+                continue;
+            };
+
+            let composed = self.composed[c].take_if(|composed| composed.waiter.is_some());
+            let mut composed = composed.expect("supervisor: a composition with a waiter");
+            let waiter = composed.waiter.take();
+            let waiter = waiter.expect("supervisor: a composition's waiter");
             let mut words = [0; RETURN_WORDS + 8];
             let reply = waiter.results::<wait_results::Owned>(&mut words, |results| {
                 end.write(results.init_end());
                 Ok(())
             });
             self.spare_replies.push(reply);
-            composed.forget();
-        } else if keep {
-            composed.ended = Some(end);
-            composed.pending.clear();
-            composed.members.clear();
-            self.composed[c] = Some(composed);
-        } else {
             composed.forget();
         }
     }

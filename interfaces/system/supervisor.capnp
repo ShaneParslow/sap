@@ -23,6 +23,7 @@
 
 using Limits = import "component.capnp".Limits;
 using Export = import "component.capnp".Export;
+using StartFailure = import "loader.capnp".StartFailure;
 
 struct Composition {
   components @0 :List(Component);
@@ -112,8 +113,9 @@ interface Supervisor {
   # (re-badged for it), its own endpoint, and `supervisor`; never what the
   # supervisor holds. Its end is `forget` or `restart`.
   # `exports` has a capability to call each of its exports, in the component's order.
-  # Fails if the request is malformed or has a route it may not have, or the supervisor
-  # has no such program. Overloaded: it takes more than the account has.
+  # Fails if the request is malformed or has a route it may not have. Overloaded: it
+  # takes more than the account has. Answered before the component runs: one whose program
+  # can't be started has ended (`End.notStarted`).
   start @0 (component :Component, passed :List(Cap))
       -> (instance :Instance, exports :List(Cap));
 
@@ -143,7 +145,8 @@ interface Instance {
   # waiting for its answer.
   wait @0 () -> (end :End);
 
-  # Stop it, for good. Stopping one that has ended does nothing.
+  # Stop it, for good. Stopping one that has ended does nothing. It may take a moment
+  # until its memory is back, which `wait` waits for.
   stop @1 () -> ();
 }
 
@@ -155,6 +158,8 @@ struct End {
     faulted @1 :UInt64;
     # `Instance.stop`, or its caller ended.
     stopped @2 :Void;
+    # It never ran, and isn't started again.
+    notStarted @3 :StartFailure;
   }
 }
 
@@ -180,5 +185,6 @@ interface Compositions {
   add @0 (component :Component) -> ();
   # Start everything added since the last `enact`, in the order added.
   # Fails as the first that can't be started does; what started before it keeps running.
+  # Whether they do run shows later, as with `Supervisor.start`.
   enact @1 () -> ();
 }

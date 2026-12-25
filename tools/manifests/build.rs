@@ -7,15 +7,16 @@
 use std::path::Path;
 
 /// The system's schemas, under `interfaces/`.
-const SYSTEM: [&str; 4] = [
+const SYSTEM: [&str; 5] = [
     "system/component.capnp",
+    "system/loader.capnp",
     "system/memory.capnp",
     "system/resolver.capnp",
     "system/supervisor.capnp",
 ];
 
 /// The programs whose bootstrap messages this crate writes.
-const PROGRAMS: [&str; 3] = ["memory", "resolver", "supervisor"];
+const PROGRAMS: [&str; 4] = ["loader", "memory", "resolver", "supervisor"];
 
 /// A schema file's id, which is its first line.
 fn file_id(path: &Path) -> u64 {

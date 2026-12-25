@@ -8,7 +8,7 @@ use sap_interfaces::component_capnp::limits;
 use sap_rt::slots::{self, slot};
 use sap_rt::{account, println};
 
-use crate::objects::{drop_slot, new_slot};
+use crate::objects::drop_slot;
 use crate::supervisor::StartError;
 
 /// An instance's memory account, by the slots of its capabilities.
@@ -18,9 +18,6 @@ pub struct Memory {
     /// Its control, to empty it and end it, and for the overheads of the
     /// components the instance starts.
     pub control: usize,
-    /// The untyped memory from it that the instance's process is built
-    /// from.
-    pub process: usize,
 }
 
 impl Memory {
@@ -31,32 +28,17 @@ impl Memory {
         let reservation = terms.get_reservation();
         let limit = terms.get_limit();
 
-        let process = new_slot()?;
         // The account's own capability, then its control's.
-        let Some(caps) = slots::alloc_range(2) else {
-            slots::free(process);
-            return Err(StartError::Full);
-        };
+        let caps = slots::alloc_range(2).ok_or(StartError::Full)?;
         if account::child(parent, reservation, limit, slot(caps)).is_err() {
             slots::free_range(caps, 2);
-            slots::free(process);
             return Err(StartError::OverLimit);
         }
 
         Ok(Memory {
             account: caps,
             control: caps + 1,
-            process,
         })
-    }
-
-    /// Allocate the memory to build a process from, of the size `limits`
-    /// gives.
-    pub fn allocate_process(&self, limits: limits::Reader) -> Result<(), StartError> {
-        let bits = limits.get_memory()?.get_process_bits();
-        account::allocate(self.account, bits, slot(self.process))
-            .map_err(|_| StartError::OverLimit)?;
-        Ok(())
     }
 
     /// Destroy everything made from the memory, and keep it for a new
@@ -72,7 +54,7 @@ impl Memory {
         if let Err(error) = account::destroy(self.control) {
             println!("supervisor: ending an account failed: {error:?}");
         }
-        for cap in [self.account, self.control, self.process] {
+        for cap in [self.account, self.control] {
             drop_slot(cap);
         }
     }

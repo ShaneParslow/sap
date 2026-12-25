@@ -3,8 +3,8 @@
 //! - what an instance says to its parent, or the kernel about its faults, is a plain
 //!   message (`sap_process::parent`), handled by `crate::instance`;
 //! - a call on one of the interfaces the supervisor serves
-//!   (`interfaces/system/supervisor.capnp`) is a Cap'n Proto RPC message, through the
-//!   kernel or on a channel (`sap_rpc::Listener`).
+//!   (`interfaces/system/supervisor.capnp`, `loader.capnp`) is a Cap'n Proto RPC message,
+//!   through the kernel or on a channel (`sap_rpc::Listener`).
 //!
 //! The supervisor makes the channels between components (`crate::channels`), and takes
 //! its own ends of those that are to itself from there, rather than from a parent, as
@@ -23,9 +23,10 @@ use sap_rt::slots::slot;
 use crate::api::{Handle, StartsFor};
 use crate::channels::OwnEnds;
 use crate::compose::{Adds, Scope};
+use crate::loads::{Loading, Loads};
 use crate::supervisor::{
     API_BADGE, BADGE_INDEX, COMPOSED_BADGE, COMPOSITIONS_BADGE, HANDLE_BADGE, INSTANCE_BADGE,
-    Supervisor,
+    LOADING_BADGE, RUNNING_BADGE, Supervisor,
 };
 
 /// The supervisor, as `Listener::run_with` serves it. Only one of this and its
@@ -73,6 +74,13 @@ impl Serve for Service {
             COMPOSITIONS_BADGE if index == 0 => {
                 let scope = Scope::Root;
                 rpc::compositions::serve(&mut Adds { supervisor, scope }, request, answer)
+            }
+
+            LOADING_BADGE => rpc::loading::serve(&mut Loads(supervisor), request, answer),
+            RUNNING_BADGE => {
+                let number = request.badge & BADGE_INDEX;
+                let mut loading = Loading { supervisor, number };
+                rpc::running::serve(&mut loading, request, answer)
             }
 
             _ => answer.exception(&Exception::failed("not an object of the supervisor's")),

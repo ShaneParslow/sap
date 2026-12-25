@@ -1,11 +1,11 @@
-//! The programs the supervisor can start, from its bootstrap message, each
-//! named by the BLAKE3 hash of its image.
+//! The programs the loader can start, from its bootstrap message, each named by the
+//! BLAKE3 hash of its image.
 
 use alloc::vec::Vec;
 
 use sap_rt::println;
 
-use crate::components::supervisor_capnp::program;
+use crate::components::loader_capnp::program;
 
 /// A program's name: the BLAKE3 hash of its image.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -18,13 +18,13 @@ impl core::fmt::Display for Hash {
     }
 }
 
-/// A program the supervisor can start.
+/// A program the loader can start.
 struct Program {
     hash: Hash,
     image: &'static [u8],
 }
 
-/// Every program the supervisor can start.
+/// Every program the loader can start.
 pub struct Programs(Vec<Program>);
 
 impl Programs {
@@ -36,12 +36,12 @@ impl Programs {
         let mut programs = Vec::new();
         for program in list {
             let hash = program.get_hash()?.try_into();
-            let hash = Hash(hash.expect("supervisor: a program's hash is 32 bytes"));
+            let hash = Hash(hash.expect("loader: a program's hash is 32 bytes"));
             let image = program.get_image()?;
 
             let name = program.get_name()?.to_str()?;
             let size = image.len() / 1024;
-            println!("supervisor: can start {name} {hash} ({size} KiB)");
+            println!("loader: can start {name} {hash} ({size} KiB)");
             programs.push(Program { hash, image });
         }
         Ok(Programs(programs))

@@ -104,7 +104,7 @@ impl Handle<'_> {
         let method = request.method;
         let is_wait = method.interface == rpc::instance::INTERFACE
             && usize::from(method.ordinal) == methods::instance::WAIT;
-        if is_wait && self.supervisor.composed(self.composed).ended.is_none() {
+        if is_wait && self.supervisor.ended(self.composed).is_none() {
             return self.postpone(request, answer);
         }
         rpc::instance::serve(&mut self, request, answer)

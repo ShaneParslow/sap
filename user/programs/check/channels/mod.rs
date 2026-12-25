@@ -157,12 +157,12 @@ fn connect_peer<'b>(
 
     let (bootstrap, len) = peer_bootstrap(mode, data_pages);
     let imports = [
-        (ep, Give::Copy(rights::READ)),
-        (theirs, Give::Copy(rights::READ)),
-        (my_bell, Give::Copy(rights::WRITE)),
-        (reply, Give::Copy(rights::ALL)),
-        (theirs_in, Give::Copy(rights::ALL)),
-        (put_mine, Give::Copy(rights::WRITE)),
+        (slot(ep), Give::Copy(rights::READ)),
+        (slot(theirs), Give::Copy(rights::READ)),
+        (slot(my_bell), Give::Copy(rights::WRITE)),
+        (slot(reply), Give::Copy(rights::ALL)),
+        (slot(theirs_in), Give::Copy(rights::ALL)),
+        (slot(put_mine), Give::Copy(rights::WRITE)),
     ];
     let launch = Launch {
         priority: 255,
@@ -334,11 +334,11 @@ fn channel_resources(info: &Env) -> (Parent, Slots) {
         timer_hz: info.timer_hz,
         flags: info.flags,
     };
-    (
-        parent,
-        Slots {
-            next: first,
-            end: first + SLOTS,
-        },
-    )
+    let mut slots = Slots {
+        next: first,
+        end: first + SLOTS,
+    };
+    let prepared = parent.prepare(&mut slots);
+    prepared.expect("page tables for the scratch address");
+    (parent, slots)
 }

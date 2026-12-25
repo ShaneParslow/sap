@@ -65,6 +65,8 @@ struct PeerBootstrap $Component.program("peer")
     # As a component whose `endpoint` is the Supervisor interface: start what
     # this describes, a message that is a `Component`, wait for it to end, and exit.
     startAndExit @24 :Data;
+    # The same, but fail at once instead of waiting: exit with 3.
+    startAndFail @29 :Data;
     # As a component: answer each call with the number of the export it is for, as
     # the label.
     tellExports @25 :Void;

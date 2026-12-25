@@ -6,10 +6,13 @@
 //! fails, in the same memory, emptied, and behind the same exports, so its
 //! clients' capabilities keep working: a call it died in gets no reply
 //! (`NO_REPLY`), and calls after wait for the new process. One that keeps failing
-//! is started again later each time (`Pause`), and in the end not any more.
+//! is started again later each time (`Pause`), and in the end not any more. One that
+//! couldn't be started isn't: it would fail in the same way.
 
 use alloc::string::String;
 
+use capnp::message::{Builder, SingleSegmentAllocator};
+use sap_interfaces::loader_capnp::StartFailure;
 use sap_interfaces::supervisor_capnp::{OnEnd, component, end, route};
 use sap_process::{parent, process_slot};
 use sap_rt::abi::fault;
@@ -18,7 +21,7 @@ use sap_rt::{exit, println};
 
 use crate::memory::Memory;
 use crate::message::{Kept, text};
-use crate::objects::{drop_original, free_place, new_badged, slot};
+use crate::objects::{drop_original, drop_slot, free_place, new_badged, slot};
 use crate::serve::Reply;
 use crate::supervisor::{API_BADGE, CLIENT_RIGHTS, INSTANCE_BADGE, StartError, Supervisor};
 
@@ -44,9 +47,13 @@ pub struct Instance {
     pub parent_cap: usize,
     pub api: usize,
     pub on_end: OnEnd,
-    /// When its process started, and how many times in a row it failed
-    /// within a second of starting.
-    started: u64,
+    /// Its number for the loader, until that has made it run (`crate::loads`), and then
+    /// the capability to what it is made of.
+    pub load: Option<u64>,
+    pub parts: Option<usize>,
+    /// When it last started, and how many times in a row it failed within a second of
+    /// that.
+    pub started: u64,
     rapid: u32,
     /// Set while it has no process, between failing and starting again.
     pause: Option<Pause>,
@@ -61,6 +68,9 @@ struct Pause {
     until: u64,
     /// How the instance failed.
     end: End,
+    /// Whether its memory is empty: not while the loader builds something that it had
+    /// started, which is in there.
+    is_emptied: bool,
 }
 
 /// How an instance or composition ended for good.
@@ -72,6 +82,8 @@ pub enum End {
     Faulted(u64),
     /// It was stopped.
     Stopped,
+    /// It never ran.
+    NotStarted(StartFailure),
 }
 
 impl End {
@@ -81,6 +93,7 @@ impl End {
             End::Exited(code) => to.set_exited(code),
             End::Faulted(label) => to.set_faulted(label),
             End::Stopped => to.set_stopped(()),
+            End::NotStarted(why) => to.set_not_started(why),
         }
     }
 }
@@ -118,9 +131,9 @@ impl Supervisor {
         self.create(index, name, component, memory, None)
     }
 
-    /// Make and start instance `index`, of `component`, named `name`, in
-    /// `memory`; a member of runtime composition `composed`, if any. If it
-    /// can't be, the memory is given back.
+    /// Make instance `index`, of `component`, named `name`, in `memory`, and have it
+    /// started; a member of runtime composition `composed`, if any. If it can't be, the
+    /// memory is given back.
     pub fn create(
         &mut self,
         index: usize,
@@ -129,6 +142,49 @@ impl Supervisor {
         memory: Memory,
         composed: Option<usize>,
     ) -> Result<(), StartError> {
+        let mut instance = self.new_instance(index, name, component, memory, composed)?;
+        match self.launch(component, &instance) {
+            Ok(load) => {
+                instance.load = Some(load);
+                self.instances[index] = Some(instance);
+                Ok(())
+            }
+            Err(error) => {
+                self.destroy(instance);
+                Err(error)
+            }
+        }
+    }
+
+    /// The loader as instance 0, which whoever started the supervisor started too, in
+    /// `memory`. The supervisor's composition ends with it: nothing could be started.
+    pub fn adopt_loader(&mut self, memory: Memory) -> Result<(), StartError> {
+        const NAME: &str = "loader";
+        let mut space = [0; 32];
+        let mut allocator = SingleSegmentAllocator::new(sap_ring::as_bytes_mut(&mut space));
+        let mut message = Builder::new(&mut allocator);
+        let mut loader: component::Builder = message.init_root();
+        loader.set_name(NAME);
+        loader.set_on_end(OnEnd::EndComposition);
+        let loader = loader.into_reader();
+
+        let index = free_place(&mut self.instances);
+        assert_eq!(index, 0, "supervisor: the loader comes first");
+        self.add_own(loader)?;
+        let instance = self.new_instance(index, NAME.into(), loader, memory, None)?;
+        self.instances[index] = Some(instance);
+        Ok(())
+    }
+
+    /// Instance `index`, without anything that runs yet, as `create` describes it.
+    fn new_instance(
+        &mut self,
+        index: usize,
+        name: String,
+        component: component::Reader,
+        memory: Memory,
+        composed: Option<usize>,
+    ) -> Result<Instance, StartError> {
         let (Ok(kept), Ok(on_end)) = (Kept::new(component), component.get_on_end()) else {
             memory.end();
             return Err(StartError::BadComponent);
@@ -145,24 +201,20 @@ impl Supervisor {
             return Err(StartError::Full);
         };
 
-        let instance = Instance {
+        Ok(Instance {
             name,
             component: kept,
             memory,
             parent_cap,
             api,
             on_end,
+            load: None,
+            parts: None,
             started: time(),
             rapid: 0,
             pause: None,
             composed,
-        };
-        if let Err(error) = self.launch(component, &instance) {
-            self.destroy(instance);
-            return Err(error);
-        }
-        self.instances[index] = Some(instance);
-        Ok(())
+        })
     }
 
     /// Handle a message from instance `index` on its parent capability, with
@@ -179,7 +231,7 @@ impl Supervisor {
     ) -> Option<Reply> {
         let first = words.first().copied().unwrap_or(0);
         let name = &self.instance(index).name;
-        let (success, end) = match label {
+        let end = match label {
             parent::CLIENT => return Some(self.name_client(index, first)),
             parent::OPEN_CHANNEL => return Some(self.open_channel(index, caps)),
             parent::TAKE_END => return Some(self.take_end(index, first)),
@@ -195,7 +247,7 @@ impl Supervisor {
                 } else {
                     println!("supervisor: {name} exited with code {first}");
                 }
-                (first == 0, End::Exited(first))
+                End::Exited(first)
             }
 
             fault::VM | fault::USER_EXCEPTION if words.len() >= fault::LENGTH => {
@@ -205,7 +257,7 @@ impl Supervisor {
                     words[fault::ADDRESS],
                     words[fault::CAUSE]
                 );
-                (false, End::Faulted(label as u64))
+                End::Faulted(label as u64)
             }
 
             _ => {
@@ -214,19 +266,23 @@ impl Supervisor {
             }
         };
 
-        let instance = self.instance(index);
-        match instance.on_end {
-            OnEnd::Restart if !success => self.restart(index, end),
-
-            // The end of the supervisor's own composition, and so its own.
-            OnEnd::EndComposition if instance.composed.is_none() => {
-                self.finish(index, end);
-                exit(!success as usize)
-            }
-
-            OnEnd::Forget | OnEnd::Restart | OnEnd::EndComposition => self.finish(index, end),
+        if self.instance(index).on_end == OnEnd::Restart && end != End::Exited(0) {
+            self.restart(index, end);
+        } else {
+            self.end_instance(index, end);
         }
         None
+    }
+
+    /// Instance `index` has ended for good, as `end`. With one that ends the supervisor's
+    /// own composition, so has the supervisor.
+    pub fn end_instance(&mut self, index: usize, end: End) {
+        let instance = self.instance(index);
+        let is_last = instance.on_end == OnEnd::EndComposition && instance.composed.is_none();
+        self.finish(index, end);
+        if is_last {
+            exit((end != End::Exited(0)) as usize);
+        }
     }
 
     /// Start instance `index` again after it failed, as `end`: at once the first
@@ -242,7 +298,7 @@ impl Supervisor {
             .expect("supervisor: no such instance");
 
         let now = time();
-        instance.rapid = if now - instance.started < self.parent.timer_hz {
+        instance.rapid = if now - instance.started < self.timer_hz {
             instance.rapid + 1
         } else {
             0
@@ -257,46 +313,66 @@ impl Supervisor {
             return;
         }
 
-        // Nothing of the process is left meanwhile.
-        let reset = instance
-            .component
-            .read(|component| self.reset(component, &instance));
         let wait = match instance.rapid {
             0 | 1 => 0,
-            times => (self.parent.timer_hz / WAITS_PER_SECOND) << (times - 2),
+            times => (self.timer_hz / WAITS_PER_SECOND) << (times - 2),
         };
         instance.pause = Some(Pause {
             until: now + wait,
             end,
+            is_emptied: false,
         });
         self.instances[index] = Some(instance);
-
-        if let Err(error) = reset {
-            println!("supervisor: restarting instance {index} failed: {error:?}");
-            self.finish(index, end);
-            return;
-        }
         self.start_paused();
     }
 
     /// Start every instance again whose wait for that is over, and have the
-    /// supervisor's timer signal when the next one's is.
+    /// supervisor's timer signal when the next one's is. Nothing of a process is left
+    /// while its instance waits.
     pub fn start_paused(&mut self) {
         for index in 0..self.instances.len() {
+            self.empty_paused(index);
             let paused = self.instances[index].take_if(|instance| {
                 let pause = instance.pause.as_ref();
-                pause.is_some_and(|pause| pause.until <= time())
+                pause.is_some_and(|pause| pause.is_emptied && pause.until <= time())
             });
             if let Some(instance) = paused {
                 self.start_again(index, instance);
             }
         }
 
+        // One that isn't emptied yet waits for the loader.
         let instances = self.instances.iter().flatten();
         let pauses = instances.filter_map(|instance| instance.pause);
+        let pauses = pauses.filter(|pause| pause.is_emptied);
         if let Some(until) = pauses.map(|pause| pause.until).min() {
             let set = self.alarm.signal_by(until);
             set.expect("supervisor: its timer");
+        }
+    }
+
+    /// Empty the memory of instance `index` if it waits to be started again and the
+    /// loader has nothing in there any more.
+    fn empty_paused(&mut self, index: usize) {
+        let is_ready = self.instances[index].as_ref().is_some_and(|instance| {
+            let pause = instance.pause.as_ref();
+            pause.is_some_and(|pause| !pause.is_emptied)
+                && self.loads_under(&instance.name).is_empty()
+        });
+        if !is_ready {
+            return;
+        }
+        let instance = self.instances[index].take();
+        let mut instance = instance.expect("supervisor: it was just there");
+
+        let reset = self.reset(&mut instance);
+        let pause = instance.pause.as_mut().expect("supervisor: it is paused");
+        pause.is_emptied = true;
+        let end = pause.end;
+        self.instances[index] = Some(instance);
+        if let Err(error) = reset {
+            println!("supervisor: restarting instance {index} failed: {error:?}");
+            self.end_instance(index, end);
         }
     }
 
@@ -307,26 +383,28 @@ impl Supervisor {
         let started = instance
             .component
             .read(|component| self.launch(component, &instance));
-        instance.started = time();
+        instance.load = started.ok();
         self.instances[index] = Some(instance);
 
         if let Err(error) = started
             && let Some(Pause { end, .. }) = pause
         {
             println!("supervisor: restarting instance {index} failed: {error:?}");
-            self.finish(index, end);
+            self.end_instance(index, end);
         }
     }
 
     /// Destroy `instance`'s process and cut off the capabilities it had to
-    /// the supervisor, keeping what a new process of `component` needs: its memory
+    /// the supervisor, keeping what a new process of its component needs: its memory
     /// (emptied), the originals of those capabilities, and its exports.
-    fn reset(
-        &mut self,
-        component: component::Reader,
-        instance: &Instance,
-    ) -> Result<(), StartError> {
-        instance.memory.empty(component.get_limits()?)?;
+    fn reset(&mut self, instance: &mut Instance) -> Result<(), StartError> {
+        let Instance {
+            memory, component, ..
+        } = &*instance;
+        component.read(|component| memory.empty(component.get_limits()?))?;
+        if let Some(parts) = instance.parts.take() {
+            drop_slot(parts);
+        }
         for original in [instance.parent_cap, instance.api] {
             let _ = slot(original).revoke();
         }
@@ -381,12 +459,16 @@ impl Supervisor {
 
     /// Destroy `instance`: its memory, with every object made from it, the
     /// capabilities it had to the supervisor, and the capabilities made for it as a
-    /// client of exports.
+    /// client of exports. What it started was stopped before. The memory is back a
+    /// little later if the loader has something in there (`crate::loads`).
     pub fn destroy(&mut self, instance: Instance) {
-        instance.memory.end();
+        self.clients.retain(|c| c.component != instance.name);
         for original in [instance.parent_cap, instance.api] {
             drop_original(original);
         }
-        self.clients.retain(|c| c.component != instance.name);
+        if let Some(parts) = instance.parts {
+            drop_slot(parts);
+        }
+        self.end_memory(instance);
     }
 }

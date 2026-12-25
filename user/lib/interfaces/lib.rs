@@ -94,6 +94,11 @@ pub mod launcher_capnp {
 }
 
 #[allow(clippy::all)]
+pub mod loader_capnp {
+    include!(concat!(env!("OUT_DIR"), "/system/loader_capnp.rs"));
+}
+
+#[allow(clippy::all)]
 pub mod log_capnp {
     include!(concat!(env!("OUT_DIR"), "/system/log_capnp.rs"));
 }

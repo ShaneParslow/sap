@@ -7,7 +7,7 @@ sap ("sap is for sapabilities") is a capability-based operating system built aro
 - `kernel/` — kernel source (`kernel/arch/riscv/` first).
 - `abi/` — the kernel's binary interface, shared by the kernel and user code.
 - `user/` — userspace: runtime libraries in `user/lib/`, programs in `user/programs/`.
-- `user/programs/root-task/` — the first program, and the only one that knows what the kernel hands over at boot; starts the memory manager and the supervisor. `user/programs/supervisor/` starts everything else.
+- `user/programs/root-task/` — the first program, and the only one that knows what the kernel hands over at boot; starts the memory manager, the supervisor and the loader. `user/programs/supervisor/` runs everything else: names, accounts, capabilities, restarts. `user/programs/loader/` builds and starts the processes for it (`interfaces/system/loader.capnp`).
 - `interfaces/` — Cap'n Proto schemas: `system/` (the system's interfaces, and `component.capnp`, how a program defines itself as a component) and `test/` (interfaces only the checks use). Each program's own schema, its bootstrap struct with its declarations, is `user/programs/<name>/<name>.capnp`.
 - `boot/` — boot requests: what the resolver runs, chosen with `SAP_BOOT=<name>` (a file here, or a program's name; `check` by default).
 - `user/programs/test-kernel/` — the kernel's tests, run in place of `root-task`: `SAP_ROOT=test-kernel cargo run`. `check` tests the runtime and services.
@@ -17,7 +17,7 @@ sap ("sap is for sapabilities") is a capability-based operating system built aro
 - `user/programs/bridge/` — carries calls between sap and another machine, both ways, over a serial port (`SAP_BOOT=linux`, or `linux-objects` for the checks, with `SAP_SERIAL=<socket>`). `user/lib/line/` tells connections on the line apart; Linux programs use it too.
 - `tools/qemu.sh` — the machine `cargo run` and `tools/test-run.sh` boot: QEMU's virt board with a disk (`SAP_DISK`, `target/disk.img` by default).
 - `tools/board/` — building and booting on real boards (`d1/`: the MangoPi MQ-Pro over USB).
-- `tools/manifests/` — host-only crate for the root task's build: reads programs' declarations (`interfaces/system/component.capnp` annotations) into manifests, and writes the bootstrap messages of the memory manager and the supervisor (its programs, and the resolver with the boot request). Excluded from the workspace.
+- `tools/manifests/` — host-only crate for the root task's build: reads programs' declarations (`interfaces/system/component.capnp` annotations) into manifests, and writes the bootstrap messages of the memory manager, the supervisor (with the resolver and the boot request) and the loader (with the programs). Excluded from the workspace.
 - `toolchain/` — the CHERI toolchain and xfel as submodules, built by `toolchain/build.sh` into `toolchain/out/`.
 
 ## Notes and design

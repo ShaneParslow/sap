@@ -1,7 +1,7 @@
 //! Loading a program into a new process: its own address space, capability
 //! space and thread, built from untyped memory the caller provides. The
-//! root task starts the first two programs with it, and the supervisor every
-//! other.
+//! root task starts the first three programs with it, and the third of them, the
+//! loader (`user/programs/loader`), every other.
 //!
 //! The image is a static position-independent ELF, like the root task's
 //! (`image`). Each page is filled through a scratch mapping in the caller's
@@ -11,6 +11,10 @@
 //! buffer, and `a0` at its startup record (`sap_process::Startup`), in
 //! read-only pages that also hold the bootstrap message. Its CNode holds its
 //! runtime capabilities in the `process_slot` slots, then its imports.
+//!
+//! An object goes with the last capability to it, so somebody has to have those to the
+//! process's pages and page tables for as long as it runs. They are in a CNode of their
+//! own, made of the same memory (`parts`): whoever has the one to that has the process.
 
 #![no_std]
 #![feature(strict_provenance_lints)]
@@ -19,6 +23,7 @@
 
 mod arch;
 mod image;
+mod parts;
 mod space;
 
 use sap_abi::{SlotRange, attr, object, reg, rights};
@@ -28,6 +33,7 @@ use sap_sys::sys::Error;
 use sap_sys::{tcb, untyped, vspace};
 
 use crate::image::Image;
+use crate::parts::Parts;
 use crate::space::Space;
 
 /// The page size.
@@ -61,13 +67,21 @@ pub struct Parent {
     pub authority: usize,
     /// Untyped memory every object of the new process is made from.
     pub untyped: usize,
-    /// An unused, 1 GiB-aligned region of the caller's address space for
-    /// filling pages.
+    /// The address of an unused page of the caller's address space, for filling pages,
+    /// with every page table it takes (`Parent::prepare`).
     pub scratch: usize,
     /// Ticks per second of the time counter, and what the machine offers
     /// (`sap_process::startup_flags`), passed on in startup records.
     pub timer_hz: u64,
     pub flags: usize,
+}
+
+impl Parent {
+    /// Add the page tables that the scratch address lacks, in the next of `slots`. They
+    /// are made from `untyped`: if that is one process's memory, they go with it.
+    pub fn prepare(&self, slots: &mut Slots) -> Result<(), LoadError> {
+        space::add_tables(self, slots, self.vspace, self.scratch)
+    }
 }
 
 /// What the new process starts with, besides its image.
@@ -89,9 +103,9 @@ pub struct Launch<'a> {
     /// The caller's capability to the process's memory account, to copy
     /// into its account slot.
     pub account: Option<usize>,
-    /// The caller's capabilities to give as the process's imports, in
-    /// order.
-    pub imports: &'a [(usize, Give)],
+    /// The capabilities to give as the process's imports, in order, in any CNode that
+    /// the caller has.
+    pub imports: &'a [(SlotRef, Give)],
     /// The bootstrap message.
     pub bootstrap: &'a [u8],
 }
@@ -101,7 +115,7 @@ pub struct Launch<'a> {
 pub enum Give {
     /// A copy with these rights; the caller keeps its own.
     Copy(usize),
-    /// The capability itself; the caller's slot ends empty.
+    /// The capability itself; the slot it was in ends empty.
     Move,
 }
 
@@ -166,13 +180,16 @@ impl From<Error> for LoadError {
     }
 }
 
-/// A loaded process, configured but not started. Its objects' capabilities
-/// are in the caller's slots.
+/// A loaded process, configured but not started. Its fields are the caller's slots with
+/// capabilities to its main objects.
 pub struct Process {
     pub tcb: usize,
     pub cnode: usize,
     pub cnode_radix: usize,
     pub vspace: usize,
+    /// The CNode with the capabilities to all it is made of. The process ends when that
+    /// goes, and what the caller has of the others.
+    pub parts: usize,
 }
 
 impl Process {
@@ -187,12 +204,6 @@ impl Process {
     ) -> Result<(), Error> {
         self.slot(index)
             .copy_from(SlotRef::new(parent.cnode, cap), rights)
-    }
-
-    /// Move the caller's capability `cap` into slot `index` of the
-    /// process's CNode.
-    pub fn give_away(&self, parent: &Parent, index: usize, cap: usize) -> Result<(), Error> {
-        self.slot(index).move_from(SlotRef::new(parent.cnode, cap))
     }
 
     /// Slot `index` of the process's CNode, named through the caller's.
@@ -212,7 +223,7 @@ impl Process {
         slots: &mut Slots,
         va: usize,
     ) -> Result<(), LoadError> {
-        space::add_tables(parent, slots, self.vspace, va)
+        self.space(parent, slots).add_tables(va)
     }
 
     /// Let the process run.
@@ -231,15 +242,18 @@ impl Process {
         va: usize,
         granted: usize,
     ) -> Result<(), LoadError> {
-        space::map(
+        self.space(parent, slots)
+            .map(frame, va, granted, attr::EXECUTE_NEVER)
+    }
+
+    /// Its address space, to add to. What is made for that stays in `slots`.
+    fn space<'a>(&self, parent: &'a Parent, slots: &'a mut Slots) -> Space<'a> {
+        Space {
             parent,
             slots,
-            self.vspace,
-            frame,
-            va,
-            granted,
-            attr::EXECUTE_NEVER,
-        )
+            root: self.vspace,
+            parts: None,
+        }
     }
 }
 
@@ -294,7 +308,7 @@ impl Layout {
     }
 }
 
-/// Load `image` into a new process.
+/// Load `image` into a new process. It takes a few of `slots`, however large the image is.
 pub fn load(
     image: &[u8],
     parent: &Parent,
@@ -317,11 +331,12 @@ pub fn load(
     let cnode = retype(parent, slots, object::CNODE, launch.cnode_radix)?;
     let thread = retype(parent, slots, object::TCB, 0)?;
 
-    space::add_tables(parent, slots, parent.vspace, parent.scratch)?;
+    let pages = image.pages()? + launch.stack_pages + layout.startup_pages;
     let mut space = Space {
         parent,
-        slots,
         root,
+        parts: Some(Parts::new(parent, slots, pages)?),
+        slots,
     };
     map_image(&mut space, &image)?;
     let buffer = map_stack(&mut space, &layout, launch.stack_pages)?;
@@ -347,6 +362,8 @@ pub fn load(
         bootstrap_len: launch.bootstrap.len(),
     };
     map_startup(&mut space, &layout, record, launch.bootstrap)?;
+    let Space { slots, parts, .. } = space;
+    let mut parts = parts.expect("loader: made above");
 
     // The thread's capability space is the new CNode, with a guard so that
     // full-width addresses name its slots directly.
@@ -373,10 +390,19 @@ pub fn load(
         cnode,
         cnode_radix: launch.cnode_radix,
         vspace: root,
+        parts: parts.cnode,
     };
+    let from = |cap| SlotRef::new(parent.cnode, cap);
     process.give(parent, process_slot::CNODE, guarded, rights::ALL)?;
-    process.give_away(parent, process_slot::IPC_BUFFER, buffer)?;
+    process
+        .slot(process_slot::IPC_BUFFER)
+        .move_from(from(buffer))?;
     give_capabilities(&process, parent, slots, launch)?;
+
+    for own in [thread, cnode, root] {
+        parts.next().copy_from(from(own), rights::ALL)?;
+    }
+    parts.keep(from(guarded))?;
     Ok(process)
 }
 
@@ -387,6 +413,7 @@ fn map_image(space: &mut Space, image: &Image) -> Result<(), LoadError> {
         for page in segment.pages() {
             let frame = space.filled_frame(|bytes| image.fill(&segment, page, bytes))?;
             space.map(frame, LOAD_BASE + page, segment.granted, segment.attributes)?;
+            space.keep(frame)?;
         }
     }
     Ok(())
@@ -400,6 +427,7 @@ fn map_stack(space: &mut Space, layout: &Layout, pages: usize) -> Result<usize, 
     for page in 0..pages {
         let frame = space.frame()?;
         space.map(frame, layout.stack_bottom + page * PAGE, read_write, stack)?;
+        space.keep(frame)?;
     }
 
     let buffer = space.frame()?;
@@ -434,6 +462,7 @@ fn map_startup(
         })?;
         let va = layout.startup + page * PAGE;
         space.map(frame, va, rights::READ, attr::EXECUTE_NEVER)?;
+        space.keep(frame)?;
     }
     Ok(())
 }
@@ -449,7 +478,8 @@ fn give_capabilities(
     process.give(parent, process_slot::VSPACE, process.vspace, rights::ALL)?;
     if let Some(bits) = launch.spare_bits {
         let spare = retype(parent, slots, object::UNTYPED, bits)?;
-        process.give_away(parent, process_slot::UNTYPED, spare)?;
+        let spare = SlotRef::new(parent.cnode, spare);
+        process.slot(process_slot::UNTYPED).move_from(spare)?;
     }
     if let Some(endpoint) = launch.parent_endpoint {
         process.give(parent, process_slot::PARENT, endpoint, rights::ALL)?;
@@ -458,11 +488,11 @@ fn give_capabilities(
         process.give(parent, process_slot::ACCOUNT, account, rights::ALL)?;
     }
 
-    for (index, &(cap, give)) in launch.imports.iter().enumerate() {
-        let import = process_slot::FIRST_IMPORT + index;
+    for (index, &(from, give)) in launch.imports.iter().enumerate() {
+        let import = process.slot(process_slot::FIRST_IMPORT + index);
         match give {
-            Give::Copy(rights) => process.give(parent, import, cap, rights)?,
-            Give::Move => process.give_away(parent, import, cap)?,
+            Give::Copy(rights) => import.copy_from(from, rights)?,
+            Give::Move => import.move_from(from)?,
         }
     }
     Ok(())

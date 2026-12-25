@@ -6,7 +6,7 @@
 //!
 //! It pays for:
 //!
-//! - the CNode with the capabilities to the objects of the component's process,
+//! - the CNode that the component's capabilities wait in for the loader (`Given`),
 //! - the endpoint of its exports and the notification its clients signal,
 //! - what the supervisor writes down about it,
 //! - the channels it opens, as a client (`crate::channels`).
@@ -38,26 +38,40 @@ use crate::channels;
 use crate::objects::{drop_slot, make_room, new_object, new_slot, slot};
 use crate::supervisor::{StartError, Supervisor};
 
-/// log2 of how many objects a component's process may have, made from
-/// 2^`process_bits` bytes: nearly all are pages, so there are no more than fit.
-/// From 256, so that a small process has room for the others, to 2048.
-/// TODO: larger pages, for programs of more than 8 MiB.
-fn object_bits(process_bits: u8) -> usize {
-    const PAGE_BITS: usize = 12;
-    usize::from(process_bits)
-        .saturating_sub(PAGE_BITS)
-        .clamp(8, 11)
+/// Where the capabilities of a component are put for its process: a CNode, by the slot of
+/// the supervisor's capability to it. It is empty again once the loader has taken them.
+#[derive(Clone, Copy)]
+pub struct Given {
+    pub cnode: usize,
+    /// log2 of its slots.
+    pub radix: usize,
+    /// How many of the capabilities are imports.
+    pub imports: usize,
 }
 
-/// log2 of the memory for what every component costs: the CNode of
-/// 2^`object_bits` slots, its endpoint and notification, and `records` bytes.
-fn fixed_bits(object_bits: usize, records: usize) -> u8 {
+impl Given {
+    /// Those that aren't: to its parent, and to its account.
+    const OWN: usize = 2;
+
+    /// Its slot `index`.
+    pub fn slot(&self, index: usize) -> SlotRef {
+        SlotRef {
+            root: self.cnode,
+            index,
+            depth: self.radix,
+        }
+    }
+}
+
+/// log2 of the memory for what every component costs: the CNode of 2^`radix` slots
+/// for what it is given, its endpoint and notification, and `records` bytes.
+fn fixed_bits(radix: usize, records: usize) -> u8 {
     /// log2 of the bytes a slot takes.
     const SLOT_SIZE_BITS: usize = 6;
     /// More than the endpoint and the notification take.
     const SERVED_WITH: usize = 64;
 
-    let slots = 1 << (object_bits + SLOT_SIZE_BITS);
+    let slots = 1 << (radix + SLOT_SIZE_BITS);
     let size: usize = slots + SERVED_WITH + records;
     size.next_power_of_two().ilog2() as u8
 }
@@ -95,30 +109,26 @@ pub struct Overhead {
     /// The memory for what every component costs, while it is there: its id
     /// and slot.
     fixed: Option<(u64, usize)>,
-    /// Holds the capabilities to the objects of the component's process, and
-    /// log2 of its slots.
-    process_objects: usize,
-    object_bits: usize,
+    pub given: Given,
     /// The endpoint of its exports, and its notification.
     served_with: Vec<usize>,
 }
 
 impl Overhead {
-    /// An account for the overhead of `component`, whose process is made from
-    /// 2^`process_bits` bytes, and about which the supervisor writes down `records`
-    /// bytes: a child of the account whose control is in slot `payer`, or of the
-    /// supervisor's own.
+    /// An account for the overhead of `component`, which has `imports` imports, and
+    /// about which the supervisor writes down `records` bytes: a child of the account
+    /// whose control is in slot `payer`, or of the supervisor's own.
     fn new(
         id: usize,
         component: &str,
-        process_bits: u8,
+        imports: usize,
         records: usize,
         payer: Option<usize>,
     ) -> Result<Overhead, StartError> {
         // The account's own capability, then its control's.
         let caps = slots::alloc_range(2).ok_or(StartError::Full)?;
-        let object_bits = object_bits(process_bits);
-        let fixed_bits = fixed_bits(object_bits, records);
+        let radix = (Given::OWN + imports).next_power_of_two().ilog2() as usize;
+        let fixed_bits = fixed_bits(radix, records);
         let fixed = 1 << fixed_bits;
         // One of the channels may be to the supervisor.
         let own = 1 << channels::RECORDS_BITS;
@@ -138,8 +148,11 @@ impl Overhead {
             account: caps,
             control: caps + 1,
             fixed: None,
-            process_objects: 0,
-            object_bits,
+            given: Given {
+                cnode: 0,
+                radix,
+                imports,
+            },
             served_with: Vec::new(),
         };
         if let Err(error) = overhead.make_fixed(fixed_bits) {
@@ -159,7 +172,7 @@ impl Overhead {
             return Err(StartError::OverLimit);
         };
         self.fixed = Some((chunk.id, memory));
-        self.process_objects = new_object(memory, object::CNODE, self.object_bits)?;
+        self.given.cnode = new_object(memory, object::CNODE, self.given.radix)?;
         Ok(())
     }
 
@@ -172,20 +185,6 @@ impl Overhead {
         Ok(made)
     }
 
-    /// How many objects the component's process may have.
-    pub fn most_objects(&self) -> usize {
-        1 << self.object_bits
-    }
-
-    /// Slot `index` of the CNode for the process's objects.
-    pub fn process_object(&self, index: usize) -> SlotRef {
-        SlotRef {
-            root: self.process_objects,
-            index,
-            depth: self.object_bits,
-        }
-    }
-
     /// The component is gone for good: free everything but its channels.
     fn end_component(&mut self) {
         self.component = None;
@@ -196,9 +195,9 @@ impl Overhead {
         for object in self.served_with.drain(..) {
             drop_slot(object);
         }
-        if self.process_objects != 0 {
-            drop_slot(self.process_objects);
-            self.process_objects = 0;
+        if self.given.cnode != 0 {
+            drop_slot(self.given.cnode);
+            self.given.cnode = 0;
         }
     }
 
@@ -257,11 +256,11 @@ impl Supervisor {
         component: component::Reader,
         payer: Option<usize>,
     ) -> Result<(), StartError> {
-        let process_bits = component.get_limits()?.get_memory()?.get_process_bits();
+        let imports = component.get_imports()?.len() as usize;
         let records = records_of(name, component)?;
         make_room(records)?;
 
-        let overhead = Overhead::new(self.next_overhead, name, process_bits, records, payer)?;
+        let overhead = Overhead::new(self.next_overhead, name, imports, records, payer)?;
         self.next_overhead += 1;
         self.overheads.push(overhead);
         Ok(())

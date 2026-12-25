@@ -97,6 +97,10 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
             println!("its composition ended: faulted ({label})");
             1
         }
+        Ok(end::NotStarted(_)) => {
+            println!("its composition ended: a program couldn't be started");
+            1
+        }
         _ => {
             println!("its composition ended: stopped");
             1

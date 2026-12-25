@@ -113,6 +113,11 @@ impl<'a> Image<'a> {
             .map(|header| self.segment(&header))
     }
 
+    /// How many pages it takes.
+    pub fn pages(&self) -> Result<usize, LoadError> {
+        self.segments().map(|s| Ok(s?.pages().len())).sum()
+    }
+
     fn segment(&self, header: &ProgramHeader) -> Result<Segment, LoadError> {
         let start = header.p_vaddr as usize;
         let size = header.p_memsz as usize;

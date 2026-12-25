@@ -4,17 +4,22 @@
 
 use sap_abi::{attr, error, object, rights};
 use sap_sys::cnode::SlotRef;
+use sap_sys::sys::Error;
 use sap_sys::vspace;
 
+use crate::parts::Parts;
 use crate::{LoadError, PAGE, Parent, Slots, retype};
 
-/// An address space being built.
+/// An address space being built, or added to.
 pub struct Space<'a> {
     pub parent: &'a Parent,
     /// Slots for the objects made for it.
     pub slots: &'a mut Slots,
     /// Its root page table.
     pub root: usize,
+    /// Where the capabilities to them go once they are in place. Without that, they
+    /// stay in `slots`.
+    pub parts: Option<Parts>,
 }
 
 impl Space<'_> {
@@ -38,7 +43,8 @@ impl Space<'_> {
         Ok(frame)
     }
 
-    /// Map `frame` at `va`.
+    /// Map `frame` at `va`, with rights `granted`, adding the page tables that are
+    /// missing.
     pub fn map(
         &mut self,
         frame: usize,
@@ -46,36 +52,32 @@ impl Space<'_> {
         granted: usize,
         attributes: usize,
     ) -> Result<(), LoadError> {
-        map(
-            self.parent,
-            self.slots,
-            self.root,
-            frame,
-            va,
-            granted,
-            attributes,
-        )
-    }
-}
-
-/// Map `frame` at `va` in address space `space`, with rights `granted`,
-/// adding the page tables that are missing.
-pub fn map(
-    parent: &Parent,
-    slots: &mut Slots,
-    space: usize,
-    frame: usize,
-    va: usize,
-    granted: usize,
-    attributes: usize,
-) -> Result<(), LoadError> {
-    let map = || vspace::map_frame(frame, space, va, granted, attributes);
-    match map() {
-        Err(error) if error.0 == error::FAILED_LOOKUP => {
-            add_tables(parent, slots, space, va)?;
-            Ok(map()?)
+        let space = self.root;
+        let map = || vspace::map_frame(frame, space, va, granted, attributes);
+        match map() {
+            Err(error) if error.0 == error::FAILED_LOOKUP => {
+                self.add_tables(va)?;
+                Ok(map()?)
+            }
+            result => Ok(result?),
         }
-        result => Ok(result?),
+    }
+
+    /// Add page tables until `va` has every level.
+    pub fn add_tables(&mut self, va: usize) -> Result<(), LoadError> {
+        while let Some(table) = add_table(self.parent, self.slots, self.root, va)? {
+            self.keep(table)?;
+        }
+        Ok(())
+    }
+
+    /// The object whose capability is in slot `made`, the last one taken, is in place.
+    pub fn keep(&mut self, made: usize) -> Result<(), Error> {
+        if let Some(parts) = &mut self.parts {
+            parts.keep(SlotRef::new(self.parent.cnode, made))?;
+            self.slots.put_back(made);
+        }
+        Ok(())
     }
 }
 
@@ -86,17 +88,27 @@ pub fn add_tables(
     space: usize,
     va: usize,
 ) -> Result<(), LoadError> {
-    loop {
-        let table = retype(parent, slots, object::PAGE_TABLE, 0)?;
-        match vspace::map_page_table(table, space, va) {
-            Ok(()) => {}
-            Err(error) if error.0 == error::DELETE_FIRST => {
-                // Every level was there: this table isn't needed.
-                SlotRef::new(parent.cnode, table).delete()?;
-                slots.put_back(table);
-                return Ok(());
-            }
-            Err(error) => return Err(error.into()),
+    while add_table(parent, slots, space, va)?.is_some() {}
+    Ok(())
+}
+
+/// Add a page table to address space `space` at the first level that has none for `va`:
+/// its slot, unless every level was there.
+fn add_table(
+    parent: &Parent,
+    slots: &mut Slots,
+    space: usize,
+    va: usize,
+) -> Result<Option<usize>, LoadError> {
+    let table = retype(parent, slots, object::PAGE_TABLE, 0)?;
+    match vspace::map_page_table(table, space, va) {
+        Ok(()) => Ok(Some(table)),
+        Err(error) if error.0 == error::DELETE_FIRST => {
+            // This one isn't needed.
+            SlotRef::new(parent.cnode, table).delete()?;
+            slots.put_back(table);
+            Ok(None)
         }
+        Err(error) => Err(error.into()),
     }
 }

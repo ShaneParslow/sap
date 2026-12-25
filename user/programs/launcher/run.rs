@@ -6,6 +6,7 @@
 //!
 //! The main thread starts and stops them; others wait for one each (`running`).
 
+use sap_interfaces::loader_capnp::StartFailure;
 use sap_interfaces::resolver_capnp::resolver::resolve_params;
 use sap_interfaces::rpc::{compositions, instance, resolver, supervisor};
 use sap_interfaces::supervisor_capnp::{OnEnd, end};
@@ -26,6 +27,7 @@ pub enum Ended {
     Exited(u64),
     Faulted(u64),
     Stopped,
+    NotStarted(StartFailure),
 }
 
 impl Ended {
@@ -34,6 +36,7 @@ impl Ended {
             Ended::Exited(code) => end.set_exited(code),
             Ended::Faulted(label) => end.set_faulted(label),
             Ended::Stopped => end.set_stopped(()),
+            Ended::NotStarted(why) => end.set_not_started(why),
         }
     }
 }
@@ -172,6 +175,7 @@ impl Composition {
         Ok(match end.which() {
             Ok(end::Exited(code)) => Ended::Exited(code),
             Ok(end::Faulted(label)) => Ended::Faulted(label),
+            Ok(end::NotStarted(why)) => Ended::NotStarted(why.unwrap_or(StartFailure::Failed)),
             _ => Ended::Stopped,
         })
     }

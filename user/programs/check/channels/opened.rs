@@ -335,7 +335,7 @@ fn check_kept_channel(info: &Env) {
     /// What the supervisor needs for any component, with the account that is in,
     /// the memory a peer is built from, and what the server takes for its reply
     /// object.
-    const FIXED: u64 = (32 << 10) + ACCOUNT_COST;
+    const FIXED: u64 = (4 << 10) + ACCOUNT_COST;
     const PEER: u64 = 1 << 20;
     const PAGE: u64 = 4 << 10;
 

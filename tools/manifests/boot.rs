@@ -1,12 +1,13 @@
 //! The bootstrap messages of the programs that start first, written at build
-//! time: the memory manager's, and the supervisor's, whose composition is
-//! the resolver alone, given the boot request to resolve.
+//! time: the memory manager's; the supervisor's, whose composition is
+//! the resolver alone, given the boot request to resolve; and the loader's.
 
 use std::path::Path;
 
 use capnp::message::{Builder, HeapAllocator};
 
 use crate::component_capnp::manifest;
+use crate::components::loader_capnp::loader_bootstrap as loader;
 use crate::components::memory_capnp::memory_bootstrap as memory;
 use crate::components::resolver_capnp::resolver_bootstrap;
 use crate::components::supervisor_capnp::supervisor_bootstrap as supervisor;
@@ -17,7 +18,7 @@ use crate::{flat, read_flat};
 /// The program that decides what else runs.
 const RESOLVER: &str = "resolver";
 
-/// A program the supervisor can start.
+/// A program that can be started.
 pub struct Program {
     /// Its crate's name.
     pub name: String,
@@ -45,9 +46,10 @@ pub fn memory_bootstrap() -> Vec<u8> {
 }
 
 /// The supervisor's bootstrap message, for a process whose imports are the ASID
-/// pool, the memory manager's status and the machine's devices: it can start
-/// `programs`, and its own composition is the resolver, which adds what the boot
-/// request `request` wants to it.
+/// pool, the memory manager's status, the machine's devices, its own endpoint, the
+/// loader's notification, and the loader's account with its control. Its own composition
+/// is the resolver, which knows `programs`, and adds what the boot request `request`
+/// wants to it.
 pub fn supervisor_bootstrap(programs: &[Program], request: &Request) -> Vec<u8> {
     let resolver = programs
         .iter()
@@ -55,12 +57,15 @@ pub fn supervisor_bootstrap(programs: &[Program], request: &Request) -> Vec<u8> 
         .expect("the resolver is among the programs");
     let resolver_message = resolver_bootstrap(programs, request);
 
-    let images: usize = programs.iter().map(|program| program.image.len()).sum();
-    let mut message = builder(images + resolver_message.len() + (1 << 16));
+    let mut message = builder(resolver_message.len() + (1 << 16));
     let mut root = message.init_root::<supervisor::Builder>();
     root.set_asid_pool(0);
     root.set_memory_status(1);
     root.set_machine(2);
+    root.set_endpoint(3);
+    root.set_loader(4);
+    root.set_loaders_account(5);
+    root.set_loaders_control(6);
 
     let components = root.reborrow().init_composition().init_components(1);
     fill_resolver(components.get(0), resolver, &resolver_message);
@@ -70,6 +75,20 @@ pub fn supervisor_bootstrap(programs: &[Program], request: &Request) -> Vec<u8> 
         root.set_grants(request.get_grants().unwrap()).unwrap();
     });
 
+    flat(&message, "the supervisor's bootstrap")
+}
+
+/// The loader's bootstrap message, for a process whose imports are the supervisor's
+/// `Loading`, the notification that this signals, and the ASID pool: it can start
+/// `programs`.
+pub fn loader_bootstrap(programs: &[Program]) -> Vec<u8> {
+    let images: usize = programs.iter().map(|program| program.image.len()).sum();
+    let mut message = builder(images + (1 << 16));
+    let mut root = message.init_root::<loader::Builder>();
+    root.set_loading(0);
+    root.set_signal(1);
+    root.set_asid_pool(2);
+
     let mut list = root.init_programs(programs.len() as u32);
     for (i, program) in programs.iter().enumerate() {
         let mut out = list.reborrow().get(i as u32);
@@ -77,7 +96,7 @@ pub fn supervisor_bootstrap(programs: &[Program], request: &Request) -> Vec<u8> 
         out.set_hash(&program.hash);
         out.set_image(&program.image);
     }
-    flat(&message, "the supervisor's bootstrap")
+    flat(&message, "the loader's bootstrap")
 }
 
 /// Write the resolver, as a component of the supervisor's composition, into

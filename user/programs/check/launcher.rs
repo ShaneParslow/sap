@@ -130,6 +130,7 @@ impl Launcher {
             end::Exited(code) => Ended::Exited(code),
             end::Faulted(label) => Ended::Faulted(label),
             end::Stopped(()) => Ended::Stopped,
+            end::NotStarted(why) => Ended::NotStarted(why.expect("run: why it didn't start")),
         })
     }
 

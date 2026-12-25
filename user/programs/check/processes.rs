@@ -9,6 +9,7 @@ use crate::{Env, expect, slot, untyped_at_least};
 use alloc::vec;
 use alloc::vec::Vec;
 use capnp::message::{Builder, Reader, ReaderOptions, SegmentArray, SingleSegmentAllocator};
+use sap_interfaces::loader_capnp::StartFailure;
 use sap_interfaces::log_capnp::log::{write_params, write_results};
 use sap_interfaces::methods::restartable;
 use sap_interfaces::restartable_capnp::restartable::count_results;
@@ -138,7 +139,7 @@ pub fn check_process(info: &Env) {
         end: base + 600,
     };
     let (bootstrap, len) = peer_bootstrap(Mode::Call, 0);
-    let imports = [(badged, Give::Copy(rights::WRITE | rights::GRANT))];
+    let imports = [(slot(badged), Give::Copy(rights::WRITE | rights::GRANT))];
     let launch = Launch {
         priority: 255,
         spare_bits: Some(16),
@@ -147,14 +148,16 @@ pub fn check_process(info: &Env) {
         ..LAUNCH
     };
 
-    // Refused loads: errors, not panics, since a process manager loads on
-    // others' behalf.
+    let prepared = parent.prepare(&mut slots);
+    prepared.expect("page tables for the scratch address");
+
+    // Refused loads: errors, not panics, since the loader loads on others' behalf.
     let refused = |result: Result<loader::Process, LoadError>| result.err();
     assert_eq!(
         refused(loader::load(&[0x7f; 64], &parent, &mut slots, &launch)),
         Some(LoadError::BadImage("not an ELF file"))
     );
-    let too_many = [(badged, Give::Copy(rights::READ)); 64];
+    let too_many = [(slot(badged), Give::Copy(rights::READ)); 64];
     let crowded = Launch {
         imports: &too_many,
         ..LAUNCH
@@ -328,8 +331,8 @@ pub enum To<'a> {
     Supervisor,
 }
 
-/// A component to start through the Supervisor interface: `program` in a 2 MiB
-/// account, built from 1 MiB of it.
+/// A component to start through the Supervisor interface: `program` in an account of
+/// 2 MiB, unless it says otherwise, built from 1 MiB of it.
 pub struct Component<'a> {
     pub name: &'a str,
     pub program: &'a [u8],
@@ -340,6 +343,7 @@ pub struct Component<'a> {
     pub takes_channels: bool,
     pub on_end: OnEnd,
     pub reservation: u64,
+    pub limit: u64,
     /// What the program's own schema declares: only the resolver reads that.
     pub stack_pages: u16,
     /// The highest priority it may give its threads.
@@ -357,6 +361,7 @@ impl<'a> Component<'a> {
             takes_channels: false,
             on_end: OnEnd::Forget,
             reservation: 2 << 20,
+            limit: 2 << 20,
             stack_pages: 4,
             max_priority: 0,
         }
@@ -377,7 +382,7 @@ pub fn fill(mut c: component::Builder, component: &Component) {
     let mut limits = c.reborrow().init_limits();
     let mut terms = limits.reborrow().init_memory();
     terms.set_reservation(component.reservation);
-    terms.set_limit(component.reservation.max(2 << 20));
+    terms.set_limit(component.limit.max(component.reservation));
     terms.set_process_bits(20);
     limits.set_priority(255);
     limits.set_max_priority(component.max_priority);
@@ -433,10 +438,6 @@ pub fn refused<T>(result: Result<T, sap_rpc::Error>) -> Result<T, Exception> {
 /// The supervisor's reasons to refuse a component.
 pub fn bad_component() -> Exception {
     Exception::failed("malformed, or more than it may have")
-}
-
-pub fn no_such_program() -> Exception {
-    Exception::failed("no such program")
 }
 
 pub fn over_limit() -> Exception {
@@ -538,6 +539,7 @@ pub enum Ended {
     Exited(u64),
     Faulted(u64),
     Stopped,
+    NotStarted(StartFailure),
 }
 
 /// `wait` on `handle`: how the instance ended. The kernel answers a call through an empty
@@ -551,6 +553,7 @@ pub fn wait(handle: usize) -> Result<Ended, sap_rpc::Error> {
         end::Exited(code) => Ended::Exited(code),
         end::Faulted(fault) => Ended::Faulted(fault),
         end::Stopped(()) => Ended::Stopped,
+        end::NotStarted(why) => Ended::NotStarted(why.expect("wait: why it didn't start")),
     })
 }
 
@@ -868,18 +871,12 @@ pub fn check_instances(info: &Env) {
     let (handle, _) = start(info, &ends, &[]).expect("start one that ends its composition");
     assert_eq!(wait(handle), Ok(Ended::Exited(5)));
 
+    check_unstartable(info);
+
     // Refusals.
     let try_start = |component: &Component| start(info, component, &[]).err();
     let bad = Some(bad_component());
     let base = Component::new("refused", &peer, &bootstrap[..len]);
-    assert_eq!(
-        try_start(&Component {
-            program: &[0; 32],
-            ..base
-        }),
-        Some(no_such_program()),
-        "an unknown program"
-    );
     assert_eq!(
         try_start(&Component {
             program: &peer[..31],
@@ -1049,6 +1046,88 @@ fn check_failing(info: &Env) {
     let took = hundredths();
     assert!((155..400).contains(&took), "it took {took} hundredths");
     assert_eq!(used(), before, "their memory comes back");
+}
+
+/// Components that can't be made to run: how they ended says why, with an end that
+/// `restart` doesn't start again either. One stopped before it runs gives its memory back
+/// as others do, whatever it was at.
+fn check_unstartable(info: &Env) {
+    let used = || account::usage(info.account).expect("check's account").used;
+    let before = used();
+    let (bootstrap, len) = peer_bootstrap(Mode::Exit(0), 0);
+    let base = Component {
+        on_end: OnEnd::Restart,
+        ..Component::new("unstartable", &info.peer_hash, &bootstrap[..len])
+    };
+    let unknown = Component {
+        program: &[0; 32],
+        ..base
+    };
+    // With nothing of its account left for its process.
+    let small = Component {
+        reservation: 0,
+        limit: 1 << 16,
+        ..base
+    };
+    let large_stack = Component {
+        stack_pages: u16::MAX,
+        ..base
+    };
+    for (component, why) in [
+        (unknown, StartFailure::NoSuchProgram),
+        (small, StartFailure::TooLittleMemory),
+        (large_stack, StartFailure::TooLittleMemory),
+    ] {
+        let (handle, _) = start(info, &component, &[]).expect("start");
+        assert_eq!(wait(handle), Ok(Ended::NotStarted(why)));
+        assert_eq!(used(), before, "its memory comes back");
+    }
+
+    // Each a little later than the one before, so that some are stopped before the loader
+    // has them, some while it loads them, and some when they run.
+    let (bootstrap, len) = peer_bootstrap(Mode::Restartable, 0);
+    let served = Component {
+        routes: &[To::Serve],
+        exports: &["service"],
+        on_end: OnEnd::Restart,
+        ..Component::new("stopped", &info.peer_hash, &bootstrap[..len])
+    };
+    for yields in 0..60 {
+        let (handle, _) = start(info, &served, &[]).expect("start");
+        for _ in 0..yields {
+            sys::yield_now();
+        }
+        stop(handle);
+        assert_eq!(wait(handle), Ok(Ended::Stopped), "stopped early");
+        assert_eq!(used(), before, "its memory comes back");
+    }
+
+    // One that starts another and fails, again and again: what it started goes with it,
+    // loaded or not, before it starts again.
+    let mut scratch = [0u64; MAX_MESSAGE_LENGTH];
+    let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
+    let mut message = Builder::new(&mut allocator);
+    let mut bootstrap = message.init_root::<peer_bootstrap::Builder>();
+    bootstrap.set_endpoint(0);
+    let started = describe(&Component {
+        reservation: 0,
+        ..served
+    });
+    let mut mode = bootstrap.init_mode();
+    mode.set_start_and_fail(as_bytes(&started));
+    let starter = Component {
+        routes: &[To::Supervisor],
+        on_end: OnEnd::Restart,
+        reservation: 4 << 20,
+        ..Component::new(
+            "starter",
+            &info.peer_hash,
+            message.get_segments_for_output()[0],
+        )
+    };
+    let (handle, _) = start(info, &starter, &[]).expect("start");
+    assert_eq!(wait(handle), Ok(Ended::Exited(3)), "it keeps failing");
+    assert_eq!(used(), before, "all their memory comes back");
 }
 
 /// Restart: a service the supervisor restarts when it fails keeps its
