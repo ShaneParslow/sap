@@ -272,6 +272,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "primes"
+version = "0.1.0"
+dependencies = [
+ "capnp 0.27.2",
+ "sap-bindings",
+ "sap-channel",
+ "sap-interfaces",
+ "sap-process",
+ "sap-rpc",
+ "sap-rt",
+]
+
+[[package]]
 name = "probe"
 version = "0.1.0"
 dependencies = [
@@ -317,8 +330,6 @@ checksum = "d3f2ad9f15a07f4a0e1677124f9120ce7e83ab7e1ca7186af0ca9da529b62e80"
 name = "root-task"
 version = "0.1.0"
 dependencies = [
- "blake3",
- "capnpc",
  "sap-interfaces",
  "sap-loader",
  "sap-manifests",
@@ -385,6 +396,7 @@ dependencies = [
 name = "sap-manifests"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "capnp 0.27.2",
  "capnpc",
 ]

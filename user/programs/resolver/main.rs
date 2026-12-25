@@ -25,8 +25,9 @@
 //! and has the program's start and its service.
 //!
 //! Its output goes to the debug console: it runs before the log.
-//! TODO: choose among several providers by policy, not refuse; bind to exports within its caller's reach, not only those named
-//! by hand (design/processes.md in sap-docs).
+//! TODO: choose among several providers by policy, not refuse; bind to exports
+//! within its caller's reach, not only those named by hand (design/processes.md
+//! in sap-docs).
 
 #![no_std]
 #![no_main]

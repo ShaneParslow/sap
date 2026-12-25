@@ -6,7 +6,8 @@
 //!
 //! One thread has the channel, and makes these calls one after the other, as the server
 //! serves them.
-//! TODO: channels to other servers too, once there is something with objects of several.
+//! TODO: channels that stay open to other servers too, once there is something with objects
+//! of several that calls them often.
 
 use alloc::sync::Arc;
 use alloc::vec;
@@ -17,8 +18,9 @@ use sap_rt::println;
 use sap_rt::queue::Queue;
 use sap_rt::slots::{OwnedSlot, slot};
 
-use crate::by_kernel::{Arrived, ByKernel, Failed, copy, gone, make, window};
+use crate::by_kernel::{Arrived, ByKernel, Failed, copy, gone, make, no_slot, window};
 use crate::held::{Held, Incoming, Number, Outgoing, Struct, check_length};
+use crate::long_calls::LongCalls;
 use crate::work::{Call, Done, Event, Job, Jobs};
 
 /// Where the channel is mapped: addresses nothing else here uses.
@@ -32,13 +34,19 @@ const WORDS: usize = if MAX_CALL > MAX_ANSWER {
 };
 
 /// Do one job after the other of `jobs`. `endpoint` is the one this program receives on.
-pub fn work(jobs: &Jobs<Job>, events: &Arc<Queue<Event>>, endpoint: usize) -> ! {
+pub fn work(
+    jobs: &Jobs<Job>,
+    long_calls: &Arc<LongCalls>,
+    events: &Arc<Queue<Event>>,
+    endpoint: usize,
+) -> ! {
     let window = window();
     let mut caller = OnChannel {
         channel: ToServer::new(CHANNEL, window).expect("bridge: room for a channel"),
         by_kernel: ByKernel {
             window,
             words: vec![0; WORDS],
+            long_calls: long_calls.clone(),
             endpoint,
             events: events.clone(),
         },
@@ -173,15 +181,13 @@ impl OnChannel {
     fn hold_number(&mut self, import: Import) -> Result<Arc<Held>, Exception> {
         let current = self.channel.current().ok_or_else(gone)?;
         let words = &mut self.by_kernel.words;
-        let made = OwnedSlot::empty()
-            .ok_or_else(|| Exception::failed("the bridge has no slot"))
-            .and_then(|to| {
-                let made = self
-                    .channel
-                    .with(|connection| connection.capability(&import, slot(to.number()), words));
-                made.ok_or_else(gone)?.map_err(Failed::Call)?;
-                Ok(to)
-            });
+        let made = OwnedSlot::empty().ok_or_else(no_slot).and_then(|to| {
+            let made = self
+                .channel
+                .with(|connection| connection.capability(&import, slot(to.number()), words));
+            made.ok_or_else(gone)?.map_err(Failed::Call)?;
+            Ok(to)
+        });
         match made {
             Ok(capability) => {
                 let number = Number::Known(current, import);

@@ -3,7 +3,7 @@
 //! struct, made into its manifest (`Manifest` there), which the resolver reads.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use capnp::message::{Builder, HeapAllocator, ReaderOptions};
 use capnp::schema_capnp::{code_generator_request, field, node, type_, value};
@@ -92,14 +92,59 @@ fn text(value: value::Reader) -> String {
     }
 }
 
-/// The manifest of every program that declares one in the schemas the
-/// code generator request at `request` describes, by crate name, as flat
-/// messages.
-pub fn manifests(request: &Path) -> HashMap<String, Vec<u8>> {
-    let file = std::fs::File::open(request).unwrap();
+/// The schema files under `dir`, recursively.
+fn schemas_in(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            schemas_in(&path, out);
+        } else if path.extension().is_some_and(|e| e == "capnp") {
+            out.push(path);
+        }
+    }
+}
+
+/// What each of the programs `names` declares about itself, by name, as flat messages:
+/// manifests without an image's hash. Their schemas are in sap's sources at `sap`, and
+/// `each_file` hears of every schema that was read.
+pub fn declared(
+    sap: &Path,
+    names: &[&str],
+    mut each_file: impl FnMut(&Path),
+) -> HashMap<String, Vec<u8>> {
+    let interfaces = sap.join("interfaces");
+    let programs = sap.join("user/programs");
+    let mut files = Vec::new();
+    schemas_in(&interfaces, &mut files);
+    for name in names {
+        files.push(programs.join(name).join(format!("{name}.capnp")));
+    }
+    files.iter().for_each(|file| each_file(file));
+
+    // The schema compiler's request to a code generator describes them all.
+    let prefix = |dir: &Path| format!("--src-prefix={}", dir.display());
+    let output = std::process::Command::new("capnp")
+        .args([
+            "compile",
+            "-o-",
+            &prefix(&interfaces),
+            &prefix(&programs),
+            "-I",
+        ])
+        .arg(&interfaces)
+        .args(&files)
+        .output()
+        .expect("running capnp compile (is it installed?)");
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "capnp compile: {errors}");
+    read_request(&output.stdout)
+}
+
+/// The same from the schema compiler's request, which is `request`.
+fn read_request(mut request: &[u8]) -> HashMap<String, Vec<u8>> {
     let mut options = ReaderOptions::new();
     options.traversal_limit_in_words(None);
-    let message = capnp::serialize::read_message(std::io::BufReader::new(file), options).unwrap();
+    let message = capnp::serialize::read_message(&mut request, options).unwrap();
     let schemas = Schemas::new(message.get_root().unwrap());
 
     let mut manifests = HashMap::new();

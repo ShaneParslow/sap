@@ -17,6 +17,7 @@ sap ("sap is for sapabilities") is a capability-based operating system built aro
 - `user/programs/bridge/` — carries calls between sap and another machine, both ways, over a serial port (`SAP_BOOT=linux`, or `linux-objects` for the checks, with `SAP_SERIAL=<socket>`). `user/lib/line/` tells connections on the line apart; Linux programs use it too.
 - `tools/qemu.sh` — the machine `cargo run` and `tools/test-run.sh` boot: QEMU's virt board with a disk (`SAP_DISK`, `target/disk.img` by default).
 - `tools/board/` — building and booting on real boards (`d1/`: the MangoPi MQ-Pro over USB).
+- `tools/package.sh <name>` — builds a program that isn't in the boot image, to be installed on a running machine (`Launcher.install`): its manifest and image, in `target/packages/`. `user/programs/primes/` is one.
 - `tools/manifests/` — host-only crate for the root task's build: reads programs' declarations (`interfaces/system/component.capnp` annotations) into manifests, and writes the bootstrap messages of the memory manager, the supervisor (with the resolver and the boot request) and the loader (with the programs). Excluded from the workspace.
 - `toolchain/` — the CHERI toolchain and xfel as submodules, built by `toolchain/build.sh` into `toolchain/out/`.
 

@@ -1,0 +1,22 @@
+[package]
+name = "primes"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "primes"
+path = "main.rs"
+test = false
+bench = false
+
+[dependencies]
+capnp = { version = "0.27.2", default-features = false }
+sap-channel = { path = "../../lib/channel" }
+sap-interfaces = { path = "../../lib/interfaces" }
+sap-process = { path = "../../lib/process" }
+sap-rpc = { path = "../../lib/rpc" }
+# No heap: it doesn't allocate.
+sap-rt = { path = "../../lib/rt", default-features = false }
+
+[build-dependencies]
+sap-bindings = { path = "../../../tools/bindings" }

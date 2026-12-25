@@ -1,6 +1,6 @@
 //! Calls on sap's objects through the kernel, with params and results copied from one
 //! message to the other, whatever their types. The thread that makes one waits for the
-//! answer.
+//! answer. It makes those that are too long for that too (`long_calls`).
 //!
 //! TODO: give up a call once the other machine is gone, as a server that never answers
 //! keeps a thread of this program's.
@@ -20,6 +20,7 @@ use sap_rt::queue::Queue;
 use sap_rt::slots::{self, OwnedSlot};
 
 use crate::held::{Incoming, Outgoing, Struct, check_length};
+use crate::long_calls::LongCalls;
 use crate::work::{Call, Done, Event, Jobs};
 
 /// Slots for the capabilities in results to arrive in. They stay the caller's.
@@ -33,8 +34,14 @@ pub fn window() -> Window {
 
 /// Make one call after the other of `calls`. `endpoint` is the one this program receives
 /// on.
-pub fn work(calls: &Jobs<Call>, events: &Arc<Queue<Event>>, endpoint: usize) -> ! {
+pub fn work(
+    calls: &Jobs<Call>,
+    long_calls: &Arc<LongCalls>,
+    events: &Arc<Queue<Event>>,
+    endpoint: usize,
+) -> ! {
     let mut caller = ByKernel {
+        long_calls: long_calls.clone(),
         window: window(),
         words: vec![0; MAX_MESSAGE_LENGTH],
         endpoint,
@@ -49,6 +56,8 @@ pub fn work(calls: &Jobs<Call>, events: &Arc<Queue<Event>>, endpoint: usize) -> 
 
 /// What a thread needs to call objects.
 pub struct ByKernel {
+    /// For the calls that the kernel's messages have no room for.
+    pub long_calls: Arc<LongCalls>,
     /// Where the capabilities in results arrive.
     pub window: Window,
     /// For the messages of a call.
@@ -60,7 +69,10 @@ pub struct ByKernel {
 impl ByKernel {
     /// Make `call`: the results.
     pub fn call(&mut self, call: &Call) -> Result<Struct<Incoming>, Exception> {
-        check_length(&call.params, CALL_WORDS, MAX_MESSAGE_LENGTH)?;
+        if check_length(&call.params, CALL_WORDS, MAX_MESSAGE_LENGTH).is_err() {
+            let results = self.long_calls.call(call)?;
+            return Ok(self.incoming(results.words, results.capabilities));
+        }
         let capabilities = call.params.capabilities.iter();
         let gives = capabilities.map(|(word, sent)| (*word, copy(sent)));
 
@@ -73,17 +85,27 @@ impl ByKernel {
         let results = results.map_err(Exception::from)?;
 
         let capabilities = results.capabilities.into_iter();
-        let incoming = capabilities.filter_map(|(word, arrived)| {
-            let Arrived::Capability(arrived) = arrived else {
-                return None;
-            };
-            let incoming = Incoming::new(arrived, self.endpoint, &self.events);
-            Some((word, incoming))
+        let arrived = capabilities.filter_map(|(word, arrived)| match arrived {
+            Arrived::Capability(arrived) => Some((word, arrived)),
+            Arrived::Number(_) => None,
         });
-        Ok(Struct {
-            words: results.words,
-            capabilities: incoming.collect(),
-        })
+        Ok(self.incoming(results.words, arrived))
+    }
+
+    /// Results of these `words`, with the capabilities that `arrived`.
+    fn incoming(
+        &self,
+        words: Vec<u64>,
+        arrived: impl IntoIterator<Item = (usize, OwnedSlot)>,
+    ) -> Struct<Incoming> {
+        let incoming = |arrived| Incoming::new(arrived, self.endpoint, &self.events);
+        let arrived = arrived.into_iter();
+        Struct {
+            words,
+            capabilities: arrived
+                .map(|(word, arrived)| (word, incoming(arrived)))
+                .collect(),
+        }
     }
 }
 
@@ -115,6 +137,10 @@ impl From<Failed> for Exception {
             Failed::Call(_) => Exception::failed("an answer that makes no sense"),
         }
     }
+}
+
+pub fn no_slot() -> Exception {
+    Exception::failed("the bridge has no slot")
 }
 
 pub fn gone() -> Exception {

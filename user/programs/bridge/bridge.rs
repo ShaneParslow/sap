@@ -32,6 +32,7 @@ use sap_rt::timer::Alarm;
 
 use crate::by_kernel;
 use crate::held::{Held, Incoming, Number, Outgoing, Struct};
+use crate::long_calls::LongCalls;
 use crate::stubs::Stubs;
 use crate::work::{Call, Done, Event, Job, Jobs};
 
@@ -50,6 +51,8 @@ pub struct Shared {
     /// For the one with the channel, and for those that call through the kernel.
     pub on_channel: Jobs<Job>,
     pub by_kernel: Jobs<Call>,
+    /// For both, for long calls on other servers' objects.
+    pub long_calls: Arc<LongCalls>,
     /// Signalled when what was read from the port is dealt with.
     pub was_received: usize,
 }
@@ -315,7 +318,15 @@ impl Bridge {
         if self.calls > self.callers {
             let shared = self.shared.clone();
             let endpoint = self.endpoint;
-            let run = move || by_kernel::work(&shared.by_kernel, &shared.events, endpoint);
+            let run = move || {
+                let Shared {
+                    by_kernel,
+                    long_calls,
+                    events,
+                    ..
+                } = &*shared;
+                by_kernel::work(by_kernel, long_calls, events, endpoint)
+            };
             match self.threads.start(Box::new(run)) {
                 Ok(()) => self.callers += 1,
                 Err(error) => println!("no thread for a call, which waits: {error:?}"),

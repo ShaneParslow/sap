@@ -1,5 +1,5 @@
 //! What the root task's build works out from the schemas, so that nothing
-//! has to at boot:
+//! has to at boot, and `tools/package.sh` for a program that isn't in the boot image:
 //!
 //! - `declarations`: each program's manifest, what it declares about itself
 //!   with the annotations of `interfaces/system/component.capnp` on its
@@ -15,7 +15,7 @@ mod boot;
 mod declarations;
 
 pub use boot::{Program, Request, loader_bootstrap, memory_bootstrap, supervisor_bootstrap};
-pub use declarations::manifests;
+pub use declarations::declared;
 
 // The generated code of programs' schemas names the system's schemas as the
 // crate `sap_interfaces`, where programs find them; here they are this

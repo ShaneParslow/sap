@@ -12,7 +12,8 @@
 //! The main thread has all that is remembered, and never waits for a server (`bridge`).
 //! The others wait for it: one for what comes from the port, one with a channel
 //! (`on_channel`), and one for each call through the kernel at the same time
-//! (`by_kernel`). `work` is what they say to each other.
+//! (`by_kernel`), or on a channel if it is too long for the kernel (`long_calls`). `work` is
+//! what they say to each other.
 //!
 //! TODO: more than one connection, once there is something with more than one line.
 //! TODO: cut off another machine that has this program remember too much. It may ask
@@ -29,6 +30,7 @@ extern crate alloc;
 mod bridge;
 mod by_kernel;
 mod held;
+mod long_calls;
 mod on_channel;
 mod stubs;
 mod work;
@@ -62,6 +64,7 @@ use sap_rt::timers::Timer;
 use sap_rt::{notification, print, println, startup, tcb};
 
 use bridge::{Bridge, Shared, Start};
+use long_calls::LongCalls;
 use work::{Event, Jobs};
 
 /// Where the heap grows, and where the stacks of the threads are.
@@ -114,6 +117,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
             queue: Queue::new(for_kernel, notification()),
             notification: for_kernel,
         },
+        long_calls: Arc::new(LongCalls::new(notification())),
         was_received: notification(),
     });
 
@@ -123,12 +127,24 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let reading = threads.start(Box::new(move || read(from, &to_read)));
     reading.expect("bridge: a thread that reads");
     let calling = threads.start(Box::new(move || {
-        on_channel::work(&to_call.on_channel, &to_call.events, endpoint)
+        let shared = &*to_call;
+        on_channel::work(
+            &shared.on_channel,
+            &shared.long_calls,
+            &shared.events,
+            endpoint,
+        )
     }));
     calling.expect("bridge: a thread with a channel");
     let to_call = shared.clone();
     let calling = threads.start(Box::new(move || {
-        by_kernel::work(&to_call.by_kernel, &to_call.events, endpoint)
+        let shared = &*to_call;
+        by_kernel::work(
+            &shared.by_kernel,
+            &shared.long_calls,
+            &shared.events,
+            endpoint,
+        )
     }));
     calling.expect("bridge: a thread that calls");
 

@@ -66,7 +66,8 @@ struct Limits {
   # The instance's memory account (`memory.capnp`), its
   # `process_slot::ACCOUNT`, and a child of the account that pays for it.
   # Everything the instance is made of comes from it, so ending the
-  # instance is ending the account.
+  # instance is ending the account. The image of an installed program is
+  # in it too while the instance starts.
   memory @0 :AccountTerms;
   # Its thread's priority and the highest it may give its own threads,
   # both held to the loader's own by the kernel.

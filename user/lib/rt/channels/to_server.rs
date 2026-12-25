@@ -26,6 +26,10 @@ pub struct ToServer {
     opened: u64,
 }
 
+// SAFETY: the room, the buffer and the connection are its own, and nothing about them is
+// a thread's: they are memory of the program's, and slots.
+unsafe impl Send for ToServer {}
+
 impl ToServer {
     /// Not open yet. It is mapped at `address`, whose gigabyte it has for itself
     /// (`Room::new`), and the capabilities in answers arrive in `window`. What this

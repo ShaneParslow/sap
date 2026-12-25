@@ -31,9 +31,10 @@ pub struct Program {
 }
 
 impl Program {
-    /// The program `name`, whose image has `image_hash`, with what it declares
-    /// (`declarations::manifests`).
-    pub fn new(name: &str, image: Vec<u8>, image_hash: [u8; 32], declared: &[u8]) -> Program {
+    /// The program `name` with `image`, and with what it `declared`
+    /// (`declarations::declared`).
+    pub fn new(name: &str, image: Vec<u8>, declared: &[u8]) -> Program {
+        let image_hash = *blake3::hash(&image).as_bytes();
         let mut message = builder(1 << 15);
         read_flat(declared, |declared| {
             let declared = declared.get_root::<manifest::Reader>().unwrap();
