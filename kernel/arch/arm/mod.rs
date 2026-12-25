@@ -50,10 +50,11 @@ extern "C" fn arm_start(dtb: usize, image_pa: usize) -> ! {
     let reserved = boot.reserved.push(crate::paging::kernel_image());
     assert!(reserved, "boot: no room to reserve the kernel image");
     let controller = interrupts::find(&tree).into_iter().flatten();
+    let others = interrupts::sigmastar::find(&tree).into_iter().flatten();
     let reboot = reboot_register::find(&tree);
-    for registers in console.into_iter().chain(controller).chain(reboot) {
-        let kept = boot.kernel_devices.push(registers);
-        assert!(kept, "boot: no room for a device of the kernel's");
+    let devices = console.into_iter().chain(controller).chain(others);
+    for registers in devices.chain(reboot) {
+        boot.keep_device(registers);
     }
 
     let mut alloc = BootAllocator::new(mm::free_regions(&boot.memory, &boot.reserved));

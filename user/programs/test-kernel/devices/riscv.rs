@@ -1,13 +1,21 @@
 //! The devices of QEMU's `virt` machine for RISC-V: its clock is a goldfish RTC, which
 //! counts nanoseconds.
 
-use super::{read_clock, write_clock};
+use super::{Clock, read_clock, write_clock};
 
-/// The name the clock goes by in the device tree, its registers' physical address, and
-/// its interrupt line.
-pub const CLOCK_NAME: &[u8] = b"google,goldfish-rtc\0";
-pub const CLOCK_ADDRESS: usize = 0x10_1000;
-pub const CLOCK_LINE: usize = 11;
+pub const CLOCKS: [Clock; 1] = [Clock {
+    name: b"google,goldfish-rtc\0",
+    address: 0x10_1000,
+    line: A_LINE,
+    start: || (),
+    time,
+    ring_now,
+    ring_soon,
+    quiet,
+}];
+
+/// A line that a device can have.
+pub const A_LINE: usize = 11;
 
 /// The registers of a virtio device.
 pub const VIRTIO_ADDRESS: usize = 0x1000_8000;
@@ -27,19 +35,17 @@ const ALARM_HIGH: usize = 0x0c;
 const INTERRUPT_ENABLED: usize = 0x10;
 const CLEAR_INTERRUPT: usize = 0x1c;
 
-/// The time since 1970, in the clock's own units.
-pub fn time() -> u64 {
+/// Nanoseconds since 1970.
+fn time() -> u64 {
     let low = read_clock(TIME_LOW);
     u64::from(read_clock(TIME_HIGH)) << 32 | u64::from(low)
 }
 
-/// Make the alarm ring at once, and interrupt until it is made `quiet`.
-pub fn ring_now() {
+fn ring_now() {
     ring_at(time());
 }
 
-/// The same in a moment, long enough to go to sleep before.
-pub fn ring_soon() {
+fn ring_soon() {
     ring_at(time() + 20_000_000);
 }
 
@@ -49,7 +55,6 @@ fn ring_at(time: u64) {
     write_clock(ALARM_LOW, time as u32);
 }
 
-/// Stop the alarm.
-pub fn quiet() {
+fn quiet() {
     write_clock(CLEAR_INTERRUPT, 1);
 }

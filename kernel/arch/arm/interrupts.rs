@@ -17,7 +17,12 @@
 //! `INTERFACE_CONTROL` turn on group 0. Without it, the same bits are group 1's, and
 //! firmware has put the lines there. So nothing here depends on the state.
 //!
+//! Some boards have controllers of the maker's own between their devices and this one
+//! (`sigmastar`).
+//!
 //! TODO: the other CPUs' interfaces (SMP).
+
+pub mod sigmastar;
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -115,6 +120,8 @@ pub fn init() {
     }
     write(&DISTRIBUTOR, CONTROL, 1);
 
+    sigmastar::init();
+
     write(&INTERFACE, PRIORITY_MASK, 0xff);
     write(&INTERFACE, INTERFACE_CONTROL, 1);
 }
@@ -165,6 +172,7 @@ pub fn claim() -> Option<usize> {
 
 /// Let the claimed `line` interrupt again.
 pub fn complete(line: usize) {
+    sigmastar::complete(line);
     enable(line);
 }
 

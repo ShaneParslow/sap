@@ -1,21 +1,19 @@
 //! Devices: the device tree and device memory the kernel hands over, and
 //! interrupts.
 //!
-//! The device used is the real-time clock of QEMU's `virt` machine, which can raise an
-//! alarm: another one for each architecture (`riscv`, `arm`). On a machine without it,
-//! only the device tree is checked.
+//! The device used is a real-time clock, which can raise an alarm: each architecture has
+//! those of its machines (`riscv`, `arm`), and the device tree says which is there
+//! (`Clock`). On a machine without one, only the device tree is checked.
 
 #[cfg(target_arch = "arm")]
-#[path = "devices/arm.rs"]
+#[path = "devices/arm/mod.rs"]
 mod machine;
 #[cfg(target_arch = "riscv64")]
 #[path = "devices/riscv.rs"]
 mod machine;
 
-use machine::{
-    CLOCK_ADDRESS, CLOCK_NAME, NO_LINES, VIRTIO_ADDRESS, quiet, ring_now, ring_soon, time,
-};
-pub use machine::{CLOCK_LINE, UNUSED_LINE};
+pub use machine::{A_LINE, UNUSED_LINE};
+use machine::{CLOCKS, NO_LINES, VIRTIO_ADDRESS};
 
 use sap_rt::abi::root_task::BootInfo;
 use sap_rt::abi::{attr, error, identify, object, rights, root_task};
@@ -36,6 +34,32 @@ const PAGE: usize = 4096;
 /// What the first register of a virtio device reads ("virt").
 const VIRTIO_MAGIC: u32 = 0x7472_6976;
 
+/// A real-time clock with an alarm, and how to use it once its registers are mapped at
+/// `CLOCK_VA`.
+struct Clock {
+    /// The name it goes by in the device tree, its registers' physical address, and its
+    /// interrupt line.
+    name: &'static [u8],
+    address: usize,
+    line: usize,
+    /// Have it run, if it may not yet.
+    start: fn(),
+    /// The time, in the clock's own units, never 0.
+    time: fn() -> u64,
+    /// Make the alarm ring at once, and interrupt until it is made `quiet`.
+    ring_now: fn(),
+    /// The same in a moment, long enough to go to sleep before.
+    ring_soon: fn(),
+    /// Stop the alarm.
+    quiet: fn(),
+}
+
+/// What the device tree has, of what is tested here.
+struct Found {
+    clock: Option<&'static Clock>,
+    has_virtio: bool,
+}
+
 /// Check the device tree the kernel hands over; then make a frame of the
 /// clock's registers and use it, and try what device memory can't be used for.
 pub fn registers(info: &BootInfo) {
@@ -47,16 +71,17 @@ pub fn registers(info: &BootInfo) {
     let blocks = base + 8;
 
     make_many(parent, object::PAGE_TABLE, tables, 2);
-    let has_clock = read_device_tree(info, tables);
-    if !has_clock {
+    let found = read_device_tree(info, tables);
+    let Some(clock) = found.clock else {
         ok("revoke", slot(parent).revoke());
         println!("device tree reaches user mode");
         println!("missing device: a clock, to test device memory with");
         return;
-    }
+    };
 
-    let (first, region) = device_region(info, CLOCK_ADDRESS);
-    carve(first, region, CLOCK_ADDRESS, blocks, frame);
+    let (first, region) = device_region(info, clock.address);
+    let page = clock.address / PAGE * PAGE;
+    carve(first, region, page, blocks, frame);
     let identity = ok("identify", slot(frame).identify());
     let flags = identity.flags;
     assert!(flags & identify::DEVICE != 0, "a device frame says so");
@@ -71,8 +96,9 @@ pub fn registers(info: &BootInfo) {
     map_table(tables + 1, CLOCK_VA);
     let map = vspace::map_frame(frame, VSPACE, CLOCK_VA, RW, attr::EXECUTE_NEVER);
     ok("map the clock", map);
-    let before = time();
-    while time() == before {}
+    (clock.start)();
+    let before = (clock.time)();
+    while (clock.time)() == before {}
     assert!(before > 0, "the clock says 1970");
 
     // The kernel can't reach device memory, so it is no IPC buffer.
@@ -88,15 +114,23 @@ pub fn registers(info: &BootInfo) {
     // A page in the middle of a larger region, twice: device memory is
     // reset when nothing is left of it, like any other.
     ok("revoke the clock", slot(first).revoke());
-    let (first, region) = device_region(info, VIRTIO_ADDRESS);
+    let (address, is_virtio) = match found.has_virtio {
+        true => (VIRTIO_ADDRESS, true),
+        false => (page, false),
+    };
+    let (first, region) = device_region(info, address);
     for _ in 0..2 {
-        carve(first, region, VIRTIO_ADDRESS, blocks, frame);
+        carve(first, region, address, blocks, frame);
         let map = vspace::map_frame(frame, VSPACE, CLOCK_VA, RW, attr::EXECUTE_NEVER);
-        ok("map a virtio device", map);
-        // SAFETY: the device's registers are mapped here; reading this one
-        // has no effect.
-        let magic = unsafe { mapped::<u32>(CLOCK_VA).read_volatile() };
-        assert_eq!(magic, VIRTIO_MAGIC, "a virtio device's first register");
+        ok("map the device", map);
+        if is_virtio {
+            // SAFETY: the device's registers are mapped here; reading this one
+            // has no effect.
+            let magic = unsafe { mapped::<u32>(CLOCK_VA).read_volatile() };
+            assert_eq!(magic, VIRTIO_MAGIC, "a virtio device's first register");
+        } else {
+            assert!((clock.time)() >= before, "the clock goes on");
+        }
         ok("revoke the region", slot(first).revoke());
     }
 
@@ -120,16 +154,18 @@ pub fn interrupts(info: &BootInfo) {
     let control = root_task::slot::INTERRUPT_CONTROL;
 
     make_many(parent, object::PAGE_TABLE, tables, 2);
-    if !read_device_tree(info, tables) {
+    let Some(clock) = read_device_tree(info, tables).clock else {
         ok("revoke", slot(parent).revoke());
         println!("missing device: a clock, to test interrupts with");
         return;
-    }
-    let (first, region) = device_region(info, CLOCK_ADDRESS);
-    carve(first, region, CLOCK_ADDRESS, blocks, frame);
+    };
+    let (line, ring_now, quiet) = (clock.line, clock.ring_now, clock.quiet);
+    let (first, region) = device_region(info, clock.address);
+    carve(first, region, clock.address / PAGE * PAGE, blocks, frame);
     map_table(tables + 1, CLOCK_VA);
     let map = vspace::map_frame(frame, VSPACE, CLOCK_VA, RW, attr::EXECUTE_NEVER);
     ok("map the clock", map);
+    (clock.start)();
 
     // Some hundred times as long as an interrupt takes.
     let a_while = info.timer_hz / 50;
@@ -139,12 +175,12 @@ pub fn interrupts(info: &BootInfo) {
     // One handler for a line, and only for lines there are.
     ok(
         "a handler",
-        interrupt::make_handler(control, CLOCK_LINE, slot(handler)),
+        interrupt::make_handler(control, line, slot(handler)),
     );
-    let second = interrupt::make_handler(control, CLOCK_LINE, slot(copy));
+    let second = interrupt::make_handler(control, line, slot(copy));
     fails("a second handler", second, error::REVOKE_FIRST);
-    for line in NO_LINES {
-        let missing = interrupt::make_handler(control, line, slot(copy));
+    for none in NO_LINES {
+        let missing = interrupt::make_handler(control, none, slot(copy));
         fails("a line that doesn't exist", missing, error::RANGE_ERROR);
     }
 
@@ -179,7 +215,7 @@ pub fn interrupts(info: &BootInfo) {
     assert!(!rings(own), "an interrupt from a quiet clock");
 
     // A program can sleep until one comes.
-    ring_soon();
+    (clock.ring_soon)();
     let bits = ok("sleep", notification::wait(own));
     assert_eq!(bits, 0b100, "the alarm wakes this thread");
     quiet();
@@ -203,7 +239,7 @@ pub fn interrupts(info: &BootInfo) {
     ok("revoke its memory", slot(memory).revoke());
     ok("acknowledge", interrupt::acknowledge(handler));
     ok("delete the handler", slot(handler).delete());
-    let made = interrupt::make_handler(control, CLOCK_LINE, slot(handler));
+    let made = interrupt::make_handler(control, line, slot(handler));
     ok("a new one", made);
     make(memory, object::NOTIFICATION, own);
     let set = interrupt::set_notification(handler, own);
@@ -224,7 +260,7 @@ pub fn interrupts(info: &BootInfo) {
     );
     ok(
         "a handler from it",
-        interrupt::make_handler(copy, CLOCK_LINE, slot(handler)),
+        interrupt::make_handler(copy, line, slot(handler)),
     );
     ok("revoke the copy", slot(copy).revoke());
     fails(
@@ -254,8 +290,8 @@ fn wait_for(ntfn: usize, time: u64) -> Option<u64> {
 }
 
 /// Map the device tree, with the page table `table`, check its header, and
-/// unmap it. Returns whether it has the clock.
-fn read_device_tree(info: &BootInfo, table: usize) -> bool {
+/// unmap it.
+fn read_device_tree(info: &BootInfo, table: usize) -> Found {
     assert!(!info.device_tree.is_empty(), "no device tree");
     map_table(table, DEVICE_TREE_VA);
     let frames = info.device_tree.start..info.device_tree.end;
@@ -274,14 +310,16 @@ fn read_device_tree(info: &BootInfo, table: usize) -> bool {
     let word = |at: usize| u32::from_be_bytes(blob[at..at + 4].try_into().unwrap());
     assert_eq!(word(0), 0xd00d_feed, "the device tree's magic number");
     assert_eq!(word(4) as usize, blob.len(), "the device tree's size");
-    let has_clock = blob
-        .windows(CLOCK_NAME.len())
-        .any(|name| name == CLOCK_NAME);
+    let has = |name: &[u8]| blob.windows(name.len()).any(|part| part == name);
+    let found = Found {
+        clock: CLOCKS.iter().find(|clock| has(clock.name)),
+        has_virtio: has(b"virtio,mmio\0"),
+    };
 
     for frame in frames {
         ok("unmap the device tree", vspace::unmap_frame(frame));
     }
-    has_clock
+    found
 }
 
 /// The region of device memory that has physical `address`: its capability,
@@ -314,7 +352,7 @@ fn carve(from: usize, region: (usize, u8), address: usize, blocks: usize, frame:
     make(from, object::FRAME_4K, frame);
 }
 
-/// Read one of the clock's registers.
+/// Read one of the clock's registers, whose page is mapped at `CLOCK_VA`.
 fn read_clock(register: usize) -> u32 {
     // SAFETY: the clock's registers are mapped here (`registers`, `interrupts`), and
     // reading these has no other effect.

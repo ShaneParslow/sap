@@ -5,6 +5,8 @@
 
 use core::fmt;
 
+use crate::mm::PAGE_SIZE;
+
 #[derive(Clone, Copy)]
 pub struct Region {
     pub start: usize,
@@ -90,6 +92,20 @@ pub struct BootInfo {
 }
 
 impl BootInfo {
+    /// Keep the device whose registers are at `registers` for the kernel: the pages they are
+    /// in, of which another of its devices may have been first.
+    pub fn keep_device(&mut self, registers: Region) {
+        let start = registers.start / PAGE_SIZE * PAGE_SIZE;
+        let size = registers.end().next_multiple_of(PAGE_SIZE) - start;
+        let end = start + size;
+        let has = |device: &Region| device.start <= start && end <= device.end();
+        if self.kernel_devices.iter().any(has) {
+            return;
+        }
+        let kept = self.kernel_devices.push(Region { start, size });
+        assert!(kept, "boot: no room for a device of the kernel's");
+    }
+
     pub fn log(&self) {
         let (cpu, cpus, hz) = (self.boot_cpu, self.cpus, crate::clock::frequency());
         crate::info!("boot: cpu {cpu} of {cpus}, timer {hz} Hz");

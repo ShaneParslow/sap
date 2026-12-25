@@ -67,9 +67,36 @@
 		reg = <0x1f006000 0x1f>;
 	};
 
-	// Its interrupt goes through a controller of SigmaStar's own, which sap has no driver for.
+	// SigmaStar's own interrupt controllers, before the GIC: what goes through them, and as
+	// which of its shared lines it arrives there.
+	intc_fiq: interrupt-controller@1f201310 {
+		compatible = "mstar,mst-intc";
+		reg = <0x1f201310 0x40>;
+		#interrupt-cells = <3>;
+		interrupt-controller;
+		mstar,irqs-map-range = <96 127>;
+	};
+
+	intc_irq: interrupt-controller@1f201350 {
+		compatible = "mstar,mst-intc";
+		reg = <0x1f201350 0x40>;
+		#interrupt-cells = <3>;
+		interrupt-controller;
+		mstar,irqs-map-range = <32 95>;
+		mstar,intc-no-eoi;
+	};
+
+	rtc@1f002400 {
+		compatible = "mstar,msc313-rtc";
+		reg = <0x1f002400 0x40>;
+		interrupt-parent = <&intc_irq>;
+		interrupts = <0 44 4>;
+	};
+
 	serial@1f221000 {
 		compatible = "ns16550a";
+		interrupt-parent = <&intc_irq>;
+		interrupts = <0 34 4>;
 		reg = <0x1f221000 0x100>;
 		reg-shift = <3>;
 		clock-frequency = <172000000>;

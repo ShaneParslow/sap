@@ -46,12 +46,10 @@ extern "C" fn riscv_start(hart_id: usize, dtb: usize, image_pa: usize) -> ! {
     assert!(reserved, "boot: no room to reserve the kernel image");
     if let Some(start) = test_device {
         let size = PAGE_SIZE;
-        let kept = boot.kernel_devices.push(Region { start, size });
-        assert!(kept, "boot: no room for the test device");
+        boot.keep_device(Region { start, size });
     }
     if let Some(registers) = interrupts::find(&tree, hart_id) {
-        let kept = boot.kernel_devices.push(registers);
-        assert!(kept, "boot: no room for the interrupt controller");
+        boot.keep_device(registers);
     }
 
     let mut alloc = BootAllocator::new(mm::free_regions(&boot.memory, &boot.reserved));

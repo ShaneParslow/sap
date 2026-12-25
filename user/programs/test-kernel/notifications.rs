@@ -8,7 +8,7 @@ use sap_rt::abi::{error, object, reg, rights, root_task};
 use sap_rt::cnode::SlotRef;
 use sap_rt::{interrupt, notification, println, sys, tcb, timer};
 
-use crate::devices::CLOCK_LINE;
+use crate::devices::A_LINE;
 use crate::support::{
     CNODE, SPAWN_SLOTS, TCB, VSPACE, addresses, fails, make, map_data, map_table, ok, slot, spawn,
     try_retype, untyped_at_least,
@@ -200,7 +200,7 @@ impl Signaller {
         match self {
             Signaller::InterruptLine => {
                 let control = root_task::slot::INTERRUPT_CONTROL;
-                let made = interrupt::make_handler(control, CLOCK_LINE, slot(dest));
+                let made = interrupt::make_handler(control, A_LINE, slot(dest));
                 ok("a handler", made);
             }
             Signaller::Timer => make(parent, object::TIMER, dest),
