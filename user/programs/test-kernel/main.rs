@@ -14,6 +14,7 @@
 #![deny(implicit_provenance_casts, integer_to_ptr_transmutes)]
 
 mod caps;
+#[cfg(target_arch = "riscv64")]
 mod cheri;
 mod cycles;
 mod deletion;
@@ -61,6 +62,7 @@ fn sap_main(boot_info: usize, _: usize, _: usize) -> ! {
     transfer::capabilities(info);
     transfer::recognising(info);
     faults::delivery(info);
+    #[cfg(target_arch = "riscv64")]
     cheri::registers(info);
     hostile::arguments(info);
     teardown::every_state(info);

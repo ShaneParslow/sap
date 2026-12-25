@@ -19,10 +19,12 @@
 //! Endpoints are never invoked, and blocking system calls never made: both
 //! would wait forever.
 
-use sap_rt::abi::message::MessageInfo;
+use sap_rt::abi::message::{MESSAGE_REGISTERS, MessageInfo};
 use sap_rt::abi::root_task::BootInfo;
+use sap_rt::abi::syscall::register::ipc;
 use sap_rt::abi::{label, object, reg, rights, root_task, syscall};
 use sap_rt::cnode::SlotRef;
+use sap_rt::sys::Registers;
 use sap_rt::{interrupt, println, sys, timer, vspace};
 
 use crate::support::{addresses, fails, make, make_many, ok, slot, try_retype, untyped_at_least};
@@ -285,40 +287,24 @@ impl Scratch {
         }
 
         let info = MessageInfo::new(invocation.label, extra, length);
-        let mut regs = [invocation.target, info.to_register(), 0, 0, 0, 0, 0];
-        for (register, &word) in regs[2..6].iter_mut().zip(&buffer.msg) {
-            *register = word as usize;
+        let mut regs = registers(invocation.target, info.to_register(), 0);
+        for (i, &word) in buffer.msg.iter().enumerate().take(MESSAGE_REGISTERS) {
+            sys::put_word(&mut regs, ipc::message_register(i), word);
         }
-        raw_syscall(syscall::CALL, &mut regs);
-        self.tally(MessageInfo::from_register(regs[1]).label() != 0);
+        // SAFETY: an invocation writes only result registers and this thread's IPC
+        // buffer, which isn't used after it.
+        unsafe { sys::raw_syscall(syscall::CALL, &mut regs) };
+        self.tally(MessageInfo::from_register(regs[ipc::INFO]).label() != 0);
     }
 
     /// Run system call `number` with `regs` on fresh scratch objects.
-    fn run_syscall(&mut self, number: usize, mut regs: [usize; 7]) {
+    fn run_syscall(&mut self, number: usize, mut regs: Registers) {
         self.reset();
-        let error = raw_syscall(number, &mut regs);
+        // SAFETY: the calls made here write only result registers and this
+        // thread's IPC buffer, which nothing here holds a reference to.
+        let error = unsafe { sys::raw_syscall(number, &mut regs) };
         self.tally(error != 0);
     }
-}
-
-/// Make system call `number` with arguments and results in `regs`
-/// (`a0`..`a6`); returns what comes back in `a7`.
-fn raw_syscall(number: usize, regs: &mut [usize; 7]) -> usize {
-    let last: usize;
-    // SAFETY: the calls made here write only result registers and this
-    // thread's IPC buffer, which nothing else here holds a reference to
-    // across the call.
-    unsafe {
-        core::arch::asm!(
-            "ecall",
-            inlateout("a0") regs[0] => regs[0], inlateout("a1") regs[1] => regs[1],
-            inlateout("a2") regs[2] => regs[2], inlateout("a3") regs[3] => regs[3],
-            inlateout("a4") regs[4] => regs[4], inlateout("a5") regs[5] => regs[5],
-            inlateout("a6") regs[6] => regs[6], inlateout("a7") number => last,
-            options(nostack),
-        );
-    }
-    last
 }
 
 /// Every way of varying `invocation` one argument at a time: as given, each
@@ -476,6 +462,16 @@ fn invocations(s: &Scratch) -> [Invocation; 31] {
     ]
 }
 
+/// The registers of a system call on `cptr`, with the message info `info`, the reply
+/// object `reply` and zeroes for the message.
+fn registers(cptr: usize, info: usize, reply: usize) -> Registers {
+    let mut regs = Registers::default();
+    regs[ipc::CAPABILITY] = cptr;
+    regs[ipc::INFO] = info;
+    regs[ipc::REPLY] = reply;
+    regs
+}
+
 /// The system calls that can't block, each argument register in turn
 /// through the scratch objects and `CPTRS`, and numbers no call has.
 fn system_calls(s: &mut Scratch) {
@@ -495,20 +491,20 @@ fn system_calls(s: &mut Scratch) {
     };
 
     for number in calls {
-        for a0 in cptrs {
-            s.run_syscall(number, [a0, info, 0, 0, 0, 0, s.reply]);
+        for cptr in cptrs {
+            s.run_syscall(number, registers(cptr, info, s.reply));
         }
-        for a6 in cptrs {
-            s.run_syscall(number, [s.endpoint, info, 0, 0, 0, 0, a6]);
+        for reply in cptrs {
+            s.run_syscall(number, registers(s.endpoint, info, reply));
         }
-        for a1 in EXTREMES {
-            s.run_syscall(number, [s.endpoint, a1 as usize, 0, 0, 0, 0, s.reply]);
+        for info in EXTREMES {
+            s.run_syscall(number, registers(s.endpoint, info as usize, s.reply));
         }
     }
 
     // Numbers no call has (0x100 and 0x101 are the debug calls).
     for number in [13, 50, 0xff, 0x102, 0x1000, usize::MAX] {
-        s.run_syscall(number, [0; 7]);
+        s.run_syscall(number, Registers::default());
     }
 }
 

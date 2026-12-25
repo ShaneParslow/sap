@@ -151,3 +151,18 @@ pub fn spawn_with(
 pub fn spawn(parent: usize, slots: usize, va: usize, entry: Entry, args: [usize; 3]) -> usize {
     spawn_with(parent, slots, va, entry, args, true)
 }
+
+/// Fault: run an instruction that no machine has. If the fault is answered, the thread
+/// goes on, and the instruction runs again.
+pub fn illegal_instruction() {
+    #[cfg(target_arch = "arm")]
+    // SAFETY: undefined for good; the thread changes nothing by it.
+    unsafe {
+        core::arch::asm!("udf #0", options(nostack))
+    };
+    #[cfg(target_arch = "riscv64")]
+    // SAFETY: as above.
+    unsafe {
+        core::arch::asm!("unimp", options(nostack))
+    };
+}

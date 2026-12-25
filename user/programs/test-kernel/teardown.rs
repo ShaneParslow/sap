@@ -16,7 +16,8 @@ use sap_rt::abi::{object, rights};
 use sap_rt::{endpoint, notification, println, sys, tcb};
 
 use crate::support::{
-    Entry, addresses, make, make_many, ok, slot, spawn_with, try_retype, untyped_at_least,
+    Entry, addresses, illegal_instruction, make, make_many, ok, slot, spawn_with, try_retype,
+    untyped_at_least,
 };
 
 /// Each region's size, in bits: room for the objects, or for the worker's
@@ -127,8 +128,8 @@ extern "C" fn caller(ep: usize, me: usize, _: usize) -> ! {
 /// Run an illegal instruction, again each time the fault is answered.
 extern "C" fn faulter(_: usize, _: usize, _: usize) -> ! {
     loop {
-        // SAFETY: deliberately illegal; the handler decides what follows.
-        unsafe { core::arch::asm!("unimp") };
+        // The handler decides what follows.
+        illegal_instruction();
     }
 }
 

@@ -7,7 +7,9 @@ use sap_rt::abi::{fault, object, reg, rights};
 use sap_rt::address::mapped;
 use sap_rt::{endpoint, println, sys, tcb};
 
-use crate::support::{addresses, make, map_data, ok, slot, spawn, spawn_with, untyped_at_least};
+use crate::support::{
+    addresses, illegal_instruction, make, map_data, ok, slot, spawn, spawn_with, untyped_at_least,
+};
 
 /// What the faulting thread read after its handler fixed the fault.
 static FAULT_READ: AtomicUsize = AtomicUsize::new(0);
@@ -28,8 +30,8 @@ extern "C" fn faulter(address: usize, mode: usize, me: usize) -> ! {
         let value = unsafe { core::ptr::read_volatile(mapped::<usize>(address)) };
         FAULT_READ.store(value, Ordering::Relaxed);
     } else {
-        // SAFETY: deliberately illegal; the thread never resumes past it.
-        unsafe { core::arch::asm!("unimp") };
+        // The thread never resumes past it.
+        illegal_instruction();
     }
 
     loop {

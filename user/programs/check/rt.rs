@@ -116,8 +116,8 @@ pub fn check_heap(info: &Env) {
     let slots_in_use = slots::in_use();
 
     // About 2.3 MiB: more than one level-0 page table covers.
-    let big: Vec<usize> = core::hint::black_box((0..300_000).collect());
-    assert_eq!(big.iter().sum::<usize>(), 300_000 * 299_999 / 2);
+    let big: Vec<u64> = core::hint::black_box((0..300_000).collect());
+    assert_eq!(big.iter().sum::<u64>(), 300_000 * 299_999 / 2);
     assert!(
         heap::mapped() > 2 << 20,
         "the heap should have grown past 2 MiB"

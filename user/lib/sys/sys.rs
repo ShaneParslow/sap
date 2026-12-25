@@ -4,7 +4,9 @@ use sap_abi::message::{IpcBuffer, MAX_EXTRA_CAPS, MESSAGE_REGISTERS, MessageInfo
 use sap_abi::syscall;
 use sap_abi::syscall::register::{WORD_REGISTERS, ipc, simple};
 
-use crate::arch::Registers;
+/// The system call itself, for what has no function here: `Registers` holds the
+/// arguments, by their places in `sap_abi::syscall::register`, and then the results.
+pub use crate::arch::{Registers, syscall as raw_syscall};
 
 /// This thread's IPC buffer.
 ///
@@ -57,7 +59,7 @@ pub(crate) fn word_in(regs: &Registers, first: usize) -> u64 {
 }
 
 /// Put `word` in a system call's registers from `first` on.
-pub(crate) fn put_word(regs: &mut Registers, first: usize, word: u64) {
+pub fn put_word(regs: &mut Registers, first: usize, word: u64) {
     let parts = regs[first..first + WORD_REGISTERS].iter_mut();
     for (i, part) in parts.enumerate() {
         *part = word.unbounded_shr(usize::BITS * i as u32) as usize;

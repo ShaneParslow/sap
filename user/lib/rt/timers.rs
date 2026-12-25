@@ -2,8 +2,10 @@
 //! notification of the program's (`sap_sys::timer`), beside whatever else it
 //! waits for there.
 
+#[cfg(feature = "heap")]
 use core::mem::ManuallyDrop;
 
+#[cfg(feature = "heap")]
 use sap_channel::{Channel, Release};
 use sap_process::process_slot;
 use sap_sys::abi::{object, rights};

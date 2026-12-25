@@ -24,6 +24,7 @@ mod addresses;
 mod attacks;
 mod catalogs;
 mod channels;
+#[cfg(target_arch = "riscv64")]
 mod cheri;
 mod disk;
 mod images;
@@ -80,6 +81,7 @@ use channels::{
     check_many_clients, check_messages, check_opened, check_supervisor_channel, check_word_echo,
     measure_calls, measure_methods, measure_transfer,
 };
+#[cfg(target_arch = "riscv64")]
 use cheri::check_cheri;
 use components::check_capnp::{Part, check_bootstrap};
 use disk::check_disk;
@@ -125,6 +127,7 @@ struct Env {
     virtio_block_hash: [u8; 32],
     resolver: usize,
     /// Whether user mode may use CHERI capabilities.
+    #[cfg(target_arch = "riscv64")]
     cheri: bool,
     log: usize,
     /// A service restarted when it fails.
@@ -216,6 +219,7 @@ fn env(startup: &'static Startup) -> Result<Env, capnp::Error> {
             .try_into()
             .expect("check: the driver's hash is 32 bytes"),
         resolver: import(imports.get_resolver()),
+        #[cfg(target_arch = "riscv64")]
         cheri: startup.flags & startup_flags::CHERI != 0,
         log: import(imports.get_log()),
         restartable: import(imports.get_restartable()),
@@ -306,6 +310,7 @@ fn check_services(mut env: Env) {
     check_saved(&env);
     check_accounts(&env);
     check_attacks(&env);
+    #[cfg(target_arch = "riscv64")]
     check_cheri(&env);
 }
 

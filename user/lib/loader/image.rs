@@ -16,6 +16,9 @@ use sap_abi::{attr, rights};
 
 use crate::{LOAD_BASE, LoadError, PAGE, arch};
 
+/// The size of an address, which a relocation writes.
+const WORD: usize = size_of::<usize>();
+
 /// A program's image, to load at `LOAD_BASE`.
 pub struct Image<'a> {
     bytes: &'a [u8],
@@ -80,7 +83,7 @@ impl<'a> Image<'a> {
             if relocation.r_type != arch::RELATIVE {
                 return Err(bad("unsupported relocation"));
             }
-            if relocation.r_offset % 8 != 0 {
+            if relocation.r_offset % WORD as u64 != 0 {
                 return Err(bad("misaligned relocation"));
             }
         }
@@ -177,8 +180,8 @@ impl<'a> Image<'a> {
         for relocation in self.relocations() {
             let at = relocation.r_offset as usize;
             if (page..page + PAGE).contains(&at) {
-                let value = (LOAD_BASE as i64).wrapping_add(relocation.r_addend) as u64;
-                bytes[at - page..at - page + 8].copy_from_slice(&value.to_le_bytes());
+                let value = (LOAD_BASE as i64).wrapping_add(relocation.r_addend) as usize;
+                bytes[at - page..at - page + WORD].copy_from_slice(&value.to_le_bytes());
             }
         }
     }
