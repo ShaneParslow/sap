@@ -144,9 +144,9 @@ impl Registers {
             return Err(Error::Features);
         }
         let chosen = offered & (wanted | feature::VERSION_1);
-        for half in 0..2 {
+        for (half, bits) in [(0, chosen as u32), (1, (chosen >> 32) as u32)] {
             self.write(offset::DRIVER_FEATURES_SELECT, half);
-            self.write(offset::DRIVER_FEATURES, (chosen >> (32 * half)) as u32);
+            self.write(offset::DRIVER_FEATURES, bits);
         }
 
         self.add_status(status::FEATURES_OK);

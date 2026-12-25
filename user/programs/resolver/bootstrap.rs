@@ -209,8 +209,12 @@ fn set_imports(
             return Err("with an import outside the struct");
         }
         let word = &mut message[1 + offset / 2];
-        let shift = 32 * (offset % 2);
-        *word = (*word & !(0xffff_ffff << shift)) | (u64::from(index) << shift);
+
+        // Not with a mask shifted by 0 or 32: LLVM (21 and 23, at least) gets the shift by 0
+        // of a constant wrong for 32-bit Arm, and the other field was lost.
+        let mut fields = [*word as u32, (*word >> 32) as u32];
+        fields[offset % 2] = index;
+        *word = u64::from(fields[0]) | u64::from(fields[1]) << 32;
     }
     Ok(())
 }
