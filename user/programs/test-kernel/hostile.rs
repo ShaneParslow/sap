@@ -27,6 +27,7 @@ use sap_rt::cnode::SlotRef;
 use sap_rt::sys::Registers;
 use sap_rt::{interrupt, println, sys, timer, vspace};
 
+use crate::devices::UNUSED_LINE;
 use crate::support::{addresses, fails, make, make_many, ok, slot, try_retype, untyped_at_least};
 
 /// Values every word argument takes in turn: small numbers around type
@@ -89,10 +90,6 @@ const CPTRS: [usize; 13] = [
 /// Where the scratch address space has page tables, and the scratch frame
 /// is mapped.
 const VA: usize = addresses(0);
-
-/// The interrupt line whose handler is tried: a virtio device's that isn't
-/// there, on QEMU's `virt` machine.
-const LINE: usize = 2;
 
 /// The scratch CNode's slots take this many bits.
 const RADIX: usize = 4;
@@ -230,7 +227,7 @@ impl Scratch {
         // have left it, or deleted it.
         let _ = slot(self.handler).delete();
         let control = root_task::slot::INTERRUPT_CONTROL;
-        let handler = interrupt::make_handler(control, LINE, slot(self.handler));
+        let handler = interrupt::make_handler(control, UNUSED_LINE, slot(self.handler));
         ok("scratch handler", handler);
 
         // An address space with tables at VA, for mapping into.

@@ -273,7 +273,7 @@ fn who_pays(info: &BootInfo) {
     s.carve();
     s.big_cnode();
 
-    let thread = s.start_deleter(crate::support::CNODE, s.big, 64);
+    let thread = s.start_deleter(crate::support::CNODE, s.big, usize::BITS as usize);
     let was_paused = paused();
     ok("stop the deleter", tcb::suspend(thread));
 

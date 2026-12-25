@@ -30,12 +30,14 @@ extern "C" fn riscv_start(hart_id: usize, dtb: usize, image_pa: usize) -> ! {
 
     // Find QEMU's test device first, so that a panic later in boot still
     // exits the emulator with a failure status.
-    let test_device = devicetree::find_device(dtb, &["sifive,test0"]);
+    let tree = devicetree::open(dtb);
+    let test_device = tree.find_compatible(&["sifive,test0"]);
+    let test_device = test_device.and_then(|node| node.reg()?.next());
+    let test_device = test_device.map(|registers| registers.starting_address as usize);
     if let Some(address) = test_device {
         test_device::init(address);
     }
 
-    let tree = devicetree::open(dtb);
     crate::clock::init(timer::frequency(&tree));
     timer::init();
 

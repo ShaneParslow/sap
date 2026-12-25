@@ -264,7 +264,8 @@ fn check_zero(pa: usize, bits: usize) {
 /// The capability for a new object at physical address `pa`, whose memory
 /// is zero.
 fn create(object_type: usize, size_bits: usize, pa: usize, device: bool) -> Cap {
-    let ptr = arch::phys_to_virt(pa);
+    // Only for objects the kernel uses itself: device memory isn't in the direct map.
+    let ptr = || arch::phys_to_virt(pa);
     match object_type {
         object::UNTYPED => Cap::Untyped {
             size_bits: size_bits as u8,
@@ -276,31 +277,31 @@ fn create(object_type: usize, size_bits: usize, pa: usize, device: bool) -> Cap 
         // SAFETY: the TCB's memory is zero, above the waterline it was
         // placed above, and nothing else refers to it yet.
         object::TCB => Cap::Thread {
-            ptr: unsafe { Tcb::init(ptr) } as usize,
+            ptr: unsafe { Tcb::init(ptr()) } as usize,
         },
 
         object::CNODE => Cap::CNode {
             rights: rights::ALL as u8,
             radix: size_bits as u8,
             guard_bits: 0,
-            ptr,
+            ptr: ptr(),
             guard: 0,
         },
 
         object::NOTIFICATION => Cap::Notification {
             rights: rights::ALL as u8,
-            ptr,
+            ptr: ptr(),
             badge: 0,
         },
 
         object::ENDPOINT => Cap::Endpoint {
             rights: rights::ALL as u8,
-            ptr,
+            ptr: ptr(),
             badge: 0,
         },
 
-        object::REPLY => Cap::Reply { ptr },
-        object::TIMER => Cap::Timer { ptr },
+        object::REPLY => Cap::Reply { ptr: ptr() },
+        object::TIMER => Cap::Timer { ptr: ptr() },
         other => Cap::Vspace(vspace::create_object(other, pa, device)),
     }
 }

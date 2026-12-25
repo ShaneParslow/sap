@@ -8,7 +8,7 @@ use core::sync::atomic::Ordering;
 
 use super::KERNEL_ROOT;
 use super::table::{ENTRIES, LEVELS, entry, entry_at, index, level_size, set_entry};
-use crate::arch::paging::{Entry, KERNEL_IN_EVERY_ROOT, USER_ROOT_ENTRIES};
+use crate::arch::paging::{Entry, KERNEL_IN_EVERY_ROOT, USER_ROOT_ENTRIES, order_table_writes};
 use crate::mm::Perms;
 
 /// Why a mapping couldn't be made.
@@ -34,6 +34,8 @@ pub unsafe fn install_table(root: usize, va: usize, pt: usize) -> Result<(usize,
         // points at.
         let next = unsafe { entry(table, i) };
         if !next.is_valid() {
+            // The table was just emptied, which the hardware must see before it finds it.
+            order_table_writes();
             // SAFETY: as above.
             unsafe { set_entry(table, i, Entry::table(pt)) };
             let span = level_size(level);

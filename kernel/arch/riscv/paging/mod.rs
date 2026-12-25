@@ -24,7 +24,7 @@ mod entry;
 mod tlb;
 
 pub use entry::Entry;
-pub use tlb::{activate, activate_kernel, flush_asid, flush_page};
+pub use tlb::{activate, activate_kernel, flush_asid, flush_page, order_table_writes};
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 

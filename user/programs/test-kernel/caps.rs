@@ -126,10 +126,10 @@ pub fn put_only(info: &BootInfo) {
     // Rights never come back, by copying or by a new guard.
     ok("copy it", slot(again).copy_from(slot(put), rights::ALL));
     fails("a copy", through(again, 0).delete(), refused);
-    ok(
-        "guard it",
-        slot(guarded).mint_from(slot(put), rights::ALL, 62),
-    );
+    // All bits of an address that the slot's number doesn't take, zeros.
+    let guard = u64::from(usize::BITS) - RADIX as u64;
+    let guarding = slot(guarded).mint_from(slot(put), rights::ALL, guard);
+    ok("guard it", guarding);
     let full_width = |index: usize| SlotRef {
         root: guarded,
         ..slot(index)

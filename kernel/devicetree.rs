@@ -71,17 +71,8 @@ pub fn parse(dtb: usize, boot_cpu: usize) -> BootInfo {
     }
 }
 
-/// Address of the first register range of the first node compatible with
-/// any of `compatible`. For architecture code finding platform devices.
-pub fn find_device(dtb: usize, compatible: &[&str]) -> Option<usize> {
-    open(dtb)
-        .find_compatible(compatible)
-        .and_then(|node| node.reg()?.next())
-        .map(|r| r.starting_address as usize)
-}
-
 /// The blob at physical address `dtb`, read through the direct map. For
-/// architecture code that reads more than `find_device` does.
+/// architecture code, which finds its own devices in it.
 pub fn open(dtb: usize) -> Fdt<'static> {
     let at = crate::arch::phys_to_virt(dtb) as *const u8;
     // SAFETY: firmware passes a valid blob address; the blob stays reserved

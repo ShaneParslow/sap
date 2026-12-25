@@ -95,3 +95,10 @@ pub fn flush_asid(asid: u16) {
         riscv::asm::sfence_vma_all();
     }
 }
+
+/// Have the hardware see what was written to page tables until now before what is
+/// written to them from now on.
+pub fn order_table_writes() {
+    // SAFETY: only orders writes.
+    unsafe { core::arch::asm!("fence w, w", options(nostack)) };
+}

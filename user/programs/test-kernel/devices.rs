@@ -1,9 +1,21 @@
 //! Devices: the device tree and device memory the kernel hands over, and
 //! interrupts.
 //!
-//! The device used is the real-time clock of QEMU's `virt` machine (a
-//! goldfish RTC), which can raise an alarm; on a machine without one, only the
-//! device tree is checked.
+//! The device used is the real-time clock of QEMU's `virt` machine, which can raise an
+//! alarm: another one for each architecture (`riscv`, `arm`). On a machine without it,
+//! only the device tree is checked.
+
+#[cfg(target_arch = "arm")]
+#[path = "devices/arm.rs"]
+mod machine;
+#[cfg(target_arch = "riscv64")]
+#[path = "devices/riscv.rs"]
+mod machine;
+
+use machine::{
+    CLOCK_ADDRESS, CLOCK_NAME, NO_LINES, VIRTIO_ADDRESS, quiet, ring_now, ring_soon, time,
+};
+pub use machine::{CLOCK_LINE, UNUSED_LINE};
 
 use sap_rt::abi::root_task::BootInfo;
 use sap_rt::abi::{attr, error, identify, object, rights, root_task};
@@ -21,29 +33,8 @@ const CLOCK_VA: usize = addresses(1);
 
 const PAGE: usize = 4096;
 
-/// The clock on QEMU's `virt` machine: the name it goes by in the device
-/// tree, and its registers' physical address.
-const CLOCK_NAME: &[u8] = b"google,goldfish-rtc\0";
-const CLOCK_ADDRESS: usize = 0x10_1000;
-
-/// The registers of one of the same machine's virtio devices, and what the
-/// first of them reads ("virt").
-const VIRTIO_ADDRESS: usize = 0x1000_8000;
+/// What the first register of a virtio device reads ("virt").
 const VIRTIO_MAGIC: u32 = 0x7472_6976;
-
-/// The clock's registers, 32 bits each: nanoseconds since 1970, the low half
-/// first, which latches the high one.
-const TIME_LOW: usize = 0x00;
-const TIME_HIGH: usize = 0x04;
-/// When the alarm rings, the high half first: writing the low one sets it.
-const ALARM_LOW: usize = 0x08;
-const ALARM_HIGH: usize = 0x0c;
-/// Whether a ringing alarm interrupts, and turning the interrupt off again.
-const INTERRUPT_ENABLED: usize = 0x10;
-const CLEAR_INTERRUPT: usize = 0x1c;
-
-/// The clock's interrupt line.
-pub const CLOCK_LINE: usize = 11;
 
 /// Check the device tree the kernel hands over; then make a frame of the
 /// clock's registers and use it, and try what device memory can't be used for.
@@ -79,8 +70,8 @@ pub fn registers(info: &BootInfo) {
     map_table(tables + 1, CLOCK_VA);
     let map = vspace::map_frame(frame, VSPACE, CLOCK_VA, RW, attr::EXECUTE_NEVER);
     ok("map the clock", map);
-    let before = clock();
-    while clock() == before {}
+    let before = time();
+    while time() == before {}
     assert!(before > 0, "the clock says 1970");
 
     // The kernel can't reach device memory, so it is no IPC buffer.
@@ -139,6 +130,11 @@ pub fn interrupts(info: &BootInfo) {
     let map = vspace::map_frame(frame, VSPACE, CLOCK_VA, RW, attr::EXECUTE_NEVER);
     ok("map the clock", map);
 
+    // Some hundred times as long as an interrupt takes.
+    let a_while = info.timer_hz / 50;
+    let wait_for = |ntfn| wait_for(ntfn, a_while);
+    let rings = |ntfn| wait_for(ntfn).is_some();
+
     // One handler for a line, and only for lines there are.
     ok(
         "a handler",
@@ -146,7 +142,7 @@ pub fn interrupts(info: &BootInfo) {
     );
     let second = interrupt::make_handler(control, CLOCK_LINE, slot(copy));
     fails("a second handler", second, error::REVOKE_FIRST);
-    for line in [0, 1024, usize::MAX] {
+    for line in NO_LINES {
         let missing = interrupt::make_handler(control, line, slot(copy));
         fails("a line that doesn't exist", missing, error::RANGE_ERROR);
     }
@@ -182,7 +178,7 @@ pub fn interrupts(info: &BootInfo) {
     assert!(!rings(own), "an interrupt from a quiet clock");
 
     // A program can sleep until one comes.
-    ring_in(20_000_000);
+    ring_soon();
     let bits = ok("sleep", notification::wait(own));
     assert_eq!(bits, 0b100, "the alarm wakes this thread");
     quiet();
@@ -243,41 +239,17 @@ pub fn interrupts(info: &BootInfo) {
     println!("interrupts reach the notification their driver chose");
 }
 
-/// Make the clock's alarm ring in `delay` nanoseconds, and interrupt until it
-/// is made `quiet`.
-fn ring_in(delay: u64) {
-    let time = clock() + delay;
-    write_clock(INTERRUPT_ENABLED, 1);
-    write_clock(ALARM_HIGH, (time >> 32) as u32);
-    write_clock(ALARM_LOW, time as u32);
-}
-
-/// Make the clock's alarm ring at once.
-fn ring_now() {
-    ring_in(0);
-}
-
-/// Stop the clock's alarm.
-fn quiet() {
-    write_clock(CLEAR_INTERRUPT, 1);
-}
-
-/// The bits signalled to `ntfn`, once there are any; none if there are none
-/// for a while, some hundred times as long as an interrupt takes.
-fn wait_for(ntfn: usize) -> Option<u64> {
-    let start = clock();
-    while clock() - start < 20_000_000 {
+/// The bits signalled to `ntfn`, once there are any; none if there are none within
+/// `time`.
+fn wait_for(ntfn: usize, time: u64) -> Option<u64> {
+    let start = sys::time();
+    while sys::time() - start < time {
         if let Some(bits) = ok("poll", notification::poll(ntfn)) {
             return Some(bits);
         }
         sys::yield_now();
     }
     None
-}
-
-/// Whether an interrupt signals `ntfn` within a while.
-fn rings(ntfn: usize) -> bool {
-    wait_for(ntfn).is_some()
 }
 
 /// Map the device tree, with the page table `table`, check its header, and
@@ -341,15 +313,11 @@ fn carve(from: usize, region: (usize, u8), address: usize, blocks: usize, frame:
     make(from, object::FRAME_4K, frame);
 }
 
-/// The clock's time, in nanoseconds.
-fn clock() -> u64 {
-    let read = |register| {
-        // SAFETY: the clock's registers are mapped here (`registers`), and
-        // reading these has no other effect.
-        unsafe { mapped::<u32>(CLOCK_VA + register).read_volatile() as u64 }
-    };
-    let low = read(TIME_LOW);
-    read(TIME_HIGH) << 32 | low
+/// Read one of the clock's registers.
+fn read_clock(register: usize) -> u32 {
+    // SAFETY: the clock's registers are mapped here (`registers`, `interrupts`), and
+    // reading these has no other effect.
+    unsafe { mapped::<u32>(CLOCK_VA + register).read_volatile() }
 }
 
 /// Write one of the clock's registers.
