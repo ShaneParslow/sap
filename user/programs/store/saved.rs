@@ -146,7 +146,7 @@ impl Saved {
                 records::add(&mut graph, number, head, body)?;
                 if number == top {
                     // Its limit is the store's now, set when all are counted.
-                    graph.account_mut(top).limit = u64::MAX;
+                    graph.set_limit(top, u64::MAX);
                 }
                 Ok(())
             })
@@ -155,7 +155,7 @@ impl Saved {
 
         let (used, _) = graph.usage(top).map_err(|_| Error::Damaged)?;
         let limit = limit.min(self.volume.capacity() / PART);
-        graph.account_mut(top).limit = limit.max(used);
+        graph.set_limit(top, limit.max(used));
         Ok(graph)
     }
 

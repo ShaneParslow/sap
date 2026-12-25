@@ -71,9 +71,19 @@ pub struct Account {
     pub blobs: BTreeSet<u64>,
     children: BTreeSet<u64>,
     used: u64,
-    pub limit: u64,
+    /// What it may use; for a part of a top one, only that one's limit counts.
+    limit: u64,
+    /// Which part of the top one above it this is; 0 for none (`Graph::part`).
+    pub part: u16,
     /// As a ref's.
     is_reached: bool,
+}
+
+impl Account {
+    /// The limit it was made with.
+    pub fn own_limit(&self) -> u64 {
+        self.limit
+    }
 }
 
 /// Every ref, account and blob, by number.
@@ -90,6 +100,8 @@ pub struct Graph {
     /// once somebody asks for it (`make_temporary_top`).
     top: u64,
     temporary_top: Option<u64>,
+    /// The accounts that are parts of a top one, by that one's number and theirs.
+    parts: BTreeMap<(u64, u16), u64>,
     /// The numbers of the lasting ones that were made, changed or freed since the
     /// last time the graph was saved.
     pub changes: Changes,
@@ -106,9 +118,10 @@ impl Graph {
             end_of_numbers: u64::MAX,
             top: 0,
             temporary_top: None,
+            parts: BTreeMap::new(),
             changes: Changes::new(),
         };
-        graph.top = graph.add_account(None, limit, 0);
+        graph.top = graph.add_account(None, limit, 0, 0);
         graph
     }
 
@@ -122,6 +135,7 @@ impl Graph {
             end_of_numbers: next,
             top,
             temporary_top: None,
+            parts: BTreeMap::new(),
             changes: Changes::new(),
         }
     }
@@ -140,9 +154,23 @@ impl Graph {
     /// the start, as a store on a disk has no numbers for it until it has saved.
     pub fn make_temporary_top(&mut self, limit: u64) -> Result<u64, Error> {
         self.check_numbers(2)?;
-        let top = self.add_account(None, limit, TEMPORARY);
+        let top = self.add_account(None, limit, 0, TEMPORARY);
         self.temporary_top = Some(top);
         Ok(top)
+    }
+
+    /// Part `part` of the top account `top`: that itself if it is 0, else an account under
+    /// it, which is made the first time.
+    pub fn part(&mut self, top: u64, part: u16) -> Result<u64, Error> {
+        if part == 0 {
+            return Ok(top);
+        }
+        if let Some(&account) = self.parts.get(&(top, part)) {
+            return Ok(account);
+        }
+        self.check_numbers(2)?;
+        self.charge(top, ACCOUNT_COST)?;
+        Ok(self.add_account(Some(top), u64::MAX, part, top & TEMPORARY))
     }
 
     /// The first of `count` numbers in a row for new objects, each with `mark`: none, or
@@ -166,11 +194,11 @@ impl Graph {
         are_left.then_some(()).ok_or(Error::Unsaved)
     }
 
-    /// Make a new account, with its root, whose numbers have `mark` (`number`).
-    fn add_account(&mut self, parent: Option<u64>, limit: u64, mark: u64) -> u64 {
+    /// Make a new account, with its root, whose numbers have `mark` (`numbers`).
+    fn add_account(&mut self, parent: Option<u64>, limit: u64, part: u16, mark: u64) -> u64 {
         let account = self.numbers(1, mark);
         let root = self.numbers(1, mark);
-        self.put_account(account, parent, root, limit);
+        self.put_account(account, parent, root, limit, part);
         self.put_ref(root, account, None);
         self.note_change(account);
         self.note_change(root);
@@ -178,7 +206,14 @@ impl Graph {
     }
 
     /// Have the account `number`, without its root, and with nothing in it.
-    pub fn put_account(&mut self, number: u64, parent: Option<u64>, root: u64, limit: u64) {
+    pub fn put_account(
+        &mut self,
+        number: u64,
+        parent: Option<u64>,
+        root: u64,
+        limit: u64,
+        part: u16,
+    ) {
         let account = Account {
             parent,
             root,
@@ -187,11 +222,15 @@ impl Graph {
             children: BTreeSet::new(),
             used: 0,
             limit,
+            part,
             is_reached: false,
         };
         self.accounts.insert(number, account);
         if let Some(parent) = parent {
             self.account_mut(parent).children.insert(number);
+            if part != 0 {
+                self.parts.insert((parent, part), number);
+            }
         }
     }
 
@@ -270,8 +309,26 @@ impl Graph {
 
     /// What `account` uses, and its limit.
     pub fn usage(&self, account: u64) -> Result<(u64, u64), Error> {
+        Ok((self.account(account)?.used, self.limit(account)?))
+    }
+
+    /// How much `account` may use at most.
+    pub fn limit(&self, account: u64) -> Result<u64, Error> {
         let account = self.account(account)?;
-        Ok((account.used, account.limit))
+        match account.parent {
+            Some(top) if account.part != 0 => Ok(self.account(top)?.limit),
+            _ => Ok(account.limit),
+        }
+    }
+
+    /// Have the top account `top` use `limit` bytes at most.
+    pub fn set_limit(&mut self, top: u64, limit: u64) {
+        self.account_mut(top).limit = limit;
+    }
+
+    /// Whether the top account `top` has a part `part` already.
+    pub fn has_part(&self, top: u64, part: u16) -> bool {
+        self.parts.contains_key(&(top, part))
     }
 
     /// A new ref of `account`'s, temporary if that is.
@@ -287,7 +344,7 @@ impl Graph {
     /// A new account under `parent`, temporary if that is, which may use `limit`
     /// bytes.
     pub fn child(&mut self, parent: u64, limit: u64) -> Result<u64, Error> {
-        if limit > self.account(parent)?.limit {
+        if limit > self.limit(parent)? {
             return Err(Error::LimitTooHigh);
         }
         let mut above = 1;
@@ -302,7 +359,7 @@ impl Graph {
 
         self.check_numbers(2)?;
         self.charge(parent, ACCOUNT_COST)?;
-        Ok(self.add_account(Some(parent), limit, parent & TEMPORARY))
+        Ok(self.add_account(Some(parent), limit, 0, parent & TEMPORARY))
     }
 
     /// The value of a ref, if it was ever written.
@@ -335,7 +392,8 @@ impl Graph {
     }
 
     /// Free the refs and blobs of `account` that can't be reached from its root through
-    /// refs of its own, and end the accounts it made that can't.
+    /// refs of its own, and end the accounts it made that can't. The parts of a top one
+    /// stay: whoever has those isn't told of by its root.
     ///
     /// TODO: in steps, between which others are served: it takes as long as the
     /// account is large.
@@ -371,7 +429,9 @@ impl Graph {
         let mut next = 0;
         while let Some(&child) = self.account_mut(account).children.range(next..).next() {
             next = child + 1;
-            if !mem::take(&mut self.account_mut(child).is_reached) {
+            let account = self.account_mut(child);
+            let is_reached = mem::take(&mut account.is_reached);
+            if !is_reached && account.part == 0 {
                 self.end(child)?;
             }
         }

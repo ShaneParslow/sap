@@ -2,6 +2,11 @@
 # The store as a component (`interfaces/system/component.capnp`): it serves
 # its two top storage accounts, and the objects under them on the same endpoint.
 #
+# Each of the two exports has parts: part n of it is an account of its own under the top
+# one, with that one's limit, which is there from the first call on, and as long as the top
+# one. A request gives each component that keeps something a part, or one of them the whole.
+# TODO: ending one that no request names any more.
+#
 # Without a disk, everything is in its memory, and a store that failed can't start
 # again behind the same export: it would be empty. So its `onEnd` shouldn't be
 # `restart` then, which is what the resolver gives a program it adds by itself: a
@@ -13,8 +18,10 @@ using Native = import "/system/native.capnp";
 
 # Its bootstrap message. A capability is the index of one of its imports.
 struct StoreBootstrap $Component.program("store")
-    $Component.exports([(name = "lasting", interface = "system/store.capnp:StorageAccount"),
-                         (name = "temporary", interface = "system/store.capnp:StorageAccount")])
+    $Component.exports([(name = "lasting", interface = "system/store.capnp:StorageAccount",
+                          hasParts = true),
+                         (name = "temporary", interface = "system/store.capnp:StorageAccount",
+                          hasParts = true)])
     $Component.takesChannels
     $Component.finishes
     $Component.defaultLimits((memory = (reservation = 8388608, limit = 8388608), priority = 255))

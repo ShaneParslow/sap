@@ -230,6 +230,7 @@ fn write_exports(
         let mut out = list.reborrow().get(i as u32);
         out.set_name(export.get_name().unwrap());
         out.set_interface(schemas.interface(interface));
+        out.set_has_parts(export.get_has_parts());
     }
 }
 

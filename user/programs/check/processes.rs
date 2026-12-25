@@ -325,6 +325,8 @@ pub fn check_process(info: &Env) {
 pub enum To<'a> {
     Passed(u32),
     Client(&'a str, &'a str),
+    /// The same, for a part of the export.
+    Part(&'a str, &'a str, u16),
     Serve,
     Held(&'a str),
     Supervisor,
@@ -421,6 +423,12 @@ fn fill_route(mut route: route::Builder, to: To) {
             let mut client = route.init_client();
             client.set_component(c);
             client.set_name(n);
+        }
+        To::Part(c, n, part) => {
+            let mut client = route.init_client();
+            client.set_component(c);
+            client.set_name(n);
+            client.set_part(part);
         }
         To::Serve => route.set_serve(()),
         To::Held(n) => route.init_held().set_name(n),
@@ -739,11 +747,18 @@ pub fn check_compose(info: &Env) {
 
     // Routes are checked when it starts, as a client may come before its
     // server: nothing starts if one names an export that isn't a member's
-    // or the caller's.
-    for (component, export) in [("nobody", "service"), ("memory", "account")] {
+    // or the caller's, or a part of one that has none or isn't the caller's.
+    let missing = [
+        To::Client("nobody", "service"),
+        To::Client("memory", "account"),
+        To::Part("server", "service", 1),
+        To::Part("log", "log", 1),
+    ];
+    for route in missing {
         let (cap, handle) = compose(info, &[]).expect("compose");
+        assert_eq!(add(cap, &server), Ok(()), "a server");
         let orphan = Component {
-            routes: &[To::Client(component, export), To::Client("log", "log")],
+            routes: &[route, To::Client("log", "log")],
             ..client
         };
         assert_eq!(
@@ -754,7 +769,7 @@ pub fn check_compose(info: &Env) {
         assert_eq!(
             enact(cap),
             bad,
-            "an export that isn't a member's or the caller's"
+            "an export, or a part, that isn't a member's or the caller's"
         );
         stop(handle);
         assert_eq!(wait(handle), Ok(Ended::Stopped));

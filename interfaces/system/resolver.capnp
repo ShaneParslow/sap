@@ -66,6 +66,8 @@ struct Binding {
     export :group {
       component @1 :Text;
       name @2 :Text;
+      # Which part of it, for an export that has parts (`ExportRef.part`).
+      part @5 :UInt16;
     }
     # The capability with this index among those its caller passed when it
     # made the composition (`Supervisor.compose`). The resolver only names

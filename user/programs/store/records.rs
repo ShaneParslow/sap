@@ -7,6 +7,7 @@
 //! | kind      | then                                                          |
 //! |-----------|---------------------------------------------------------------|
 //! | `ACCOUNT` | the account above it (0 for the top one), its root, its limit |
+//! |           | and, if it is a part of the top one, which (`Graph::part`)    |
 //! | `EMPTY`   | the account it belongs to: a ref never written                |
 //! | `REF`     | its account, the type and the hash (4) of its value, and for  |
 //! |           | each capability in it, its word and the badge of the object   |
@@ -51,12 +52,11 @@ impl Records for Graph {
         };
         if is_account {
             let (&number, account) = account?;
-            head.extend([
-                ACCOUNT,
-                account.parent.unwrap_or(0),
-                account.root,
-                account.limit,
-            ]);
+            let parent = account.parent.unwrap_or(0);
+            head.extend([ACCOUNT, parent, account.root, account.own_limit()]);
+            if account.part != 0 {
+                head.push(account.part.into());
+            }
             return Some((number, &[]));
         }
 
@@ -132,7 +132,17 @@ pub fn add(graph: &mut Graph, number: u64, head: &[u64], body: &[u64]) -> Result
             if let Some(parent) = parent {
                 charge(graph, parent, ACCOUNT_COST)?;
             }
-            graph.put_account(number, parent, root, limit);
+            graph.put_account(number, parent, root, limit, 0);
+            Ok(())
+        }
+
+        [ACCOUNT, top, root, limit, part] => {
+            let part = u16::try_from(part).map_err(|_| Error::Damaged)?;
+            if part == 0 || top != graph.top() || graph.has_part(top, part) {
+                return Err(Error::Damaged);
+            }
+            charge(graph, top, ACCOUNT_COST)?;
+            graph.put_account(number, Some(top), root, limit, part);
             Ok(())
         }
 

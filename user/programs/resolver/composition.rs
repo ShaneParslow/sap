@@ -208,6 +208,7 @@ fn describe(
         let mut entry = exports.reborrow().get(i as u32);
         entry.set_name(export.get_name()?);
         entry.set_interface(export.get_interface());
+        entry.set_has_parts(export.get_has_parts());
     }
 
     let routes = this.routes.iter();
@@ -223,11 +224,12 @@ fn describe(
 /// Fill in `entry` for an import bound to `route`; `planned` is the plan the
 /// route is of.
 fn describe_route(mut entry: route::Builder, route: &Route, planned: &[Planned]) {
-    let mut set_client = |component: &str, name: &str, interface: u64| {
+    let mut set_client = |component: &str, name: &str, interface: u64, part: u16| {
         let mut client = entry.reborrow().init_client();
         client.set_component(component);
         client.set_name(name);
         client.set_interface(interface);
+        client.set_part(part);
     };
 
     match route {
@@ -235,13 +237,15 @@ fn describe_route(mut entry: route::Builder, route: &Route, planned: &[Planned])
             provider,
             name,
             interface,
-        } => set_client(&planned[*provider].name, name, *interface),
+            part,
+        } => set_client(&planned[*provider].name, name, *interface, *part),
 
         Route::External {
             component,
             name,
             interface,
-        } => set_client(component, name, *interface),
+            part,
+        } => set_client(component, name, *interface, *part),
 
         Route::Serve => entry.set_serve(()),
         Route::Passed(index) => entry.set_passed(*index),

@@ -59,6 +59,9 @@ struct Export {
   # The interface it serves, by type id (the stand-in for its hash); 0
   # for unchecked.
   interface @1 :UInt64;
+  # Whether it has parts, for a route to name one of (`ExportRef.part` in
+  # `supervisor.capnp`). What they are is the program's to say.
+  hasParts @2 :Bool;
 }
 
 # The limits a component's instances run with, which its supervisor
@@ -88,6 +91,7 @@ struct AccountTerms {
 struct DeclaredExport {
   name @0 :Text;
   interface @1 :Text;
+  hasParts @2 :Bool;
 }
 
 # What the build makes of a program's declarations. It says which image is the program's,

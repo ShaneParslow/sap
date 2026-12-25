@@ -49,8 +49,12 @@ struct Binding {
 
 /// What the request binds an import to.
 enum Target {
-    /// The export `name` of `component`.
-    Export { component: String, name: String },
+    /// The export `name` of `component`, or a part of it if that isn't 0.
+    Export {
+        component: String,
+        name: String,
+        part: u16,
+    },
     /// A capability the composition's caller passed, by index.
     Passed(u32),
 }
@@ -64,6 +68,7 @@ impl Binding {
             binding::Export(export) => Target::Export {
                 component: read(export.get_component())?,
                 name: read(export.get_name())?,
+                part: export.get_part(),
             },
             binding::Passed(index) => Target::Passed(index),
         };
@@ -83,12 +88,14 @@ pub enum Route {
         provider: usize,
         name: String,
         interface: u64,
+        part: u16,
     },
     /// An export of a component outside the plan, bound by hand.
     External {
         component: String,
         name: String,
         interface: u64,
+        part: u16,
     },
     /// The component's own endpoint, for its exports.
     Serve,
@@ -268,9 +275,13 @@ fn bind_by_hand(planned: &[Planned], index: usize, field: &str, interface: u64) 
     let mut bindings = planned[index].bindings.iter();
     let binding = bindings.find(|binding| binding.field == field)?;
 
-    let (component, name) = match &binding.target {
+    let (component, name, part) = match &binding.target {
         Target::Passed(index) => return Some(Route::Passed(*index)),
-        Target::Export { component, name } => (component, name.clone()),
+        Target::Export {
+            component,
+            name,
+            part,
+        } => (component, name.clone(), *part),
     };
     let provider = planned.iter().position(|p| p.name == *component);
     Some(match provider {
@@ -278,11 +289,13 @@ fn bind_by_hand(planned: &[Planned], index: usize, field: &str, interface: u64) 
             provider,
             name,
             interface,
+            part,
         },
         None => Route::External {
             component: component.clone(),
             name,
             interface,
+            part,
         },
     })
 }
@@ -302,6 +315,7 @@ fn bind_interface<'a>(
             provider,
             name: export.into(),
             interface,
+            part: 0,
         }),
 
         Ok(Provider::Program(program, export)) => {
@@ -310,6 +324,7 @@ fn bind_interface<'a>(
                 provider: planned.len() - 1,
                 name: export.into(),
                 interface,
+                part: 0,
             })
         }
 

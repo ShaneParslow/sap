@@ -72,15 +72,20 @@ impl Service {
         Ok(())
     }
 
-    /// The object that a call with `badge` is on: a top account, for a client of an
-    /// export; none for a capability to a channel, which is to nothing.
+    /// The object that a call with `badge` is on: a top account or a part of it, for a
+    /// client of an export; none for a capability to a channel, which is to nothing.
     fn called(&mut self, badge: u64) -> Result<Option<Object>, Error> {
-        Ok(match parent::export_called(badge) {
-            Some(LASTING) => Some(Object::Account(self.graph.top())),
-            Some(TEMPORARY) => Some(Object::Account(self.temporary_top()?)),
-            Some(_) => None,
-            None => Object::from_badge(badge),
-        })
+        let top = match parent::export_called(badge) {
+            Some(LASTING) => self.graph.top(),
+            Some(TEMPORARY) => self.temporary_top()?,
+            Some(_) => return Ok(None),
+            None => return Ok(Object::from_badge(badge)),
+        };
+        let part = parent::part_called(badge);
+        if part != 0 && !self.graph.has_part(top, part) {
+            self.memory.check()?;
+        }
+        Ok(Some(Object::Account(self.graph.part(top, part)?)))
     }
 
     /// The top account of what is temporary, which is made the first time.

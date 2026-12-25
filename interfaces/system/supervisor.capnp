@@ -94,6 +94,10 @@ struct ExportRef {
   # The interface the importer expects; 0 for unchecked. The supervisor
   # refuses a route whose export serves another.
   interface @2 :UInt64;
+  # Which part of the export, if it has any (`Export.hasParts` in `component.capnp`): the
+  # server sees it in the client's badge (`sap_process::parent::part_called`). 0 is all of
+  # it.
+  part @3 :UInt16;
 }
 
 enum OnEnd {

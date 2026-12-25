@@ -43,6 +43,7 @@ struct Export {
     name: String,
     /// The interface's type id; 0 for unchecked.
     interface: u64,
+    has_parts: bool,
 }
 
 /// Which export: of the server at place `server` of `Supervisor::servers`, the one
@@ -79,6 +80,7 @@ fn exports_of(declared: Declared) -> Result<Vec<Export>, StartError> {
         exports.push(Export {
             name: name.into(),
             interface: export.get_interface(),
+            has_parts: export.get_has_parts(),
         });
     }
     Ok(exports)
@@ -116,6 +118,11 @@ impl Supervisor {
         self.server_of(export).exports[export.number].interface
     }
 
+    /// Whether a route may name `part` of `export`.
+    pub fn has_part(&self, export: ExportId, part: u16) -> bool {
+        part == 0 || self.server_of(export).exports[export.number].has_parts
+    }
+
     /// Make the endpoint for the exports of `component`, named `name` in full, if
     /// it has any, from the memory of its overhead.
     pub fn make_exports(
@@ -143,16 +150,18 @@ impl Supervisor {
         Ok(())
     }
 
-    /// A capability to call `export` with a badge of its own, made for
-    /// `component`, in a new slot. The caller adds the client to
+    /// A capability to call `export`, or `part` of it if that isn't 0, with a badge of its
+    /// own, made for `component`, in a new slot. The caller adds the client to
     /// `Supervisor::clients` once the capability is given.
     pub fn client_cap(
         &mut self,
         export: ExportId,
+        part: u16,
         component: &str,
     ) -> Result<(usize, Client), StartError> {
         let number = (export.number as u64) << parent::EXPORT_SHIFT;
-        let badge = parent::ROUTE_BADGES | number | self.next_client;
+        let part = u64::from(part) << parent::PART_SHIFT;
+        let badge = parent::ROUTE_BADGES | number | part | self.next_client;
         self.next_client += 1;
 
         let cap = new_badged(self.server_of(export).endpoint, CLIENT_RIGHTS, badge)?;

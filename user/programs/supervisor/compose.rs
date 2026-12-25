@@ -16,7 +16,7 @@ use sap_interfaces::rpc;
 use sap_interfaces::supervisor_capnp::compositions::{
     add_params, add_results, enact_params, enact_results,
 };
-use sap_interfaces::supervisor_capnp::{OnEnd, component, route};
+use sap_interfaces::supervisor_capnp::{OnEnd, component, export_ref, route};
 use sap_rpc::{Exception, Gives, Request};
 use sap_rt::abi::message::MAX_EXTRA_CAPS;
 
@@ -279,7 +279,7 @@ impl Supervisor {
                 let component = text(export.get_component())?;
                 let name = text(export.get_name())?;
                 if self.member_export(c, component, name).is_none()
-                    && !self.caller_imports(c, component, name)?
+                    && !self.caller_imports(c, export)?
                 {
                     return Ok(false);
                 }
@@ -294,20 +294,18 @@ impl Supervisor {
         self.export(&composed.member(component), name)
     }
 
-    /// Whether the caller of composition `c` imports export `name` of
-    /// `component` itself, so its members may too.
-    pub fn caller_imports(
-        &self,
-        c: usize,
-        component: &str,
-        name: &str,
-    ) -> Result<bool, StartError> {
+    /// Whether the caller of composition `c` imports the export that `wanted` names itself,
+    /// and the same part of it, so its members may too.
+    pub fn caller_imports(&self, c: usize, wanted: export_ref::Reader) -> Result<bool, StartError> {
+        let component = text(wanted.get_component())?;
+        let name = text(wanted.get_name())?;
         let caller = self.instance(self.composed(c).caller);
         caller.component.read(|caller| {
             let is_it = |route: route::Reader| match route.which() {
                 Ok(route::Client(Ok(export))) => {
                     text(export.get_component()) == Ok(component)
                         && text(export.get_name()) == Ok(name)
+                        && export.get_part() == wanted.get_part()
                 }
                 _ => false,
             };

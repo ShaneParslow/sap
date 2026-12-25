@@ -122,9 +122,11 @@ pub mod parent {
     /// The badges of the clients of a process's exports start here; a server
     /// minting capabilities to its own endpoint uses badges below, enough for
     /// one that never uses a badge twice. From bit `EXPORT_SHIFT`, they have the
-    /// number of the export (`export_called`).
+    /// number of the export (`export_called`), and from bit `PART_SHIFT` that of the part
+    /// of it (`part_called`). Below that, each has a number that no other ever had.
     pub const ROUTE_BADGES: u64 = 1 << 63;
     pub const EXPORT_SHIFT: u32 = 56;
+    pub const PART_SHIFT: u32 = 40;
     /// How many exports a component may have.
     pub const MAX_EXPORTS: usize = 64;
     /// Among those, the badges of capabilities to call a server on a channel
@@ -145,6 +147,12 @@ pub mod parent {
             return None;
         }
         Some(((badge - ROUTE_BADGES) >> EXPORT_SHIFT) as usize)
+    }
+
+    /// Which part of that export the call is for, if it is for one: 0 for all of it, which
+    /// is all there is unless the program declares that the export has parts.
+    pub const fn part_called(badge: u64) -> u16 {
+        (badge >> PART_SHIFT) as u16
     }
 }
 

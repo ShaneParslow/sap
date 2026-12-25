@@ -29,8 +29,8 @@ enum Source {
     Move(usize),
     /// One the supervisor has, copied with all its rights.
     Copy(usize),
-    /// A capability to call this export, made for the instance.
-    Client(ExportId),
+    /// A capability to call this export, or this part of it, made for the instance.
+    Client(ExportId, u16),
 }
 
 impl Supervisor {
@@ -79,8 +79,8 @@ impl Supervisor {
                     drop_slot(cap);
                 }
 
-                Source::Client(export) => {
-                    let (cap, client) = self.client_cap(export, &instance.name)?;
+                Source::Client(export, part) => {
+                    let (cap, client) = self.client_cap(export, part, &instance.name)?;
                     self.clients.push(client);
                     let moved = to.move_from(slot(cap));
                     drop_slot(cap);
@@ -136,11 +136,12 @@ impl Supervisor {
     ) -> Result<Source, StartError> {
         let component = text(wanted.get_component())?;
         let name = text(wanted.get_name())?;
+        let part = wanted.get_part();
         let export = match instance.composed {
             None => self.export(component, name),
             Some(c) => match self.member_export(c, component, name) {
                 Some(export) => Some(export),
-                None if self.caller_imports(c, component, name)? => self.export(component, name),
+                None if self.caller_imports(c, wanted)? => self.export(component, name),
                 None => None,
             },
         };
@@ -149,9 +150,10 @@ impl Supervisor {
         // 0 on either side is unchecked.
         let expected = wanted.get_interface();
         let served = self.interface_of(export);
-        if expected != 0 && served != 0 && expected != served {
+        let is_served = expected == 0 || served == 0 || expected == served;
+        if !is_served || !self.has_part(export, part) {
             return Err(StartError::BadComponent);
         }
-        Ok(Source::Client(export))
+        Ok(Source::Client(export, part))
     }
 }

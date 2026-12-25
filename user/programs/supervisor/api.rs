@@ -207,7 +207,7 @@ impl Supervisor {
             let export = self
                 .export(&member, text(export.get_name())?)
                 .ok_or(StartError::BadComponent)?;
-            let (cap, client) = self.client_cap(export, &caller_name)?;
+            let (cap, client) = self.client_cap(export, 0, &caller_name)?;
             self.clients.push(client);
             self.composed_mut(c).callers_caps.push(cap);
         }
