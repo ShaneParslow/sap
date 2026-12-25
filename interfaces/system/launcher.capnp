@@ -5,18 +5,21 @@
 # and started again from the same entry finds what it kept, and two entries of one
 # program have nothing in common.
 #
-# The program gets it as its argument `state`. If it declares an argument
-# `temporary`, it also gets a temporary account, a new one for each run, which ends
-# with that.
+# The program gets it as its argument `state`, if it declares one. If it declares an
+# argument `temporary`, it also gets a temporary account, a new one for each run, which
+# ends with that.
 #
 # Any number of them run at the same time, each entry's program once at most.
 #
 # The programs are those that came with the machine's boot image, and those that were
 # *installed*: the launcher keeps those itself, in its own state. An entry has one
 # particular program, whatever is installed later, also with the same name.
-# TODO: what an installed program imports comes from the boot image only, not from other
-# installed ones; and those of the boot image are known by name only, so another image may
-# have others.
+# TODO: programs of the boot image are known by name only, so another image may have others
+# with the same names.
+#
+# What a program imports is served by the installed programs that its entry *uses*, then by
+# what is there for all of them, the launcher's own log, and then by programs of the boot
+# image. All but the log run for this program alone, and end with it.
 
 using BlobWriter = import "store.capnp".BlobWriter;
 using End = import "supervisor.capnp".End;
@@ -27,8 +30,13 @@ interface Launcher {
   # resolver has them (`Wanted.settings`); empty for none. Fails if there is an entry
   # with this name, or no such program installed. Whether the boot image has it, with such
   # settings, and there is as much temporary storage, shows when it is run.
-  add @0 (name :Text, program :Program, storage :UInt64, temporary :UInt64, settings :Data)
-      -> ();
+  #
+  # `uses` are the hashes of other installed programs that serve what the program imports,
+  # or what they import themselves; the entry has them as it has its own program. They are
+  # started only if something imports what they serve, and get no state. Fails if two of
+  # all these programs have the same name.
+  add @0 (name :Text, program :Program, storage :UInt64, temporary :UInt64, settings :Data,
+          uses :List(Data)) -> ();
 
   # Start the entry's program unless it runs already, and wait until it ends: how it
   # did.

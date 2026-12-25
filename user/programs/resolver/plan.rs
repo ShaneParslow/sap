@@ -4,8 +4,9 @@
 //! An import a component declares by interface is bound to the export the
 //! request names for it, if it does; else to the one planned instance that
 //! serves the interface; else to the one program that does, which is planned
-//! too, so dependencies pull themselves in. More than one candidate is an
-//! error, not a choice.
+//! too, so dependencies pull themselves in. Before a program of the boot image is
+//! planned, what the request says runs already goes (`Request.available`). More than
+//! one candidate is an error, not a choice.
 //!
 //! An argument is one particular capability that whoever starts the component
 //! means, so only the request can say what it is: one it leaves out is an
@@ -18,7 +19,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use sap_interfaces::component_capnp::import;
-use sap_interfaces::resolver_capnp::{binding, grant, request, wanted};
+use sap_interfaces::resolver_capnp::{available, binding, grant, request, wanted};
 use sap_interfaces::supervisor_capnp::OnEnd;
 use sap_process::parent;
 
@@ -90,7 +91,7 @@ pub enum Route {
         interface: u64,
         part: u16,
     },
-    /// An export of a component outside the plan, bound by hand.
+    /// An export of a component outside the plan: bound by hand, or available to all.
     External {
         component: String,
         name: String,
@@ -109,8 +110,14 @@ pub enum Route {
     None,
 }
 
-/// What a request grants.
-type Grants<'a> = capnp::struct_list::Reader<'a, grant::Owned>;
+/// What a request offers to the components it leads to.
+#[derive(Clone, Copy)]
+struct Offers<'a> {
+    /// What the supervisor holds, each for one component.
+    grants: capnp::struct_list::Reader<'a, grant::Owned>,
+    /// Exports of components outside the plan, for all of them.
+    available: capnp::struct_list::Reader<'a, available::Owned>,
+}
 
 /// Refuse a request because `what` in it can't be read.
 fn malformed(what: &str) -> Refused {
@@ -136,7 +143,12 @@ pub fn plan<'a>(
     let wanted = request
         .get_components()
         .map_err(|_| malformed("components"))?;
-    let grants = request.get_grants().map_err(|_| malformed("grants"))?;
+    let offers = Offers {
+        grants: request.get_grants().map_err(|_| malformed("grants"))?,
+        available: request
+            .get_available()
+            .map_err(|_| malformed("what is available"))?,
+    };
 
     let mut planned = Vec::new();
     for component in wanted.iter() {
@@ -146,7 +158,7 @@ pub fn plan<'a>(
     // Binding a component's imports can plan more components, bound in turn.
     let mut next = 0;
     while next < planned.len() {
-        planned[next].routes = bind_imports(&mut planned, programs, grants, next)?;
+        planned[next].routes = bind_imports(&mut planned, programs, offers, next)?;
         next += 1;
     }
     Ok(planned)
@@ -217,7 +229,7 @@ impl<'a> Planned<'a> {
 fn bind_imports<'a>(
     planned: &mut Vec<Planned<'a>>,
     programs: &Programs<'a>,
-    grants: Grants<'a>,
+    offers: Offers<'a>,
     index: usize,
 ) -> Result<Vec<Route>, Refused> {
     let manifest = planned[index].program.manifest;
@@ -232,7 +244,7 @@ fn bind_imports<'a>(
         let route = match import.which().map_err(|_| malformed("an import"))? {
             import::Interface(interface) => match bind_by_hand(planned, index, field, interface) {
                 Some(route) => route,
-                None => bind_interface(planned, programs, index, field, interface)?,
+                None => bind_interface(planned, programs, offers, index, field, interface)?,
             },
 
             import::Argument(interface) => match bind_by_hand(planned, index, field, interface) {
@@ -249,7 +261,7 @@ fn bind_imports<'a>(
 
             import::Held(held) => {
                 let held = text(held).ok_or_else(|| malformed("a held name"))?;
-                let is_granted = is_granted(grants, &planned[index].name, held);
+                let is_granted = offers.is_granted(&planned[index].name, held);
                 match held {
                     _ if import.get_is_optional() && !is_granted => Route::None,
                     "supervisor" => Route::Supervisor,
@@ -262,11 +274,35 @@ fn bind_imports<'a>(
     Ok(routes)
 }
 
-/// Whether one of `grants` is of what the supervisor holds as `held`, to `component`.
-fn is_granted(grants: Grants, component: &str, held: &str) -> bool {
-    grants.iter().any(|grant| {
-        text(grant.get_component()) == Some(component) && text(grant.get_held()) == Some(held)
-    })
+impl<'a> Offers<'a> {
+    /// Whether `component` is granted what the supervisor holds as `held`.
+    fn is_granted(self, component: &str, held: &str) -> bool {
+        self.grants.iter().any(|grant| {
+            text(grant.get_component()) == Some(component) && text(grant.get_held()) == Some(held)
+        })
+    }
+
+    /// The one export that is available and serves `interface`, if any does.
+    fn serving(self, interface: u64) -> Result<Option<Route>, Refused> {
+        let mut serving = self
+            .available
+            .iter()
+            .filter(|export| export.get_interface() == interface);
+        let Some(export) = serving.next() else {
+            return Ok(None);
+        };
+        if serving.next().is_some() {
+            return Err(refused("several available exports serve one interface"));
+        }
+
+        let read = |field| name(field, "what is available").map(String::from);
+        Ok(Some(Route::External {
+            component: read(export.get_component())?,
+            name: read(export.get_name())?,
+            interface,
+            part: 0,
+        }))
+    }
 }
 
 /// What the request says the import `field` of `planned[index]` is, if it
@@ -301,72 +337,66 @@ fn bind_by_hand(planned: &[Planned], index: usize, field: &str, interface: u64) 
 }
 
 /// Bind the import `field` of `planned[index]`, declared by `interface`, to
-/// whatever serves the interface, which is added to `planned` if it isn't
-/// there.
+/// whatever serves the interface: a component of the plan; a program that the call
+/// brings; what is available; or a program of the boot image. A program is added to
+/// `planned`.
 fn bind_interface<'a>(
     planned: &mut Vec<Planned<'a>>,
     programs: &Programs<'a>,
+    offers: Offers<'a>,
     index: usize,
     field: &str,
     interface: u64,
 ) -> Result<Route, Refused> {
-    match find_provider(planned, programs, interface, index) {
-        Ok(Provider::Planned(provider, export)) => Ok(Route::Export {
-            provider,
-            name: export.into(),
-            interface,
-            part: 0,
-        }),
+    let asker = planned[index].name.clone();
+    let refuse = |why: &str| refused(format!("{asker}.{field}: {why} (interface {interface:#x})"));
+    let export_of = |provider, export: &str| Route::Export {
+        provider,
+        name: export.into(),
+        interface,
+        part: 0,
+    };
 
-        Ok(Provider::Program(program, export)) => {
-            planned.push(Planned::from_program(program));
-            Ok(Route::Export {
-                provider: planned.len() - 1,
-                name: export.into(),
-                interface,
-                part: 0,
-            })
-        }
-
-        Err(why) => {
-            let asker = &planned[index].name;
-            let why = format!("{asker}.{field}: {why} (interface {interface:#x})");
-            Err(refused(why))
-        }
+    if let Some(found) = find_planned(planned, interface, index) {
+        let (provider, export) = found.map_err(refuse)?;
+        return Ok(export_of(provider, export));
     }
+
+    let given = programs.given_serving(interface);
+    if given.is_none()
+        && let Some(route) = offers.serving(interface)?
+    {
+        return Ok(route);
+    }
+
+    let program = given.or_else(|| programs.boot_serving(interface));
+    let (program, export) = program
+        .unwrap_or(Err("nothing serves it"))
+        .map_err(refuse)?;
+    planned.push(Planned::from_program(program));
+    Ok(export_of(planned.len() - 1, export))
 }
 
-/// What can serve an interface, and the name of its export that does.
-enum Provider<'a> {
-    /// A component of the plan, by index.
-    Planned(usize, &'a str),
-    /// A program not in the plan.
-    Program(Program<'a>, &'a str),
-}
-
-/// Find the one export of a planned component that serves `interface`, other than
-/// the `asker`'s (by index), or if there is none, the one of any program.
-fn find_provider<'a>(
+/// The one component of the plan that serves `interface`, other than the `asker` (both by
+/// index), and the name of its export that does. None if there is none, and an error if
+/// there are several.
+fn find_planned<'a>(
     planned: &[Planned<'a>],
-    programs: &Programs<'a>,
     interface: u64,
     asker: usize,
-) -> Result<Provider<'a>, &'static str> {
-    let mut instances = planned
+) -> Option<Result<(usize, &'a str), &'static str>> {
+    let others = planned
         .iter()
         .enumerate()
-        .filter(|&(index, _)| index != asker)
-        .flat_map(|(index, p)| {
-            let exports = p.program.exports_serving(interface);
-            exports.map(move |export| Provider::Planned(index, export))
-        });
-    if let Some(instance) = instances.next() {
-        return match instances.next() {
-            None => Ok(instance),
-            Some(_) => Err("several exports of the composition serve it"),
-        };
-    }
+        .filter(|&(index, _)| index != asker);
+    let mut serving = others.flat_map(|(index, component)| {
+        let exports = component.program.exports_serving(interface);
+        exports.map(move |export| (index, export))
+    });
 
-    let (program, export) = programs.serving(interface)?;
-    Ok(Provider::Program(program, export))
+    let first = serving.next()?;
+    Some(match serving.next() {
+        None => Ok(first),
+        Some(_) => Err("several exports of the composition serve it"),
+    })
 }

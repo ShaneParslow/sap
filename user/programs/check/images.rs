@@ -11,7 +11,7 @@ use sap_rt::{account, println, slots, sys};
 use crate::Env;
 use crate::catalogs::check_catalogs;
 use crate::channels::wait_until_used;
-use crate::installed::check_installed;
+use crate::installed::{check_installed, check_uses};
 use crate::processes::{Component, Ended, Mode, PEER, To, count, crash, peer_bootstrap};
 use crate::processes::{start, stop, wait};
 use crate::store::Client;
@@ -75,6 +75,8 @@ pub fn check_images(info: &Env) {
     check_catalogs(info, stored.blob, &stored.hash);
     wait_until_used(info, before);
     check_installed(info, &image, &stored.hash);
+    wait_until_used(info, before);
+    check_uses(info, &image, &stored.hash);
 
     client.end(&control).expect("end");
     println!(

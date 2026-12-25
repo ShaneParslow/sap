@@ -187,17 +187,17 @@ impl Service {
         }
 
         let entry = self.entries.find(&self.storage, name)?;
-        let program = match &entry.installed {
-            None => None,
-            Some(program) => Some(Contents::read(&self.storage, program.account.number())?),
-        };
+        let programs = entry.installed.iter().chain(&entry.uses);
+        let programs: Vec<Contents> = programs
+            .map(|program| Contents::read(&self.storage, program.account.number()))
+            .collect::<Result<_, _>>()?;
         self.running.make_room()?;
         let temporary = self.entries.temporary_for(&self.storage, &entry)?;
         let accounts = Accounts {
             state: entry.account.number(),
             temporary: temporary.account.number(),
         };
-        match self.runner.start(&entry, program.as_ref(), accounts) {
+        match self.runner.start(&entry, &programs, accounts) {
             Ok(composition) => {
                 self.running.add(name, composition, temporary);
                 Ok(())
@@ -399,9 +399,14 @@ impl launcher::Server for Service {
                 NewProgram::Installed(found?)
             }
         };
+        let uses = params.get_uses()?.iter().map(|hash| {
+            let hash = program_hash(hash)?;
+            self.programs.find(&self.storage, &hash)
+        });
         let new = New {
             name: name(params.get_name())?,
             program,
+            uses: uses.collect::<Result<_, _>>()?,
             storage: params.get_storage(),
             temporary: params.get_temporary(),
             settings: params.get_settings()?,

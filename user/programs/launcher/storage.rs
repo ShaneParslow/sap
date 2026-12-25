@@ -4,12 +4,9 @@
 use sap_interfaces::rpc::{blob_writer, ref_, storage_account, storage_control};
 use sap_interfaces::store_capnp::ref_::write_params;
 use sap_process::process_slot;
-use sap_rpc::{Capabilities, Error, Exception, Gives, Kind, Object, Window};
+use sap_rpc::{Capabilities, Error, Exception, Gives, Kind, MAX_CAPABILITIES, Object, Window};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::slots::{self, OwnedSlot};
-
-/// The most capabilities an answer of the store's brings: those of an entry.
-const MAX_ARRIVING: usize = 3;
 
 /// Memory for the messages of one call.
 type Words = [u64; MAX_MESSAGE_LENGTH];
@@ -59,8 +56,8 @@ impl Storage {
     pub fn new(account: usize) -> Self {
         let window = Window {
             space: process_slot::CNODE,
-            first: slots::alloc_range(MAX_ARRIVING).expect("launcher: slots"),
-            count: MAX_ARRIVING,
+            first: slots::alloc_range(MAX_CAPABILITIES).expect("launcher: slots"),
+            count: MAX_CAPABILITIES,
         };
         Storage { window, account }
     }

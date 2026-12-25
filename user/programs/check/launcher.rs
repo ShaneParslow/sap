@@ -464,10 +464,11 @@ fn check_refusals(launcher: &Launcher, stored: impl Fn() -> u64) {
     }
     assert_eq!(stored(), before, "refused calls store nothing");
 
-    // No such program; one that takes no state; one that can't keep its own.
+    // No such program; one with an argument that an entry doesn't give; one that can't keep
+    // its state.
     let entries = [
         ("missing", "no-such-program", STORAGE),
-        ("counter", "counter", STORAGE),
+        ("probe", "probe", STORAGE),
     ];
     for (name, program, storage) in entries {
         launcher.add(name, program, storage, 0).expect("add");

@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 
 use capnp::message::{Builder, SingleSegmentAllocator};
 use sap_interfaces::component_capnp::manifest;
-use sap_interfaces::rpc::{log, storage_account};
+use sap_interfaces::rpc::{log, restartable, storage_account};
 use sap_process::process_slot;
 use sap_ring::as_bytes_mut;
 use sap_rpc::{Error, Kind, Object, Window};
@@ -24,6 +24,10 @@ use crate::store::{Client, WRITTEN, is_refused};
 
 /// What the launcher's state may take: a few images.
 const STATE: u64 = 3 << 20;
+
+/// Interfaces that no program of the boot image serves.
+const FIRST: u64 = 0xf00d;
+const SECOND: u64 = 0xf00e;
 
 /// What a program exits with here.
 const CODE: u32 = 9;
@@ -104,14 +108,28 @@ impl Launcher {
 
     /// Add an entry for the installed program with `hash`, which exits with `CODE`.
     fn add_installed(&self, name: &str, hash: &Hash) -> Result<(), Error> {
-        let settings = settings();
+        self.add_using(name, Some(hash), &[])
+    }
+
+    /// Add an entry for the installed program with `hash`, which exits with `CODE`, or for
+    /// the boot image's `counter`. The installed programs `uses` serve it.
+    fn add_using(&self, name: &str, hash: Option<&Hash>, uses: &[Hash]) -> Result<(), Error> {
+        let settings = hash.map(|_| settings()).unwrap_or_default();
         let mut words = WORDS;
         let mut client = self.client();
         let added = client.add(&mut words, |mut params, _| {
             params.set_name(name);
-            params.reborrow().init_program().set_installed(hash);
+            let mut program = params.reborrow().init_program();
+            match hash {
+                Some(hash) => program.set_installed(hash),
+                None => program.set_boot("counter"),
+            }
             params.set_storage(4096);
             params.set_settings(&settings);
+            let mut list = params.init_uses(uses.len() as u32);
+            for (i, hash) in uses.iter().enumerate() {
+                list.set(i as u32, hash);
+            }
         });
         added.map(drop)
     }
@@ -247,6 +265,100 @@ pub fn check_installed(info: &Env, image: &[u8], image_hash: &[u8]) {
          uninstalled and its entry removed",
         size / 1024
     );
+}
+
+/// Programs that serve each other, all installed: `image`, `peer`'s with `image_hash`, under
+/// several names.
+pub fn check_uses(info: &Env, image: &[u8], image_hash: &[u8]) {
+    let store = Client::new();
+    let memory = || account::usage(info.account).expect("check's account").used;
+    let (memory_before, slots_before) = (memory(), slots::in_use());
+    let (state, control) = store.child(info.store, STATE).expect("an account");
+    let (temporary, temporary_control) = store.child(info.temporary, 4096).expect("an account");
+    let start = || Launcher::start(info, state.number(), temporary.number());
+    let launcher = start();
+    let install = |launcher: &Launcher, program: &Declares| {
+        let manifest = manifest_of(program);
+        let (hash, writer) = launcher
+            .install(&manifest, image.len() as u64)
+            .expect("install");
+        write(&store, &writer.expect("what writes the image"), image);
+        launcher.complete(&hash).expect("complete it");
+        hash
+    };
+
+    // `asks` imports what only `helper` serves, and that what only `deeper` does.
+    let log = Imported::Interface(log::INTERFACE);
+    let asks = Declares {
+        name: "asks",
+        image_hash,
+        imports: &[("other", Imported::Interface(FIRST)), ("log", log)],
+        exports: ("asks", 0),
+        memory: 2 << 20,
+        more_words: 0,
+    };
+    let helper = Declares {
+        name: "helper",
+        imports: &[("other", Imported::Interface(SECOND)), ("log", log)],
+        exports: ("service", FIRST),
+        ..asks
+    };
+    let deeper = Declares {
+        name: "deeper",
+        imports: &[],
+        exports: ("service", SECOND),
+        ..asks
+    };
+    let [asks, helper, deeper] = [&asks, &helper, &deeper].map(|it| install(&launcher, it));
+
+    let exited = Ended::Exited(CODE.into());
+    let add = |name, uses: &[Hash]| launcher.add_using(name, Some(&asks), uses);
+    add("alone", &[]).expect("add");
+    assert!(launcher.run("alone").is_err(), "nothing serves it");
+    add("half", &[helper]).expect("add");
+    assert!(launcher.run("half").is_err(), "nothing serves the helper");
+    add("whole", &[deeper, helper]).expect("add");
+    assert_eq!(launcher.run("whole"), Ok(exited));
+
+    let refused = |added| is_refused(added, Kind::Failed);
+    assert!(refused(add("twice", &[helper, helper])), "the same name");
+    assert!(refused(add("itself", &[asks])), "its own name");
+    assert!(refused(add("nobody", &[[7; 32]])), "it isn't there");
+    assert!(refused(add("many", &[helper; 14])), "more than it can have");
+    for name in ["alone", "half"] {
+        launcher.remove(name).expect("remove");
+    }
+
+    // The entry has them all, whatever becomes of the list, and with the next launcher.
+    for hash in [asks, helper, deeper] {
+        launcher.uninstall(&hash).expect("uninstall");
+    }
+    launcher.stop();
+    let launcher = start();
+    assert_eq!(launcher.run("whole"), Ok(exited), "from the next launcher");
+    launcher.remove("whole").expect("remove");
+
+    // One that is really called, by a program of the boot image: it exits with 0 once it was
+    // answered.
+    let serves = Declares {
+        name: "serves",
+        image_hash,
+        imports: &[],
+        exports: ("service", restartable::INTERFACE),
+        memory: 2 << 20,
+        more_words: 0,
+    };
+    let serves = install(&launcher, &serves);
+    launcher.add_using("calls", None, &[serves]).expect("add");
+    assert_eq!(launcher.run("calls"), Ok(Ended::Exited(0)));
+
+    launcher.stop();
+    store.end(&control).expect("end");
+    store.end(&temporary_control).expect("end");
+    drop((state, control, temporary, temporary_control));
+    assert_eq!(memory(), memory_before, "the memory it took");
+    assert_eq!(slots::in_use(), slots_before);
+    println!("an entry has the installed programs that serve its own, which end with it");
 }
 
 /// What can't be installed, which leaves nothing.

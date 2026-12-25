@@ -36,6 +36,17 @@ struct Request {
   # it declares, only if granted here. Only the supervisor's own
   # composition reads them, from the boot request.
   grants @1 :List(Grant);
+  # Exports outside the composition for whatever component imports their interface, rather
+  # than an instance of the composition's own. They go before the programs of the boot
+  # image, but after those that the call brings and what else is in the composition.
+  available @2 :List(Available);
+}
+
+# Export `name` of `component`, which runs already.
+struct Available {
+  interface @0 :UInt64;
+  component @1 :Text;
+  name @2 :Text;
 }
 
 struct Wanted {

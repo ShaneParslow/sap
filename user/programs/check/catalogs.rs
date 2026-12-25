@@ -176,12 +176,52 @@ pub fn check_catalogs(info: &Env, image: usize, image_hash: &[u8]) {
     slots::free_range(compositions, 2);
 
     check_plans(info, image, peer);
+    check_available(info, image, peer);
     wait_until_used(info, before);
 
     // The resolver is well.
     assert!(count(info.restartable).is_ok());
     assert!(resolve_nothing(info, info.log).is_err());
     println!("the resolver plans with the programs a call brings, before those of the boot image");
+}
+
+/// What the request says is there already serves whatever imports it, unless the call brings a
+/// program that does.
+fn check_available(info: &Env, image: usize, peer: Declares) {
+    let asks = Declares {
+        name: "asks",
+        imports: &[("other", Imported::Interface(INTERFACE))],
+        exports: ("asks", 0),
+        ..peer
+    };
+    let serves = Declares {
+        name: "serves",
+        ..peer
+    };
+    let several = "several available exports serve one interface";
+    let cases: [(&[Declares], u32, Result<(), &str>); 4] = [
+        (&[asks], 1, Ok(())),
+        (&[asks], 2, Err(several)),
+        (&[asks, serves], 1, Ok(())),
+        (&[asks, serves], 2, Ok(())),
+    ];
+    for (programs, count, expected) in cases {
+        let ((compositions, handle), resolved) =
+            resolve(info, &[image], 0, programs, |mut request| {
+                let mut available = request.reborrow().init_available(count);
+                for i in 0..count {
+                    let mut export = available.reborrow().get(i);
+                    export.set_interface(INTERFACE);
+                    export.set_component("restartable");
+                    export.set_name("service");
+                }
+                alone("asks")(request);
+            });
+        assert_eq!(resolved, expected.map_err(Exception::failed));
+        stop(handle);
+        assert_eq!(wait(handle), Ok(Ended::Stopped));
+        slots::free_range(compositions, 2);
+    }
 }
 
 /// What is planned to serve an interface, and manifests that can't be planned with.

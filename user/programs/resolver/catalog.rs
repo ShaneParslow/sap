@@ -116,26 +116,39 @@ impl<'a> Programs<'a> {
             .ok_or_else(|| refused(alloc::format!("no program {name}")))
     }
 
-    /// The one program that serves `interface` and needs no arguments, and the name of its
-    /// export that does: one of the call's, or if none of them does, one that came with the
-    /// boot image and has another name than all of them. None if there is none, or more
-    /// than one.
-    pub fn serving(&self, interface: u64) -> Result<(Program<'a>, &'a str), &'static str> {
-        let is_named = |name| self.given.iter().any(|program| program.name == name);
-        let serving = |program: Program<'a>| {
-            let exports = program.exports_serving(interface);
-            exports.map(move |export| (program, export))
-        };
-        let is_complete = |program: &Program<'a>| !program.needs_arguments();
-        let given = self.given.iter().copied().filter(is_complete);
-        let given = given.flat_map(serving);
-        let boot = self.boot.iter().copied().filter(is_complete);
-        let boot = boot.filter(|program| !is_named(program.name));
-
-        only(given)
-            .or_else(|| only(boot.flat_map(serving)))
-            .unwrap_or(Err("nothing serves it"))
+    /// The one program of the call's that serves `interface` and needs no arguments, and
+    /// the name of its export that does. None if there is none, and an error if there are
+    /// several.
+    pub fn given_serving(&self, interface: u64) -> Option<Serving<'a>> {
+        only(serving(self.given.iter().copied(), interface))
     }
+
+    /// The same of those that came with the boot image, but for those that have the name of
+    /// one of the call's.
+    pub fn boot_serving(&self, interface: u64) -> Option<Serving<'a>> {
+        let is_named = |name| self.given.iter().any(|program| program.name == name);
+        let boot = self.boot.iter().copied();
+        only(serving(
+            boot.filter(|program| !is_named(program.name)),
+            interface,
+        ))
+    }
+}
+
+/// A program that serves an interface and the name of its export that does, or why none can
+/// be chosen.
+pub type Serving<'a> = Result<(Program<'a>, &'a str), &'static str>;
+
+/// Each export of `programs` that serves `interface`, of those that need no arguments.
+fn serving<'a>(
+    programs: impl Iterator<Item = Program<'a>>,
+    interface: u64,
+) -> impl Iterator<Item = (Program<'a>, &'a str)> {
+    let programs = programs.filter(|program| !program.needs_arguments());
+    programs.flat_map(move |program| {
+        let exports = program.exports_serving(interface);
+        exports.map(move |export| (program, export))
+    })
 }
 
 /// The only one of `candidates`, or an error if there are several; none if there is none.

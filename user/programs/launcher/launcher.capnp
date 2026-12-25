@@ -7,8 +7,8 @@
 # TODO: reserve what they need when they start, out of what whoever started the launcher
 # has.
 #
-# A program it can run takes a storage account as its argument `state`, and
-# writes to a log it imports as `log`.
+# A program gets a storage account as its argument `state`, if it declares that. If it, or
+# one that serves it, imports a log, that is the launcher's.
 # TODO: other arguments and routes, kept in the entry.
 
 using Component = import "/system/component.capnp";
@@ -77,4 +77,11 @@ struct Entry {
   # An installed program: its hash, and its account (`InstalledProgram`).
   programHash @7 :Data;
   installed @8 :Store.StorageAccount;
+  # The installed programs that serve it.
+  uses @9 :List(Used);
+
+  struct Used {
+    hash @0 :Data;
+    account @1 :Store.StorageAccount;
+  }
 }

@@ -1,8 +1,9 @@
 //! Running an entry's program: a composition of its own through the supervisor
 //! (`Supervisor.compose`), filled by the resolver, with the entry's storage
-//! account as the program's argument `state`, a temporary one as `temporary` if it
-//! declares that, and the launcher's log as its `log`. An installed program's manifest and
-//! image go with that. The composition ends with the program, or with the launcher.
+//! account as the program's argument `state` and a temporary one as `temporary`, if it
+//! declares those, and the launcher's log for whatever imports one. The manifests and images
+//! of installed programs go with that. The composition ends with the program, or with the
+//! launcher.
 //!
 //! The main thread starts and stops them; others wait for one each (`running`).
 
@@ -10,6 +11,7 @@ use alloc::vec;
 
 use sap_interfaces::component_capnp::manifest;
 use sap_interfaces::loader_capnp::StartFailure;
+use sap_interfaces::log_capnp;
 use sap_interfaces::resolver_capnp::catalog_entry;
 use sap_interfaces::resolver_capnp::resolver::resolve_params;
 use sap_interfaces::rpc::{compositions, instance, resolver, supervisor};
@@ -28,7 +30,8 @@ use crate::read_message;
 /// What is passed for a composition, by index.
 const PASSED_STATE: u32 = 0;
 const PASSED_TEMPORARY: u32 = 1;
-const PASSED_IMAGE: u32 = 2;
+/// The images of installed programs, from this one on.
+const PASSED_IMAGES: u32 = 2;
 
 /// Memory for the messages of one call.
 const WORDS: [u64; MAX_MESSAGE_LENGTH] = [0; MAX_MESSAGE_LENGTH];
@@ -94,18 +97,16 @@ impl Runner {
         }
     }
 
-    /// Start the program of `entry`, which is `program` if it is an installed one, as the
-    /// component of that name, with `accounts`.
+    /// Start the program of `entry` as the component of that name, with `accounts`.
+    /// `programs` are the entry's installed ones: its own if that is one, and those it uses.
     pub fn start(
         &self,
         entry: &Entry,
-        program: Option<&Contents>,
+        programs: &[Contents],
         accounts: Accounts,
     ) -> Result<Composition, Exception> {
-        let image = program.map(|program| program.image.as_ref().ok_or_else(no_image));
-        let image = image.transpose()?;
-        let composition = self.compose(accounts, image)?;
-        self.resolve(&composition, entry, program)?;
+        let composition = self.compose(accounts, programs)?;
+        self.resolve(&composition, entry, programs)?;
 
         let mut client = compositions::Client(Object::new(composition.compositions.number()));
         let mut words = WORDS;
@@ -114,23 +115,21 @@ impl Runner {
         Ok(composition)
     }
 
-    /// A new composition, whose components may be given `accounts`, and may have the image
-    /// `image`: passed in this order (`PASSED_STATE` and after).
-    fn compose(
-        &self,
-        accounts: Accounts,
-        image: Option<&OwnedSlot>,
-    ) -> Result<Composition, Exception> {
-        let accounts = [accounts.state, accounts.temporary];
-        let all = accounts.into_iter().chain(image.map(OwnedSlot::number));
+    /// A new composition, whose components may be given `accounts`, and may have the images
+    /// of `programs`: passed in this order (`PASSED_STATE` and after).
+    fn compose(&self, accounts: Accounts, programs: &[Contents]) -> Result<Composition, Exception> {
+        let mut all = vec![accounts.state, accounts.temporary];
+        for program in programs {
+            all.push(program.image.as_ref().ok_or_else(no_image)?.number());
+        }
         let mut client = supervisor::Client(Object {
             capability: self.supervisor,
             window: self.window,
         });
         let mut words = WORDS;
         let reply = client.compose(&mut words, |params, gives| {
-            let mut passed = params.init_passed(all.clone().count() as u32);
-            for (i, capability) in all.enumerate() {
+            let mut passed = params.init_passed(all.len() as u32);
+            for (i, &capability) in all.iter().enumerate() {
                 let mut entry = passed.reborrow().get(i as u32);
                 entry.give_capability(gives, Give::copy(capability));
             }
@@ -145,13 +144,13 @@ impl Runner {
         })
     }
 
-    /// Have the resolver fill `composition` with the program of `entry`, which is `program`
-    /// if it is an installed one, and what it needs.
+    /// Have the resolver fill `composition` with the program of `entry` and what it needs,
+    /// from `programs` first.
     fn resolve(
         &self,
         composition: &Composition,
         entry: &Entry,
-        program: Option<&Contents>,
+        programs: &[Contents],
     ) -> Result<(), Exception> {
         let mut answer = WORDS;
         let opened = self.room.open(0, self.resolver, &mut answer);
@@ -166,9 +165,12 @@ impl Runner {
         let resolved = client.resolve(&mut words, |mut params, gives| {
             let to = composition.compositions.number();
             params.give_compositions(gives, Give::copy(to));
-            if let Some(program) = program {
-                let entry = params.reborrow().init_programs(1).get(0);
-                described = describe_program(entry, &program.manifest);
+            let mut entries = params.reborrow().init_programs(programs.len() as u32);
+            for (i, program) in (0..).zip(programs) {
+                let entry = entries.reborrow().get(i);
+                if described.is_ok() {
+                    described = describe_program(entry, PASSED_IMAGES + i, &program.manifest);
+                }
             }
             describe(params, entry);
         });
@@ -177,10 +179,14 @@ impl Runner {
     }
 }
 
-/// Write the program with `manifest`, whose image is passed for the composition, into
-/// `entry`.
-fn describe_program(mut entry: catalog_entry::Builder, manifest: &[u8]) -> Result<(), Exception> {
-    entry.set_image(PASSED_IMAGE);
+/// Write the program with `manifest`, whose image is passed for the composition as `image`,
+/// into `entry`.
+fn describe_program(
+    mut entry: catalog_entry::Builder,
+    image: u32,
+    manifest: &[u8],
+) -> Result<(), Exception> {
+    entry.set_image(image);
     read_message(manifest, |message| {
         let manifest = message.get_root::<manifest::Reader>()?;
         Ok(entry.set_manifest(manifest)?)
@@ -188,9 +194,15 @@ fn describe_program(mut entry: catalog_entry::Builder, manifest: &[u8]) -> Resul
 }
 
 /// Write a request for the program of `entry` into `params`: its arguments are the
-/// accounts passed for the composition, and the launcher's own log.
+/// accounts passed for the composition, and the launcher's own log is there for all.
 fn describe(params: resolve_params::Builder, entry: &Entry) {
-    let mut wanted = params.init_request().init_components(1).get(0);
+    let mut request = params.init_request();
+    let mut log = request.reborrow().init_available(1).get(0);
+    log.set_interface(log_capnp::log::TYPE_ID);
+    log.set_component("log");
+    log.set_name("log");
+
+    let mut wanted = request.init_components(1).get(0);
     wanted.set_name(&entry.name);
     wanted.set_program(&entry.program);
     if !entry.settings.is_empty() {
@@ -198,21 +210,16 @@ fn describe(params: resolve_params::Builder, entry: &Entry) {
     }
     wanted.set_on_end(OnEnd::EndComposition);
 
-    let mut routes = wanted.init_routes(3);
+    let mut routes = wanted.init_routes(2);
     let mut state = routes.reborrow().get(0);
     state.set_field("state");
+    state.set_if_declared(true);
     state.set_passed(PASSED_STATE);
 
-    let mut temporary = routes.reborrow().get(1);
+    let mut temporary = routes.get(1);
     temporary.set_field("temporary");
     temporary.set_if_declared(true);
     temporary.set_passed(PASSED_TEMPORARY);
-
-    let mut log = routes.get(2);
-    log.set_field("log");
-    let mut export = log.init_export();
-    export.set_component("log");
-    export.set_name("log");
 }
 
 impl Composition {

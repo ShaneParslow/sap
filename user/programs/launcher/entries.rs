@@ -4,11 +4,11 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use sap_rpc::{Capabilities, Exception, Give, Gives};
+use sap_rpc::{Capabilities, Exception, Give, Gives, MAX_CAPABILITIES};
 use sap_rt::slots::OwnedSlot;
 
 use crate::components::launcher_capnp::entry;
-use crate::installed::{Installed, ProgramHash};
+use crate::installed::{Installed, ProgramHash, program_hash};
 use crate::list::{Found, Item, List, State, keep_if_any};
 use crate::storage::{Made, Storage, keep, unreadable};
 
@@ -25,6 +25,8 @@ pub struct Entry {
     pub program: String,
     /// That program, if it doesn't come with the boot image.
     pub installed: Option<EntryProgram>,
+    /// The installed programs that serve it.
+    pub uses: Vec<EntryProgram>,
     /// Its program's state.
     pub account: OwnedSlot,
     /// How much it may store for the time of a run.
@@ -48,6 +50,8 @@ pub struct EntryProgram {
 pub struct New<'a> {
     pub name: &'a str,
     pub program: NewProgram<'a>,
+    /// The installed programs that serve it.
+    pub uses: Vec<Installed>,
     /// How many bytes its program may store, and for the time of a run.
     pub storage: u64,
     pub temporary: u64,
@@ -59,6 +63,40 @@ pub enum NewProgram<'a> {
     /// The boot image's with this name.
     Boot(&'a str),
     Installed(Installed),
+}
+
+impl From<Installed> for EntryProgram {
+    fn from(program: Installed) -> Self {
+        EntryProgram {
+            hash: program.hash,
+            account: program.account,
+        }
+    }
+}
+
+/// How many programs an entry can use: an entry's value has the capabilities to them, its
+/// own program, its state and the entry before it, and a run's composition is passed as
+/// many.
+///
+/// TODO: more, in values of their own, once a program needs them.
+const MAX_USES: usize = MAX_CAPABILITIES - 3;
+
+/// Whether what `new` uses can go with its program: the resolver knows them all by name.
+fn check_uses(new: &New) -> Result<(), Exception> {
+    if new.uses.len() > MAX_USES {
+        return Err(Exception::failed("more programs than an entry can use"));
+    }
+    let own = match &new.program {
+        NewProgram::Boot(name) => name,
+        NewProgram::Installed(program) => program.name.as_str(),
+    };
+    let mut names: Vec<&str> = new.uses.iter().map(|used| used.name.as_str()).collect();
+    names.push(own);
+    names.sort_unstable();
+    match names.windows(2).any(|pair| pair[0] == pair[1]) {
+        true => Err(Exception::failed("two programs with the same name")),
+        false => Ok(()),
+    }
 }
 
 impl Item for Entry {
@@ -77,10 +115,18 @@ impl Item for Entry {
         let hash = entry.get_program_hash()?.try_into();
         let installed = keep_if_any(entry.installed_slot(arrived))?;
         let installed = hash.ok().zip(installed);
+        let uses = entry.get_uses()?.iter().map(|used| {
+            Ok(EntryProgram {
+                hash: program_hash(used.get_hash())?,
+                account: keep(used.account_slot(arrived))?,
+            })
+        });
+        let uses = uses.collect::<Result<_, Exception>>()?;
         Ok(Entry {
             name: entry.get_name()?.to_str()?.into(),
             program: entry.get_program()?.to_str()?.into(),
             installed: installed.map(|(hash, account)| EntryProgram { hash, account }),
+            uses,
             account: keep(entry.account_slot(arrived))?,
             temporary: entry.get_temporary(),
             settings: entry.get_settings()?.into(),
@@ -104,6 +150,14 @@ impl Item for Entry {
             entry.set_program_hash(&program.hash);
             let account = Give::copy(program.account.number());
             entry.reborrow().give_installed(gives, account);
+        }
+        if !self.uses.is_empty() {
+            let mut uses = entry.reborrow().init_uses(self.uses.len() as u32);
+            for (i, program) in self.uses.iter().enumerate() {
+                let mut used = uses.reborrow().get(i as u32);
+                used.set_hash(&program.hash);
+                used.give_account(gives, Give::copy(program.account.number()));
+            }
         }
         if let Some(before) = &self.before {
             entry.give_before(gives, Give::copy(before.number()));
@@ -178,14 +232,10 @@ impl Entries {
     }
 
     fn add_new(&self, storage: &Storage, new: New) -> Result<(), Exception> {
+        check_uses(&new)?;
         let (program, installed) = match new.program {
             NewProgram::Boot(name) => (name.into(), None),
-            NewProgram::Installed(Installed {
-                hash,
-                name,
-                account,
-                ..
-            }) => (name, Some(EntryProgram { hash, account })),
+            NewProgram::Installed(program) => (program.name.clone(), Some(program.into())),
         };
         // Without its control: it ends when nothing leads to it and the launcher's own
         // account is collected.
@@ -194,6 +244,7 @@ impl Entries {
             name: new.name.into(),
             program,
             installed,
+            uses: new.uses.into_iter().map(EntryProgram::from).collect(),
             account: state.account,
             temporary: new.temporary,
             settings: new.settings.into(),

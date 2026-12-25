@@ -7,8 +7,11 @@ using Component = import "/system/component.capnp";
 using Native = import "/system/native.capnp";
 
 # Its bootstrap message. A capability is the index of one of its imports.
+#
+# Its process takes up to 1 MiB; the rest is for its image while it is loaded, if it is an
+# installed program.
 struct CounterBootstrap $Component.program("counter")
-    $Component.defaultLimits((memory = (reservation = 1048576, limit = 1048576), priority = 255))
+    $Component.defaultLimits((memory = (reservation = 2097152, limit = 2097152), priority = 255))
     $Native.parameters((cnodeBits = 6, stackPages = 4)) {
   # The service to call.
   service @0 :UInt32 $Component.interface("test/restartable.capnp:Restartable");
