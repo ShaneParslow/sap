@@ -58,6 +58,16 @@ impl<'a> Program<'a> {
             .filter(move |export| export.get_interface() == interface)
             .filter_map(|export| text(export.get_name()))
     }
+
+    /// Whether a request has to name it: it has an argument that only the request can give.
+    /// A driver, whose device is one, isn't what a program that imports the driver's
+    /// interface finds.
+    fn needs_arguments(self) -> bool {
+        let mut imports = self.manifest.get_imports().ok().into_iter().flatten();
+        imports.any(|import| {
+            matches!(import.which(), Ok(import::Argument(_))) && !import.get_is_optional()
+        })
+    }
 }
 
 /// All the programs there are for one request.
@@ -106,17 +116,20 @@ impl<'a> Programs<'a> {
             .ok_or_else(|| refused(alloc::format!("no program {name}")))
     }
 
-    /// The one program that serves `interface`, and the name of its export that does: one of
-    /// the call's, or if none of them does, one that came with the boot image and has
-    /// another name than all of them. None if there is none, or more than one.
+    /// The one program that serves `interface` and needs no arguments, and the name of its
+    /// export that does: one of the call's, or if none of them does, one that came with the
+    /// boot image and has another name than all of them. None if there is none, or more
+    /// than one.
     pub fn serving(&self, interface: u64) -> Result<(Program<'a>, &'a str), &'static str> {
         let is_named = |name| self.given.iter().any(|program| program.name == name);
         let serving = |program: Program<'a>| {
             let exports = program.exports_serving(interface);
             exports.map(move |export| (program, export))
         };
-        let given = self.given.iter().copied().flat_map(serving);
-        let boot = self.boot.iter().copied();
+        let is_complete = |program: &Program<'a>| !program.needs_arguments();
+        let given = self.given.iter().copied().filter(is_complete);
+        let given = given.flat_map(serving);
+        let boot = self.boot.iter().copied().filter(is_complete);
         let boot = boot.filter(|program| !is_named(program.name));
 
         only(given)

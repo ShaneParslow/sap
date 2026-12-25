@@ -20,8 +20,10 @@ interface Resolver {
   # added. The exception says which.
   #
   # Of two programs with the same name, or that serve the same interface, one of
-  # `programs` goes before one that came with the boot image. Whoever calls answers for
-  # what the manifests say: the resolver doesn't know where they are from.
+  # `programs` goes before one that came with the boot image. One with an argument that
+  # can't be left out serves only what the request names it for, as a driver does, whose
+  # device is one. Whoever calls answers for what the manifests say: the resolver doesn't
+  # know where they are from.
   resolve @0 (request :Request, compositions :Supervisor.Compositions,
               programs :List(CatalogEntry)) -> ();
 }
