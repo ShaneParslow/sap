@@ -31,6 +31,7 @@ mod ethernet;
 mod images;
 mod installed;
 mod launcher;
+mod network;
 mod processes;
 mod random;
 mod resolver;
@@ -64,6 +65,10 @@ mod components {
         include!(concat!(env!("OUT_DIR"), "/launcher/launcher_capnp.rs"));
     }
     #[allow(clippy::all, dead_code)]
+    pub mod network_capnp {
+        include!(concat!(env!("OUT_DIR"), "/network/network_capnp.rs"));
+    }
+    #[allow(clippy::all, dead_code)]
     pub mod random_capnp {
         include!(concat!(env!("OUT_DIR"), "/random/random_capnp.rs"));
     }
@@ -94,6 +99,7 @@ use disk::check_disk;
 use ethernet::check_ethernet;
 use images::check_images;
 use launcher::check_launcher;
+use network::check_network;
 use processes::{
     check_compose, check_finish, check_instances, check_log, check_process, check_restart,
 };
@@ -135,6 +141,7 @@ struct Env {
     virtio_block_hash: [u8; 32],
     virtio_random_hash: [u8; 32],
     virtio_ethernet_hash: [u8; 32],
+    network_hash: [u8; 32],
     random_hash: [u8; 32],
     resolver: usize,
     /// Whether user mode may use CHERI capabilities.
@@ -217,6 +224,7 @@ fn env(startup: &'static Startup) -> Result<Env, capnp::Error> {
         virtio_block_hash: hash(imports.get_virtio_block_hash()?),
         virtio_random_hash: hash(imports.get_virtio_random_hash()?),
         virtio_ethernet_hash: hash(imports.get_virtio_ethernet_hash()?),
+        network_hash: hash(imports.get_network_hash()?),
         random_hash: hash(imports.get_random_hash()?),
         resolver: import(imports.get_resolver()),
         #[cfg(target_arch = "riscv64")]
@@ -310,6 +318,7 @@ fn check_services(mut env: Env) {
     check_disk(&env);
     check_random(&env);
     check_ethernet(&env);
+    check_network(&env);
     check_saved(&env);
     check_accounts(&env);
     check_attacks(&env);

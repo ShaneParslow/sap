@@ -110,6 +110,9 @@ pub fn check_ethernet(info: &Env) {
 
 /// The first Ethernet device of `manager`'s, if there is one.
 fn device(manager: &Manager) -> Option<OwnedSlot> {
+    if manager.ethernet_devices() == 0 {
+        return None;
+    }
     let arrives = OwnedSlot::empty().expect("a slot");
     let mut devices = devices::Client(Object {
         capability: manager.devices,
@@ -120,11 +123,6 @@ fn device(manager: &Manager) -> Option<OwnedSlot> {
         },
     });
     let mut words = [0; 64];
-    let count = devices.ethernet_devices(&mut words, |_, _| ());
-    let count = count.expect("how many Ethernet devices");
-    if count.get().expect("results").get_count() == 0 {
-        return None;
-    }
     let reply = devices.ethernet_device(&mut words, |_, _| ());
     let reply = reply.expect("the first Ethernet device");
     let device = reply.get().expect("results");

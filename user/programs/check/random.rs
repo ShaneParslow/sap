@@ -47,13 +47,8 @@ fn check_source(source: usize) {
     }
 }
 
-pub fn check_random(info: &Env) {
-    let manager = Manager::start(info);
-    let device = device(&manager);
-    if let Some(device) = &device {
-        check_source(device.number());
-    }
-
+/// The program `random`, with the devices of `manager`: its handle, and what it serves.
+pub fn start_random(info: &Env, manager: &Manager) -> (usize, usize) {
     let mut scratch = [0u64; 32];
     let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
     let mut message = Builder::new(&mut allocator);
@@ -67,7 +62,17 @@ pub fn check_random(info: &Env) {
         exports: &["random"],
         ..Component::new("random", &info.random_hash, &bootstrap)
     };
-    let (handle, source) = start(info, &component, &[manager.devices]).expect("start random");
+    start(info, &component, &[manager.devices]).expect("start random")
+}
+
+pub fn check_random(info: &Env) {
+    let manager = Manager::start(info);
+    let device = device(&manager);
+    if let Some(device) = &device {
+        check_source(device.number());
+    }
+
+    let (handle, source) = start_random(info, &manager);
     if device.is_some() {
         check_source(source);
     } else {

@@ -80,6 +80,15 @@ impl Manager {
         count.get().expect("results").get_count()
     }
 
+    /// How many Ethernet devices there are.
+    pub fn ethernet_devices(&self) -> u32 {
+        let mut words = [0; 64];
+        let mut devices = devices::Client(Object::new(self.devices));
+        let count = devices.ethernet_devices(&mut words, |_, _| ());
+        let count = count.expect("how many Ethernet devices");
+        count.get().expect("results").get_count()
+    }
+
     /// The disk with number `number`.
     fn disk(&self, number: u32) -> Result<OwnedSlot, Error> {
         let arrives = OwnedSlot::empty().expect("a slot");

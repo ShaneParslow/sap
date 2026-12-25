@@ -12,7 +12,7 @@ include!("../../build_program.rs");
 
 /// The programs that can be started, by crate name under
 /// user/programs/.
-const PROGRAMS: [&str; 18] = [
+const PROGRAMS: [&str; 19] = [
     "bridge",
     "check",
     "composer",
@@ -22,6 +22,7 @@ const PROGRAMS: [&str; 18] = [
     "log",
     "peer",
     "probe",
+    "network",
     "random",
     "resolver",
     "session",

@@ -43,7 +43,8 @@ if [ -n "${SAP_SERIAL:-}" ]; then
     -device virtio-serial-device -device virtserialport,chardev=serial)
 fi
 
-# The network is one that QEMU makes up, with itself as the router, 10.0.2.2.
+# The network is one that QEMU makes up, with itself as the router, 10.0.2.2. At
+# 10.0.2.100, port 7 sends back whatever it gets, for `check`.
 #
 # By default QEMU's virtio devices have only the interface from before the
 # standard (force-legacy), which sap's drivers don't use.
@@ -51,7 +52,8 @@ exec "${qemu[@]}" -machine virt -nographic \
   -global virtio-mmio.force-legacy=false \
   -drive "if=none,id=disk,format=raw,file=$disk" \
   -device virtio-blk-device,drive=disk \
-  -netdev user,id=network -device virtio-net-device,netdev=network \
+  -netdev "user,id=network,guestfwd=tcp:10.0.2.100:7-cmd:cat" \
+  -device virtio-net-device,netdev=network \
   -device virtio-rng-device \
   "${serial[@]}" \
   -kernel "$1"

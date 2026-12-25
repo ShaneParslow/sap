@@ -50,6 +50,8 @@ struct CheckBootstrap $Component.program("check")
   randomHash @16 :Data $Component.imageHash("random");
   # And of the driver of Ethernet devices.
   virtioEthernetHash @17 :Data $Component.imageHash("virtio-ethernet");
+  # And of the program that speaks TCP/IP.
+  networkHash @18 :Data $Component.imageHash("network");
 }
 
 enum Part {
