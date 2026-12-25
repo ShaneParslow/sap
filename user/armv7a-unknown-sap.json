@@ -23,7 +23,7 @@
   "panic-strategy": "abort",
   "position-independent-executables": true,
   "pre-link-args": {
-    "gnu-lld": ["-z", "separate-loadable-segments", "-z", "norelro", "-z", "rela"]
+    "gnu-lld": ["-z", "separate-loadable-segments", "-z", "norelro", "-z", "rela", "-z", "max-page-size=4096"]
   },
   "relocation-model": "pie",
   "static-position-independent-executables": true,
