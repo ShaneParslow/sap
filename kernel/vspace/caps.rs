@@ -1,5 +1,6 @@
-//! RISC-V capabilities: page tables (one type for every level, as in seL4 on
-//! RISC-V) and frames of the three Sv39 page sizes.
+//! Capabilities that address spaces are made with: page tables (one type for every
+//! level, as in seL4 on RISC-V), frames of the three page sizes, and the pool of
+//! address-space identifiers.
 
 use sap_abi::{object, rights};
 
@@ -25,7 +26,7 @@ pub enum PtMapping {
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ArchCap {
+pub enum VspaceCap {
     /// A page table at physical address `pa`.
     PageTable { pa: usize, mapping: PtMapping } = 1,
 
@@ -50,23 +51,23 @@ pub enum ArchCap {
     AsidPool,
 }
 
-impl ArchCap {
+impl VspaceCap {
     /// The physical memory the object occupies: `(base, size_bits)`.
     pub fn extent(&self) -> Option<(usize, u8)> {
         match *self {
-            ArchCap::PageTable { pa, .. } => Some((pa, 12)),
-            ArchCap::Frame { pa, size_bits, .. } => Some((pa, size_bits)),
-            ArchCap::AsidPool => None,
+            VspaceCap::PageTable { pa, .. } => Some((pa, 12)),
+            VspaceCap::Frame { pa, size_bits, .. } => Some((pa, size_bits)),
+            VspaceCap::AsidPool => None,
         }
     }
 
     /// Whether `b` is the same kind of object as `self` and lies inside it:
     /// the same page table, or a frame within this frame.
-    pub fn same_region_as(&self, b: &ArchCap) -> bool {
+    pub fn same_region_as(&self, b: &VspaceCap) -> bool {
         match (*self, *b) {
-            (ArchCap::AsidPool, ArchCap::AsidPool) => true,
-            (ArchCap::PageTable { .. }, ArchCap::PageTable { .. })
-            | (ArchCap::Frame { .. }, ArchCap::Frame { .. }) => {
+            (VspaceCap::AsidPool, VspaceCap::AsidPool) => true,
+            (VspaceCap::PageTable { .. }, VspaceCap::PageTable { .. })
+            | (VspaceCap::Frame { .. }, VspaceCap::Frame { .. }) => {
                 let (Some((base, bits)), Some((b_base, b_bits))) = (self.extent(), b.extent())
                 else {
                     return false;
@@ -78,9 +79,9 @@ impl ArchCap {
     }
 
     /// Whether `b` names exactly the object `self` does.
-    pub fn same_object_as(&self, b: &ArchCap) -> bool {
+    pub fn same_object_as(&self, b: &VspaceCap) -> bool {
         match (*self, *b) {
-            (ArchCap::Frame { .. }, ArchCap::Frame { .. }) => self.extent() == b.extent(),
+            (VspaceCap::Frame { .. }, VspaceCap::Frame { .. }) => self.extent() == b.extent(),
             _ => self.same_region_as(b),
         }
     }
@@ -88,35 +89,35 @@ impl ArchCap {
     /// The object type (`sap_abi::object`) this capability names.
     pub fn object_type(&self) -> usize {
         match *self {
-            ArchCap::PageTable { .. } => object::PAGE_TABLE,
-            ArchCap::Frame { size_bits: 12, .. } => object::FRAME_4K,
-            ArchCap::Frame { size_bits: 21, .. } => object::FRAME_2M,
-            ArchCap::Frame { .. } => object::FRAME_1G,
-            ArchCap::AsidPool => object::ASID_POOL,
+            VspaceCap::PageTable { .. } => object::PAGE_TABLE,
+            VspaceCap::Frame { size_bits: 12, .. } => object::FRAME_4K,
+            VspaceCap::Frame { size_bits: 21, .. } => object::FRAME_2M,
+            VspaceCap::Frame { .. } => object::FRAME_1G,
+            VspaceCap::AsidPool => object::ASID_POOL,
         }
     }
 
     /// Whether this capability maps its frame or page table somewhere.
     pub fn is_mapped(&self) -> bool {
         match *self {
-            ArchCap::PageTable { mapping, .. } => mapping != PtMapping::Unmapped,
-            ArchCap::Frame { asid, .. } => asid != 0,
-            ArchCap::AsidPool => false,
+            VspaceCap::PageTable { mapping, .. } => mapping != PtMapping::Unmapped,
+            VspaceCap::Frame { asid, .. } => asid != 0,
+            VspaceCap::AsidPool => false,
         }
     }
 
     /// The capability with its rights reduced to `mask` (abi `rights`
     /// bits). Only frames carry rights.
-    pub fn masked(&self, mask: usize) -> ArchCap {
+    pub fn masked(&self, mask: usize) -> VspaceCap {
         let mut cap = *self;
-        if let ArchCap::Frame { rights, .. } = &mut cap {
+        if let VspaceCap::Frame { rights, .. } = &mut cap {
             *rights &= mask as u8;
         }
         cap
     }
 }
 
-/// log2 of the size of an architecture object type, or None if the type
+/// log2 of the size of one of these object types, or None if the type
 /// isn't one.
 pub fn object_bits(object_type: usize) -> Option<usize> {
     match object_type {
@@ -134,20 +135,20 @@ pub fn is_frame_type(object_type: usize) -> bool {
     )
 }
 
-/// The capability for a new architecture object at physical `pa`, which is
+/// The capability for a new page table or frame at physical `pa`, which is
 /// device memory if `device` (then only a frame can be made).
-pub fn create_object(object_type: usize, pa: usize, device: bool) -> ArchCap {
+pub fn create_object(object_type: usize, pa: usize, device: bool) -> VspaceCap {
     if object_type == object::PAGE_TABLE {
         let mapping = PtMapping::Unmapped;
-        return ArchCap::PageTable { pa, mapping };
+        return VspaceCap::PageTable { pa, mapping };
     }
     let bits = object_bits(object_type).expect("not a frame type");
     unmapped_frame(pa, bits as u8, FRAME_RIGHTS_ALL, device)
 }
 
 /// A frame capability that maps nothing.
-pub fn unmapped_frame(pa: usize, size_bits: u8, rights: u8, device: bool) -> ArchCap {
-    ArchCap::Frame {
+pub fn unmapped_frame(pa: usize, size_bits: u8, rights: u8, device: bool) -> VspaceCap {
+    VspaceCap::Frame {
         size_bits,
         rights,
         device,

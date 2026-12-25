@@ -20,7 +20,7 @@ static ASID_BITS: AtomicUsize = AtomicUsize::new(0);
 ///
 /// Called once at boot, in the kernel's address space, before any other is
 /// active. Until then every address space runs as ASID 0.
-pub(super) fn probe_asid_bits() -> usize {
+fn probe_asid_bits() -> usize {
     let saved = satp::read();
     // SAFETY: same root and mode, only the ASID changes; the kernel's
     // mappings are global, so they stay valid under any ASID.
@@ -39,11 +39,25 @@ fn hardware_asid(asid: u16) -> bool {
     (asid as usize) < 1 << ASID_BITS.load(Ordering::Relaxed)
 }
 
+/// Switch from the entry code's page table to the kernel's own, rooted at physical
+/// address `root`. Returns how many ASID bits the hardware has.
+///
+/// # Safety
+/// Everything the kernel is about to touch, including its own code, stack and the direct
+/// map it uses for page tables, must be mapped.
+pub unsafe fn activate_kernel(root: usize) -> usize {
+    // SAFETY: everything the kernel touches next is mapped in this space
+    // (caller's guarantee). ASID 0 is the kernel's own.
+    unsafe { satp::set(satp::Mode::Sv39, 0, root >> 12) };
+    riscv::asm::sfence_vma_all();
+    probe_asid_bits()
+}
+
 /// Switch to the address space rooted at physical address `root` with
 /// identifier `asid`, unless it is already active. With hardware ASIDs the
 /// TLB keeps every space's entries apart, so switching flushes nothing;
 /// without them, every switch flushes the TLB.
-pub fn activate_root(root: usize, asid: u16) {
+pub fn activate(root: usize, asid: u16) {
     let current = satp::read();
     let hardware = if hardware_asid(asid) {
         asid as usize
@@ -63,7 +77,7 @@ pub fn activate_root(root: usize, asid: u16) {
 }
 
 /// Flush the TLB entry for `va` in address space `asid`.
-pub(in crate::arch) fn flush_page(asid: u16, va: usize) {
+pub fn flush_page(asid: u16, va: usize) {
     if hardware_asid(asid) {
         riscv::asm::sfence_vma(asid as usize, va);
     } else {
@@ -72,7 +86,7 @@ pub(in crate::arch) fn flush_page(asid: u16, va: usize) {
 }
 
 /// Flush every TLB entry of address space `asid` (before it is reused).
-pub(in crate::arch) fn flush_asid(asid: u16) {
+pub fn flush_asid(asid: u16) {
     if hardware_asid(asid) {
         // SAFETY: sfence.vma only invalidates TLB entries; rs1 = zero
         // means every address.

@@ -19,14 +19,14 @@ use elf::segment::{ProgramHeader, SegmentTable};
 use sap_abi::root_task::{BootInfo, MAX_BOOT_UNTYPED, UntypedDesc, slot};
 use sap_abi::{AddressRange, SlotRange, rights};
 
-use crate::arch::USER_END;
-use crate::arch::{self, AddressSpace, ArchCap, FRAME_RIGHTS_ALL, MAX_UNTYPED_BITS, PtMapping};
-use crate::arch::{PHYSMAP_SIZE, UserContext, UserMapping};
+use crate::arch::{self, PHYSMAP_SIZE, USER_END, UserContext};
 use crate::boot::{self, Bytes, Region, Regions};
 use crate::cap::Cap;
 use crate::mm::{self, BootAllocator, PAGE_SIZE, Perms};
+use crate::paging::{self, AddressSpace, MAX_UNTYPED_BITS, UserMapping};
 use crate::slots::{self, SLOT_BITS, Slot};
 use crate::thread::{self, MAX_PRIORITY, Tcb};
+use crate::vspace::{self, FRAME_RIGHTS_ALL, PtMapping, VspaceCap};
 
 static IMAGE: &[u8] = include_bytes!(env!("ROOT_TASK_ELF"));
 
@@ -251,7 +251,7 @@ fn address_space(segments: &Segments, image_pa: usize, alloc: &mut BootAllocator
     let boot_info = zeroed_frame(alloc);
     space.map_user(BOOT_INFO_VA, boot_info, PAGE_SIZE, Perms::READ, alloc);
 
-    arch::assign_asid(ASID, space.root());
+    vspace::assign_asid(ASID, space.root());
     RootSpace {
         root: space.root(),
         ipc_buffer,
@@ -289,12 +289,12 @@ const READ_ONLY: u8 = rights::READ as u8;
 /// The root task's capability to its address space, rooted at `root`.
 fn vspace_cap(root: usize) -> Cap {
     let mapping = PtMapping::Root { asid: ASID };
-    Cap::Arch(ArchCap::PageTable { pa: root, mapping })
+    Cap::Vspace(VspaceCap::PageTable { pa: root, mapping })
 }
 
 /// A capability to the 4 KiB frame at `pa`, mapped at `va`.
 fn frame_cap(pa: usize, rights: u8, va: usize) -> Cap {
-    Cap::Arch(ArchCap::Frame {
+    Cap::Vspace(VspaceCap::Frame {
         size_bits: 12,
         rights,
         device: false,
@@ -316,7 +316,7 @@ fn fixed_caps(caps: &mut RootCaps, tcb: *mut Tcb, space: &RootSpace) {
     caps.put(slot::VSPACE, vspace_cap(space.root));
     caps.put(slot::IPC_BUFFER, ipc_buffer);
     caps.put(slot::BOOT_INFO, boot_info);
-    caps.put(slot::ASID_POOL, Cap::Arch(ArchCap::AsidPool));
+    caps.put(slot::ASID_POOL, Cap::Vspace(VspaceCap::AsidPool));
     caps.put(slot::INTERRUPT_CONTROL, Cap::InterruptControl);
 }
 
@@ -327,7 +327,7 @@ fn image_frame_caps(caps: &mut RootCaps, root: usize) -> SlotRange {
         // SAFETY: `root` is the root task's address space, built by
         // `address_space`; the closure only reads what it is given.
         unsafe {
-            arch::walk_user(root, |mapping| {
+            paging::walk_user(root, |mapping| {
                 let UserMapping::Page {
                     pa,
                     va,
@@ -346,7 +346,7 @@ fn image_frame_caps(caps: &mut RootCaps, root: usize) -> SlotRange {
                 } else {
                     READ_ONLY
                 };
-                caps.push(Cap::Arch(ArchCap::Frame {
+                caps.push(Cap::Vspace(VspaceCap::Frame {
                     size_bits,
                     rights,
                     device: false,
@@ -366,7 +366,7 @@ fn image_table_caps(caps: &mut RootCaps, root: usize) -> SlotRange {
         // SAFETY: `root` is the root task's address space, built by
         // `address_space`; the closure only reads what it is given.
         unsafe {
-            arch::walk_user(root, |mapping| {
+            paging::walk_user(root, |mapping| {
                 if let UserMapping::Table { pa, va, level } = mapping {
                     let level = level as u8;
                     let mapping = PtMapping::Mapped {
@@ -374,7 +374,7 @@ fn image_table_caps(caps: &mut RootCaps, root: usize) -> SlotRange {
                         va,
                         level,
                     };
-                    caps.push(Cap::Arch(ArchCap::PageTable { pa, mapping }));
+                    caps.push(Cap::Vspace(VspaceCap::PageTable { pa, mapping }));
                 }
             })
         }
@@ -386,8 +386,8 @@ fn image_table_caps(caps: &mut RootCaps, root: usize) -> SlotRange {
 fn thread_slots(tcb: *mut Tcb, caps: &RootCaps, space: &RootSpace) {
     let cnode = cnode_cap(caps.cnode);
     let vspace = vspace_cap(space.root);
-    let buffer = arch::unmapped_frame(space.ipc_buffer, 12, FRAME_RIGHTS_ALL, false);
-    let buffer = Cap::Arch(buffer);
+    let buffer = vspace::unmapped_frame(space.ipc_buffer, 12, FRAME_RIGHTS_ALL, false);
+    let buffer = Cap::Vspace(buffer);
     let copies = [
         (cnode, slot::CNODE, thread::CSPACE_ROOT_SLOT),
         (vspace, slot::VSPACE, thread::VSPACE_ROOT_SLOT),
@@ -416,7 +416,9 @@ fn device_tree_caps(caps: &mut RootCaps, blob: Option<Region>) -> SlotRange {
         };
         let first = blob.start & !(PAGE_SIZE - 1);
         for pa in (first..blob.end()).step_by(PAGE_SIZE) {
-            caps.push(Cap::Arch(arch::unmapped_frame(pa, 12, READ_ONLY, false)));
+            caps.push(Cap::Vspace(vspace::unmapped_frame(
+                pa, 12, READ_ONLY, false,
+            )));
         }
     })
 }

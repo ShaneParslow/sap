@@ -22,15 +22,17 @@
 
 use sap_abi::{error, object, rights};
 
-use crate::arch::{self, MAX_UNTYPED_BITS};
+use crate::arch;
 use crate::cap::Cap;
 use crate::cspace::{self, Place};
 use crate::endpoint::{ENDPOINT_BITS, REPLY_BITS};
 use crate::notification::NOTIFICATION_BITS;
+use crate::paging::MAX_UNTYPED_BITS;
 use crate::preempt::{self, Preempted};
 use crate::slots::{self, SLOT_BITS, Slot};
 use crate::thread::{TCB_BITS, Tcb};
 use crate::timer::TIMER_BITS;
+use crate::vspace;
 
 /// log2 of the smallest untyped region: the smallest object, an endpoint.
 /// Anything smaller could hold nothing.
@@ -80,7 +82,7 @@ fn object_bits(object_type: usize, size_bits: usize) -> Result<usize, usize> {
         object::ENDPOINT => Ok(ENDPOINT_BITS),
         object::REPLY => Ok(REPLY_BITS),
         object::TIMER => Ok(TIMER_BITS),
-        other => arch::object_bits(other).ok_or(error::INVALID_ARGUMENT),
+        other => vspace::object_bits(other).ok_or(error::INVALID_ARGUMENT),
     }
 }
 
@@ -109,7 +111,7 @@ pub unsafe fn retype(slot: *mut Slot, request: &Request) -> Result<(), usize> {
 
     let bits = object_bits(request.object_type, request.size_bits)?;
     let is_memory = request.object_type == object::UNTYPED;
-    let describes_memory = is_memory || arch::is_frame_type(request.object_type);
+    let describes_memory = is_memory || vspace::is_frame_type(request.object_type);
     if device && !describes_memory {
         // Device memory may hold registers; only untyped and frames can
         // describe it.
@@ -299,6 +301,6 @@ fn create(object_type: usize, size_bits: usize, pa: usize, device: bool) -> Cap 
 
         object::REPLY => Cap::Reply { ptr },
         object::TIMER => Cap::Timer { ptr },
-        other => Cap::Arch(arch::create_object(other, pa, device)),
+        other => Cap::Vspace(vspace::create_object(other, pa, device)),
     }
 }

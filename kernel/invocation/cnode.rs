@@ -7,10 +7,10 @@ use sap_abi::args::{cnode_copy, cnode_read_badge, cnode_slot};
 use sap_abi::{error, identify, label, rights};
 
 use super::{Message, Result};
-use crate::arch::ArchCap;
 use crate::cap::Cap;
 use crate::cspace;
 use crate::slots::{self, Slot};
+use crate::vspace::VspaceCap;
 
 /// Invoke the CNode capability `cnode`. Every operation names a slot in it
 /// by an address and a depth, resolved from `cnode` as the root
@@ -86,7 +86,7 @@ fn identify(slot: *mut Slot, m: &mut Message) -> Result {
     if exclusive {
         flags |= identify::EXCLUSIVE;
     }
-    if matches!(cap, Cap::Arch(a) if a.is_mapped()) {
+    if matches!(cap, Cap::Vspace(a) if a.is_mapped()) {
         flags |= identify::MAPPED;
     }
     // SAFETY: as above, the slot is live.
@@ -96,7 +96,7 @@ fn identify(slot: *mut Slot, m: &mut Message) -> Result {
 
     if matches!(
         cap,
-        Cap::Untyped { device: true, .. } | Cap::Arch(ArchCap::Frame { device: true, .. })
+        Cap::Untyped { device: true, .. } | Cap::Vspace(VspaceCap::Frame { device: true, .. })
     ) {
         flags |= identify::DEVICE;
     }

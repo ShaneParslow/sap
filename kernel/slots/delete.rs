@@ -608,7 +608,7 @@ unsafe fn finalise(cap: Cap, last: bool) {
         }
 
         Cap::InterruptHandler { line } if last => interrupt::release(line),
-        Cap::Arch(a) => crate::arch::finalise_cap(a, last),
+        Cap::Vspace(a) => crate::vspace::finalise(a, last),
         _ => {}
     }
 }

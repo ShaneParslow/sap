@@ -5,8 +5,8 @@
 use sap_abi::error;
 
 use super::Slot;
-use crate::arch::{ArchCap, PtMapping};
 use crate::cap::Cap;
+use crate::vspace::{PtMapping, VspaceCap};
 
 /// Put an original capability (a boot capability or a newly created
 /// object) into empty slot `dest`. If `parent` is given, the new
@@ -284,19 +284,19 @@ pub unsafe fn derive(slot: *mut Slot, cap: Cap) -> Result<Cap, usize> {
 
         Cap::Untyped { .. } if has_children() => Err(error::REVOKE_FIRST),
 
-        Cap::Arch(ArchCap::PageTable { mapping, .. }) if mapping == PtMapping::Unmapped => {
+        Cap::Vspace(VspaceCap::PageTable { mapping, .. }) if mapping == PtMapping::Unmapped => {
             Err(error::ILLEGAL_OPERATION)
         }
 
-        Cap::Arch(ArchCap::Frame {
+        Cap::Vspace(VspaceCap::Frame {
             pa,
             size_bits,
             rights,
             device,
             ..
         }) => {
-            let unmapped = crate::arch::unmapped_frame(pa, size_bits, rights, device);
-            Ok(Cap::Arch(unmapped))
+            let unmapped = crate::vspace::unmapped_frame(pa, size_bits, rights, device);
+            Ok(Cap::Vspace(unmapped))
         }
 
         other => Ok(other),

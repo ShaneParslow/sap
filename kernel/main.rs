@@ -17,6 +17,7 @@ mod invocation;
 mod log;
 mod mm;
 mod notification;
+mod paging;
 mod preempt;
 mod root_task;
 mod sched;
@@ -25,6 +26,7 @@ mod syscall;
 mod thread;
 mod timer;
 mod untyped;
+mod vspace;
 
 use core::panic::PanicInfo;
 

@@ -19,6 +19,8 @@ bitflags! {
         /// The page may hold CHERI capabilities (only with the `cheri`
         /// feature).
         const CAPABILITIES = 1 << 3;
+        /// The page is a device's registers, not RAM.
+        const DEVICE = 1 << 4;
     }
 }
 

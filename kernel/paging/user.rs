@@ -1,5 +1,5 @@
 //! Changing a user address space at run time, and walking one. Page tables
-//! and pages come from capabilities: `super::super::vspace` checks those,
+//! and pages come from capabilities: `crate::vspace` checks those,
 //! records what is mapped where, and flushes the TLB; here only the tables
 //! change. A missing table is an error, never allocated: user code installs
 //! each one itself, as in seL4.
@@ -7,14 +7,12 @@
 use core::sync::atomic::Ordering;
 
 use super::KERNEL_ROOT;
-use super::table::{ENTRIES, Entry, Flags, LEVELS, entry, entry_at, index, level_size, set_entry};
+use super::table::{ENTRIES, LEVELS, entry, entry_at, index, level_size, set_entry};
+use crate::arch::paging::{Entry, KERNEL_IN_EVERY_ROOT, USER_ROOT_ENTRIES};
 use crate::mm::Perms;
 
-/// Root entries from here up map the kernel (the upper half of Sv39).
-const KERNEL_HALF: usize = ENTRIES / 2;
-
 /// Why a mapping couldn't be made.
-pub(in crate::arch) enum MapError {
+pub enum MapError {
     /// No page table at this level covers the address yet.
     MissingTable,
     /// Something is already mapped there.
@@ -28,11 +26,7 @@ pub(in crate::arch) enum MapError {
 /// # Safety
 /// `root` must be the root of a live page-table tree, and `pt` a page table
 /// that is in no tree.
-pub(in crate::arch) unsafe fn install_table(
-    root: usize,
-    va: usize,
-    pt: usize,
-) -> Result<(usize, usize), MapError> {
+pub unsafe fn install_table(root: usize, va: usize, pt: usize) -> Result<(usize, usize), MapError> {
     let mut table = root;
     for level in (1..LEVELS).rev() {
         let i = index(va, level);
@@ -41,12 +35,12 @@ pub(in crate::arch) unsafe fn install_table(
         let next = unsafe { entry(table, i) };
         if !next.is_valid() {
             // SAFETY: as above.
-            unsafe { set_entry(table, i, Entry::new(pt, Flags::VALID)) };
+            unsafe { set_entry(table, i, Entry::table(pt)) };
             let span = level_size(level);
             return Ok((level - 1, va & !(span - 1)));
         }
 
-        if next.is_leaf() {
+        if next.is_leaf(level) {
             return Err(MapError::Occupied);
         }
         table = next.pa();
@@ -60,7 +54,7 @@ pub(in crate::arch) unsafe fn install_table(
 ///
 /// # Safety
 /// `root` must be the root of a live page-table tree.
-pub(in crate::arch) unsafe fn map_user_page(
+pub unsafe fn map_user_page(
     root: usize,
     va: usize,
     pa: usize,
@@ -74,7 +68,7 @@ pub(in crate::arch) unsafe fn map_user_page(
         if (*place).is_valid() {
             return Err(MapError::Occupied);
         }
-        *place = Entry::new(pa, Flags::user(perms));
+        *place = Entry::user_page(pa, level, perms);
     }
     Ok(())
 }
@@ -84,7 +78,7 @@ pub(in crate::arch) unsafe fn map_user_page(
 ///
 /// # Safety
 /// `root` must be the root of a live page-table tree.
-pub(in crate::arch) unsafe fn points_at(root: usize, va: usize, level: usize, pa: usize) -> bool {
+pub unsafe fn points_at(root: usize, va: usize, level: usize, pa: usize) -> bool {
     // SAFETY: root is a live tree's root (caller's guarantee).
     let Some(place) = (unsafe { entry_at(root, va, level) }) else {
         return false;
@@ -96,11 +90,11 @@ pub(in crate::arch) unsafe fn points_at(root: usize, va: usize, level: usize, pa
 
 /// Unmap the page or table at physical `pa`: clear the entry for `va` at
 /// `level`, in the tree at `root`, if it still points there. Returns whether
-/// it did; the caller must then flush the TLB (`super::tlb`).
+/// it did; the caller must then flush the TLB (`crate::arch::paging`).
 ///
 /// # Safety
 /// `root` must be the root of a live page-table tree.
-pub(in crate::arch) unsafe fn clear_entry(root: usize, va: usize, level: usize, pa: usize) -> bool {
+pub unsafe fn clear_entry(root: usize, va: usize, level: usize, pa: usize) -> bool {
     // SAFETY: root is a live tree's root (caller's guarantee).
     let found = unsafe { points_at(root, va, level, pa) };
     if found {
@@ -113,30 +107,30 @@ pub(in crate::arch) unsafe fn clear_entry(root: usize, va: usize, level: usize, 
 }
 
 /// Make the page table at physical `pa` the root of a new address space:
-/// nothing mapped in the user half, and the kernel's upper half, whose
-/// lower-level tables every address space shares.
+/// nothing mapped for user mode, and the kernel's entries if every root has them, whose
+/// lower-level tables are shared.
 ///
 /// TODO: a kernel mapping added later at the root level would not reach
 /// existing address spaces. Today the kernel adds none after boot.
 ///
 /// # Safety
 /// `pa` must be a page table in no tree.
-pub(in crate::arch) unsafe fn make_root(pa: usize) {
+pub unsafe fn make_root(pa: usize) {
     let kernel = KERNEL_ROOT.load(Ordering::Relaxed);
     for i in 0..ENTRIES {
-        let value = if i < KERNEL_HALF {
-            Entry::EMPTY
-        } else {
+        let value = if KERNEL_IN_EVERY_ROOT && i >= USER_ROOT_ENTRIES {
             // SAFETY: the kernel's root is a live page table, and not `pa`
             // (which is in no tree).
             unsafe { entry(kernel, i) }
+        } else {
+            Entry::EMPTY
         };
         // SAFETY: pa is a page table (caller's guarantee).
         unsafe { set_entry(pa, i, value) };
     }
 }
 
-/// Something mapped in the user half of an address space.
+/// Something mapped for user mode in an address space.
 pub enum UserMapping {
     /// A page table at physical `pa` at `level` (0 or 1), covering virtual
     /// addresses from `va`.
@@ -151,7 +145,7 @@ pub enum UserMapping {
     },
 }
 
-/// Call `f` for every table and page in the user half of the address space
+/// Call `f` for every table and page for user mode in the address space
 /// rooted at `root`, tables before the pages they hold.
 ///
 /// # Safety
@@ -165,7 +159,7 @@ pub unsafe fn walk_user(root: usize, mut f: impl FnMut(UserMapping)) {
     /// `table` must be a live page table.
     unsafe fn walk(table: usize, level: usize, base: usize, f: &mut impl FnMut(UserMapping)) {
         let entries = if level == LEVELS - 1 {
-            KERNEL_HALF
+            USER_ROOT_ENTRIES
         } else {
             ENTRIES
         };
@@ -178,9 +172,9 @@ pub unsafe fn walk_user(root: usize, mut f: impl FnMut(UserMapping)) {
 
             let va = base + i * level_size(level);
             let pa = entry.pa();
-            if entry.is_leaf() {
+            if entry.is_leaf(level) {
                 let size_bits = (12 + 9 * level) as u8;
-                let writable = entry.flags().contains(Flags::WRITE);
+                let writable = entry.is_writable();
                 f(UserMapping::Page {
                     pa,
                     va,

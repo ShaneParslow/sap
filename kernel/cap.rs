@@ -3,8 +3,8 @@
 //!
 //! Representation and rules follow seL4. Each variant records the object's
 //! address and the per-capability state that seL4 keeps in its capability
-//! bits (an untyped region's waterline, a frame's mapping). Architecture
-//! objects (page tables, frames) are in `Cap::Arch`.
+//! bits (an untyped region's waterline, a frame's mapping). Those that address
+//! spaces are made with (page tables, frames) are in `Cap::Vspace`.
 //!
 //! An all-zero `Cap` is `Cap::Null`, so zeroed memory is a table of empty
 //! slots.
@@ -12,12 +12,13 @@
 use sap_abi::args::cnode_copy::GUARD_SIZE_BITS;
 use sap_abi::{error, object, rights};
 
-use crate::arch::{self, ArchCap};
+use crate::arch;
 use crate::endpoint::{ENDPOINT_BITS, REPLY_BITS};
 use crate::notification::NOTIFICATION_BITS;
 use crate::slots::SLOT_BITS;
 use crate::thread::TCB_BITS;
 use crate::timer::TIMER_BITS;
+use crate::vspace::VspaceCap;
 
 // `repr(u8)` gives a defined layout with the tag first and tag 0 = Null;
 // small fields come first in each variant so they pack after the tag.
@@ -93,7 +94,9 @@ pub enum Cap {
         line: usize,
     },
 
-    Arch(ArchCap),
+    /// A page table, a frame or the pool of address-space identifiers
+    /// (`crate::vspace`).
+    Vspace(VspaceCap),
 
     /// What the last capability to a container (a CNode, or a thread's own
     /// slots) becomes while the container is emptied (`cspace::delete`):
@@ -192,7 +195,7 @@ impl Cap {
             Cap::Untyped {
                 base, size_bits, ..
             } => return Some((base, size_bits)),
-            Cap::Arch(a) => return a.extent(),
+            Cap::Vspace(a) => return a.extent(),
             Cap::Zombie { .. } | Cap::Closing { .. } => return self.named().extent(),
             Cap::Null | Cap::InterruptControl | Cap::InterruptHandler { .. } => return None,
 
@@ -203,7 +206,7 @@ impl Cap {
             Cap::Reply { ptr } => (ptr, REPLY_BITS),
             Cap::Timer { ptr } => (ptr, TIMER_BITS),
         };
-        Some((arch::kernel_to_phys(ptr), bits as u8))
+        Some((arch::virt_to_phys(ptr), bits as u8))
     }
 
     /// Whether `b` names the same object as `self` or, for untyped memory,
@@ -230,7 +233,7 @@ impl Cap {
             (Cap::Timer { ptr }, Cap::Timer { ptr: p }) => ptr == p,
             (Cap::InterruptControl, Cap::InterruptControl | Cap::InterruptHandler { .. }) => true,
             (Cap::InterruptHandler { line }, Cap::InterruptHandler { line: l }) => line == l,
-            (Cap::Arch(a), Cap::Arch(b)) => a.same_region_as(&b),
+            (Cap::Vspace(a), Cap::Vspace(b)) => a.same_region_as(&b),
             _ => false,
         }
     }
@@ -241,7 +244,7 @@ impl Cap {
         match (*self, *b) {
             (Cap::Untyped { .. }, _) => false,
             (Cap::InterruptControl, _) => matches!(b, Cap::InterruptControl),
-            (Cap::Arch(a), Cap::Arch(b)) => a.same_object_as(&b),
+            (Cap::Vspace(a), Cap::Vspace(b)) => a.same_object_as(&b),
             _ => self.same_region_as(b),
         }
     }
@@ -281,7 +284,7 @@ impl Cap {
             Cap::Timer { .. } => object::TIMER,
             Cap::InterruptControl => object::INTERRUPT_CONTROL,
             Cap::InterruptHandler { .. } => object::INTERRUPT_HANDLER,
-            Cap::Arch(a) => a.object_type(),
+            Cap::Vspace(a) => a.object_type(),
         })
     }
 
@@ -290,7 +293,7 @@ impl Cap {
     pub fn masked(&self, rights: usize) -> Cap {
         let mask = rights as u8;
         match *self {
-            Cap::Arch(a) => Cap::Arch(a.masked(rights)),
+            Cap::Vspace(a) => Cap::Vspace(a.masked(rights)),
 
             Cap::CNode {
                 rights,

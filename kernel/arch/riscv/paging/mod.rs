@@ -1,5 +1,5 @@
-//! Page tables and address spaces on RISC-V (Sv39): how virtual addresses
-//! are laid out and translated, for the kernel and for user programs.
+//! Address spaces on RISC-V (Sv39): how virtual addresses are laid out and
+//! translated. `crate::paging` builds and changes the tables.
 //!
 //! Sv39 translates 39-bit virtual addresses through three levels of
 //! 512-entry tables. An entry at any level may be a *leaf*, mapping a page
@@ -17,26 +17,14 @@
 //! The upper half is the same in every address space, so the kernel runs in
 //! whichever is active.
 //!
-//! - `table`: entries and tables themselves, and finding an entry.
-//! - `boot`: building the kernel's address space and the root task's at
-//!   boot, with memory from the boot allocator.
-//! - `user`: changing a user address space at run time, with page tables
-//!   and pages that are capabilities' (`super::vspace` checks those).
+//! - `entry`: what an entry of a table consists of.
 //! - `tlb`: switching address spaces, and flushing stale translations.
 
-mod boot;
-mod table;
+mod entry;
 mod tlb;
-mod user;
 
-pub use boot::{AddressSpace, init, kernel_image};
-pub(super) use table::clear_table;
-pub use tlb::activate_root;
-pub(super) use tlb::{flush_asid, flush_page};
-#[cfg(feature = "audit")]
-pub(super) use user::points_at;
-pub(super) use user::{MapError, clear_entry, install_table, make_root, map_user_page};
-pub use user::{UserMapping, walk_user};
+pub use entry::Entry;
+pub use tlb::{activate, activate_kernel, flush_asid, flush_page};
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -51,18 +39,17 @@ pub const USER_END: usize = 1 << 38;
 /// would need Sv48. The boot page table maps the whole window (entry.rs).
 pub const PHYSMAP_SIZE: usize = 254 << 30;
 
-/// log2 of the largest untyped region: the smallest power of two that holds
-/// the direct map, so any RAM the kernel can reach fits in one region (2^38
-/// bytes on Sv39, seL4's bound on 64-bit RISC-V too). Larger memory is
-/// handed out as several regions.
-pub const MAX_UNTYPED_BITS: usize = PHYSMAP_SIZE.next_power_of_two().ilog2() as usize;
+/// The entries of a root table that are for user addresses: the lower half.
+pub const USER_ROOT_ENTRIES: usize = 256;
+/// Every root table has the kernel's entries too, as there is one root at a time.
+pub const KERNEL_IN_EVERY_ROOT: bool = true;
+
+/// What the machine calls this kind of translation.
+pub const NAME: &str = "Sv39";
 
 /// Physical address the kernel image was loaded at, passed by the entry
 /// code.
 static KERNEL_PBASE: AtomicUsize = AtomicUsize::new(0);
-/// Physical address of the root table of the kernel's address space, whose
-/// upper half every user address space shares.
-static KERNEL_ROOT: AtomicUsize = AtomicUsize::new(0);
 
 /// Record where the image was loaded. Called first thing at boot:
 /// `virt_to_phys` needs it.
@@ -73,6 +60,12 @@ pub fn set_kernel_pbase(pa: usize) {
 /// The kernel virtual address of physical address `pa`, in the direct map.
 pub fn phys_to_virt(pa: usize) -> usize {
     PHYSMAP_BASE + pa
+}
+
+/// The kernel virtual address of the registers of a device it uses, at physical address
+/// `pa`: in the direct map too.
+pub fn device_to_virt(pa: usize) -> usize {
+    phys_to_virt(pa)
 }
 
 /// The physical address behind a kernel virtual address, in the image or the

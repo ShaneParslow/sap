@@ -1,29 +1,17 @@
 //! RISC-V (RV64GC, S-mode under SBI firmware).
 
-mod caps;
 mod entry;
 pub mod interrupts;
-mod paging;
+pub mod paging;
 mod sbi;
 mod test_device;
 pub mod timer;
 pub mod trap;
-mod vspace;
 
-pub use caps::{
-    ArchCap, FRAME_RIGHTS_ALL, PtMapping, create_object, is_frame_type, object_bits, unmapped_frame,
-};
-pub use paging::{
-    AddressSpace, MAX_UNTYPED_BITS, PHYSMAP_SIZE, USER_END, UserMapping, phys_to_virt, walk_user,
-};
+pub use paging::{PHYSMAP_SIZE, USER_END, phys_to_virt, virt_to_phys};
 pub use trap::UserContext;
-pub use vspace::assign_asid;
-#[cfg(feature = "audit")]
-pub use vspace::audit;
 
 use core::sync::atomic::{AtomicU8, Ordering};
-
-use sap_abi::error;
 
 use crate::boot::Region;
 use crate::devicetree;
@@ -47,7 +35,7 @@ extern "C" fn riscv_start(hart_id: usize, dtb: usize, image_pa: usize) -> ! {
     }
 
     let mut boot = devicetree::parse(dtb, hart_id);
-    let reserved = boot.reserved.push(paging::kernel_image());
+    let reserved = boot.reserved.push(crate::paging::kernel_image());
     assert!(reserved, "boot: no room to reserve the kernel image");
     if let Some(start) = test_device {
         let size = PAGE_SIZE;
@@ -60,73 +48,13 @@ extern "C" fn riscv_start(hart_id: usize, dtb: usize, image_pa: usize) -> ! {
     }
 
     let mut alloc = BootAllocator::new(mm::free_regions(&boot.memory, &boot.reserved));
-    paging::init(&boot, &mut alloc);
+    crate::paging::init(&boot, &mut alloc);
     interrupts::init();
     #[cfg(feature = "cheri")]
     trap::enable_cheri();
 
     timer::init(boot.timer_hz);
     crate::kmain(boot, alloc)
-}
-
-/// Switch to the address space a thread's address-space capability names.
-/// Returns false if it isn't a live address-space root.
-pub fn activate_vspace(cap: crate::cap::Cap) -> bool {
-    vspace::activate(cap)
-}
-
-/// Handle an invocation of an architecture capability, found in `slot`.
-///
-/// # Safety
-/// `slot` must be the live slot holding `cap`.
-pub unsafe fn invoke(
-    slot: *mut crate::slots::Slot,
-    cap: ArchCap,
-    message: &mut crate::invocation::Message,
-) -> Result<usize, usize> {
-    // SAFETY: `slot` is the live slot holding `cap` (this function's
-    // contract), which is `vspace::invoke`'s.
-    unsafe { vspace::invoke(slot, cap, message) }
-}
-
-/// What deleting an architecture capability does to the page tables.
-pub fn finalise_cap(cap: ArchCap, last: bool) {
-    vspace::finalise(cap, last)
-}
-
-/// Whether `cap` is a live address-space root.
-pub fn is_vspace_root(cap: crate::cap::Cap) -> bool {
-    vspace::is_root(cap)
-}
-
-/// Physical address of a kernel object at kernel address `ptr`.
-pub fn kernel_to_phys(ptr: usize) -> usize {
-    paging::virt_to_phys(ptr)
-}
-
-/// The kernel address of a thread's IPC buffer at user address `va` in the
-/// frame `frame` names. The kernel reads and writes messages there on the
-/// thread's behalf, so the capability must allow both, and be to RAM, as the
-/// kernel can't reach other frames; and the whole buffer, aligned, must be
-/// inside the frame. Returns an error code (`sap_abi::error`) otherwise.
-pub fn ipc_buffer_address(frame: crate::cap::Cap, va: usize) -> Result<usize, usize> {
-    const SIZE: usize = core::mem::size_of::<sap_abi::message::IpcBuffer>();
-    let crate::cap::Cap::Arch(ArchCap::Frame {
-        pa,
-        size_bits,
-        rights: FRAME_RIGHTS_ALL,
-        device: false,
-        ..
-    }) = frame
-    else {
-        return Err(error::INVALID_CAPABILITY);
-    };
-
-    let offset = va & ((1 << size_bits) - 1);
-    if va % SIZE != 0 || offset + SIZE > 1 << size_bits {
-        return Err(error::ALIGNMENT_ERROR);
-    }
-    Ok(phys_to_virt(pa + offset))
 }
 
 /// Resume a thread in user mode with the registers in `context`.

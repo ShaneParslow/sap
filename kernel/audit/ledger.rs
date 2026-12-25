@@ -72,7 +72,7 @@ impl Identity {
             object::PAGE_TABLE => 12,
             other => panic!("audit: objects of type {other} have no fixed size"),
         };
-        let pa = crate::arch::kernel_to_phys(address);
+        let pa = crate::arch::virt_to_phys(address);
         Identity {
             pa,
             bits: bits as u8,
@@ -219,7 +219,7 @@ impl Ledger {
         if crate::interrupt::audit::is_slot(slot) {
             return true;
         }
-        let pa = crate::arch::kernel_to_phys(slot as usize);
+        let pa = crate::arch::virt_to_phys(slot as usize);
         let after = self.first_from(pa + 1);
         let Some(entry) = after.checked_sub(1).map(|i| self.sorted()[i]) else {
             return false;

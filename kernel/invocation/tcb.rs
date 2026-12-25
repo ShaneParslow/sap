@@ -76,11 +76,11 @@ fn configure(target: *mut Tcb, m: &mut Message) -> Result {
     let vspace = m.extra_cap(VSPACE_CAP)?;
     let buffer = m.optional_cap(IPC_BUFFER_CAP)?;
 
-    if !cspace.1.is_space() || !crate::arch::is_vspace_root(vspace.1) {
+    if !cspace.1.is_space() || !crate::vspace::is_root(vspace.1) {
         return Err(error::INVALID_CAPABILITY);
     }
     if let Some((_, frame)) = buffer {
-        crate::arch::ipc_buffer_address(frame, buffer_va)?;
+        crate::vspace::ipc_buffer_address(frame, buffer_va)?;
     }
 
     // Everything is checked; now replace the thread's copies.

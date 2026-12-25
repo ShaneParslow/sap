@@ -80,7 +80,7 @@ pub fn run() {
     crate::sched::audit::queues(ledger);
     waiting(ledger);
     threads(ledger);
-    crate::arch::audit::address_spaces(ledger);
+    crate::vspace::audit::address_spaces(ledger);
     counts(ledger);
 }
 
@@ -165,7 +165,8 @@ fn check_contained(ledger: &mut Ledger, slot: *mut Slot, container: Entry) {
     check_slot(ledger, slot);
 }
 
-/// Check one slot, of an object the ledger holds or of an interrupt line, and count what its capability names.
+/// Check one slot, of an object the ledger holds or of an interrupt line, and count what its
+/// capability names.
 fn check_slot(ledger: &mut Ledger, slot: *mut Slot) {
     // SAFETY: in memory not reused since (above); the audit only reads it.
     let cap = unsafe { crate::slots::audit::slot(slot, ledger) };
@@ -196,7 +197,7 @@ fn check_slot(ledger: &mut Ledger, slot: *mut Slot) {
     // SAFETY: the slot is live (as above), and `slots::audit::slot`
     // checked that its neighbours are live slots.
     let starts_run = unsafe { crate::slots::audit::starts_run(slot) };
-    let present = crate::arch::audit::mapping_in_place(&cap);
+    let present = crate::vspace::audit::mapping_in_place(&cap);
 
     let entry = &mut ledger.entries()[index];
     entry.caps += 1;

@@ -6,29 +6,21 @@
 
 use core::sync::atomic::Ordering;
 
-use riscv::register::satp;
-
-use super::table::{Entry, Flags, LEVELS, clear_table, entry, index, level_size, set_entry};
-use super::{KERNEL_ROOT, KERNEL_VBASE, PHYSMAP_SIZE, USER_END};
-use super::{make_root, phys_to_virt, tlb, virt_to_phys};
+use super::table::{LEVELS, clear_table, entry, index, level_size, set_entry};
+use super::{KERNEL_ROOT, make_root};
+use crate::arch::paging::{self, Entry, KERNEL_VBASE, device_to_virt};
+use crate::arch::{PHYSMAP_SIZE, USER_END, phys_to_virt, virt_to_phys};
 use crate::boot::{BootInfo, Region};
 use crate::mm::{BootAllocator, PAGE_SIZE, Perms};
 
 /// The kernel's writable memory: with CHERI it may hold capabilities, since
 /// TCBs (in the direct map) hold user registers whole.
 /// (User pages may when the mapper asks: `attr::CAPABILITIES`.)
-const KERNEL_RW: Flags = {
-    let rw = Flags::READ.union(Flags::WRITE).union(Flags::GLOBAL);
-    if cfg!(feature = "cheri") {
-        rw.union(Flags::CAP)
-    } else {
-        rw
-    }
-};
+const READ_WRITE: Perms = Perms::READ.union(Perms::WRITE).union(Perms::CAPABILITIES);
 /// The kernel's code.
-const KERNEL_RX: Flags = Flags::READ.union(Flags::EXECUTE).union(Flags::GLOBAL);
-/// The kernel's constants.
-const KERNEL_RO: Flags = Flags::READ.union(Flags::GLOBAL);
+const CODE: Perms = Perms::READ.union(Perms::EXECUTE);
+/// The registers of a device it uses.
+const DEVICE: Perms = Perms::READ.union(Perms::WRITE).union(Perms::DEVICE);
 
 // Where the image's sections end (linker.ld).
 unsafe extern "C" {
@@ -59,12 +51,11 @@ pub fn init(boot: &BootInfo, alloc: &mut BootAllocator) {
 
     // SAFETY: the image, the direct map of RAM (which holds every page
     // table and the device tree) and the devices in use are all mapped.
-    unsafe { space.activate() };
+    let asid_bits = unsafe { paging::activate_kernel(space.root) };
     KERNEL_ROOT.store(space.root, Ordering::Relaxed);
-
-    let asid_bits = tlb::probe_asid_bits();
     crate::info!(
-        "paging: Sv39 on, image {:#x} -> {:#x}, {} page-table frame(s), {} ASID bits",
+        "paging: {} on, image {:#x} -> {:#x}, {} page-table frame(s), {} ASID bits",
+        paging::NAME,
         KERNEL_VBASE,
         kernel_image().start,
         alloc.allocated(),
@@ -80,12 +71,12 @@ fn map_image(space: &mut AddressSpace, alloc: &mut BootAllocator) {
     let image_end = KERNEL_VBASE + kernel_image().size;
 
     let sections = [
-        (KERNEL_VBASE, text_end, KERNEL_RX),
-        (text_end, rodata_end, KERNEL_RO),
-        (rodata_end, image_end, KERNEL_RW),
+        (KERNEL_VBASE, text_end, CODE),
+        (text_end, rodata_end, Perms::READ),
+        (rodata_end, image_end, READ_WRITE),
     ];
-    for (start, end, flags) in sections {
-        space.map(start, virt_to_phys(start), end - start, flags, alloc);
+    for (start, end, perms) in sections {
+        space.map_kernel(start, virt_to_phys(start), end - start, perms, alloc);
     }
 }
 
@@ -97,21 +88,16 @@ fn map_direct(space: &mut AddressSpace, boot: &BootInfo, alloc: &mut BootAllocat
     for ram in boot.memory.iter() {
         assert!(
             ram.end() <= PHYSMAP_SIZE,
-            "paging: RAM above {PHYSMAP_SIZE:#x} needs Sv48"
+            "paging: RAM above {PHYSMAP_SIZE:#x} is out of the kernel's reach"
         );
-        space.map(
-            phys_to_virt(ram.start),
-            ram.start,
-            ram.size,
-            KERNEL_RW,
-            alloc,
-        );
+        let at = phys_to_virt(ram.start);
+        space.map_kernel(at, ram.start, ram.size, READ_WRITE, alloc);
     }
 
     for device in boot.kernel_devices.iter() {
         let start = device.start & !(PAGE_SIZE - 1);
         let size = (device.end() - start).next_multiple_of(PAGE_SIZE);
-        space.map(phys_to_virt(start), start, size, KERNEL_RW, alloc);
+        space.map_kernel(device_to_virt(start), start, size, DEVICE, alloc);
     }
 }
 
@@ -151,39 +137,54 @@ impl AddressSpace {
         let user = va + size <= USER_END;
         assert!(user, "map_user: {va:#x} is not a user address");
 
-        self.map(va, pa, size, Flags::user(perms), alloc);
+        let page = |pa, level| Entry::user_page(pa, level, perms);
+        self.map(va, pa, size, page, alloc);
+    }
+
+    /// The same for the kernel.
+    fn map_kernel(
+        &mut self,
+        va: usize,
+        pa: usize,
+        size: usize,
+        perms: Perms,
+        alloc: &mut BootAllocator,
+    ) {
+        let page = |pa, level| Entry::kernel_page(pa, level, perms);
+        self.map(va, pa, size, page, alloc);
     }
 
     /// Map `size` bytes at `va` to physical `pa` with the largest pages that
-    /// fit. All three must be page-aligned. Panics if anything is already
-    /// mapped there.
-    fn map(&mut self, va: usize, pa: usize, size: usize, flags: Flags, alloc: &mut BootAllocator) {
+    /// fit. All three must be page-aligned. `page` makes the entry for one, from its
+    /// physical address and the level of the table it goes in. Panics if anything is
+    /// already mapped there.
+    fn map(
+        &mut self,
+        va: usize,
+        pa: usize,
+        size: usize,
+        page: impl Fn(usize, usize) -> Entry,
+        alloc: &mut BootAllocator,
+    ) {
         let aligned = (va | pa | size) % PAGE_SIZE == 0;
         assert!(aligned, "map: unaligned {va:#x} -> {pa:#x} ({size:#x})");
 
         let mut offset = 0;
         while offset < size {
             let fits = |&level: &usize| {
-                let page = level_size(level);
-                (va + offset) % page == 0 && (pa + offset) % page == 0 && size - offset >= page
+                let bytes = level_size(level);
+                (va + offset) % bytes == 0 && (pa + offset) % bytes == 0 && size - offset >= bytes
             };
             let level = (0..LEVELS).rev().find(fits).unwrap_or(0);
 
-            self.map_page(va + offset, pa + offset, level, flags, alloc);
+            self.map_page(va + offset, level, page(pa + offset, level), alloc);
             offset += level_size(level);
         }
     }
 
-    /// Map one page at `va` to physical `pa`, of the size `level` implies,
-    /// making the tables above it that are missing.
-    fn map_page(
-        &mut self,
-        va: usize,
-        pa: usize,
-        level: usize,
-        flags: Flags,
-        alloc: &mut BootAllocator,
-    ) {
+    /// Map one page at `va` with the entry `leaf`, in a table at `level`, making the
+    /// tables above it that are missing.
+    fn map_page(&mut self, va: usize, level: usize, leaf: Entry, alloc: &mut BootAllocator) {
         // Every table in this tree was made by `alloc_table` for it, so each
         // `table` below is a live page table.
         let mut table = self.root;
@@ -192,11 +193,11 @@ impl AddressSpace {
             // SAFETY: `table` is a table of this tree (above).
             let mut next = unsafe { entry(table, i) };
             if !next.is_valid() {
-                next = Entry::new(alloc_table(alloc), Flags::VALID);
+                next = Entry::table(alloc_table(alloc));
                 // SAFETY: as above.
                 unsafe { set_entry(table, i, next) };
             }
-            assert!(!next.is_leaf(), "map: {va:#x} is inside a larger page");
+            assert!(!next.is_leaf(above), "map: {va:#x} is inside a larger page");
             table = next.pa();
         }
 
@@ -204,7 +205,6 @@ impl AddressSpace {
         // SAFETY: as above.
         let old = unsafe { entry(table, i) };
         assert!(!old.is_valid(), "map: {va:#x} is already mapped");
-        let leaf = Entry::new(pa, flags | Flags::VALID | Flags::ACCESSED | Flags::DIRTY);
         // SAFETY: as above.
         unsafe { set_entry(table, i, leaf) };
     }
@@ -212,18 +212,6 @@ impl AddressSpace {
     /// Physical address of the root table.
     pub fn root(&self) -> usize {
         self.root
-    }
-
-    /// Switch this hart to this address space.
-    ///
-    /// # Safety
-    /// Everything the kernel is about to touch, including its own code,
-    /// stack and the direct map it uses for page tables, must be mapped.
-    unsafe fn activate(&self) {
-        // SAFETY: everything the kernel touches next is mapped in this space
-        // (caller's guarantee). ASID 0 is the kernel's own.
-        unsafe { satp::set(satp::Mode::Sv39, 0, self.root >> 12) };
-        riscv::asm::sfence_vma_all();
     }
 }
 

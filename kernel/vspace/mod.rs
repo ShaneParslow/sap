@@ -2,22 +2,32 @@
 //! identifier (ASID) names, the page-table, frame and ASID-pool
 //! invocations, activating a thread's address space, and what deleting a
 //! frame or page-table capability does to the page tables. All as in seL4 on
-//! RISC-V.
+//! RISC-V, on every machine: they all have the same tables (`crate::paging`).
 //!
 //! Frame and page-table capabilities record their mapping as (ASID, virtual
 //! address), and the kernel finds the root table through the ASID table.
 //! Deleting an address space frees its ASID, so a capability still
 //! recording a mapping in it can't reach page tables that were reused.
 
+#[cfg(feature = "audit")]
+pub mod audit;
+mod caps;
+
+pub use caps::{
+    FRAME_RIGHTS_ALL, PtMapping, VspaceCap, create_object, is_frame_type, object_bits,
+    unmapped_frame,
+};
+
 use sap_abi::args::{asid_pool_assign, frame_get_address, frame_map, page_table_map};
 use sap_abi::{attr, error, label, rights};
 
-use super::caps::{ArchCap, PtMapping};
-use super::paging::{self, MapError, USER_END};
+use crate::arch::paging::{activate as activate_root, flush_asid, flush_page};
+use crate::arch::{USER_END, phys_to_virt};
 use crate::cap::Cap;
 use crate::global::Global;
 use crate::invocation::{Message, Result};
 use crate::mm::Perms;
+use crate::paging::{self, MapError};
 use crate::slots::Slot;
 
 /// ASIDs the kernel can hand out. ASID 0 is the kernel's own.
@@ -56,7 +66,7 @@ pub fn asid_root(asid: u16) -> Option<usize> {
 
 /// The root table and ASID of a live address-space capability.
 fn vspace_of(cap: Cap) -> Option<(usize, u16)> {
-    let Cap::Arch(ArchCap::PageTable { pa, mapping }) = cap else {
+    let Cap::Vspace(VspaceCap::PageTable { pa, mapping }) = cap else {
         return None;
     };
     let PtMapping::Root { asid } = mapping else {
@@ -75,14 +85,14 @@ pub fn is_root(cap: Cap) -> bool {
 pub fn activate(cap: Cap) -> bool {
     match vspace_of(cap) {
         Some((root, asid)) => {
-            paging::activate_root(root, asid);
+            activate_root(root, asid);
             true
         }
         None => false,
     }
 }
 
-/// A frame capability's fields (`ArchCap::Frame`).
+/// A frame capability's fields (`VspaceCap::Frame`).
 #[derive(Clone, Copy)]
 struct FrameCap {
     size_bits: u8,
@@ -95,9 +105,9 @@ struct FrameCap {
 }
 
 impl FrameCap {
-    fn of(cap: ArchCap) -> Option<FrameCap> {
+    fn of(cap: VspaceCap) -> Option<FrameCap> {
         match cap {
-            ArchCap::Frame {
+            VspaceCap::Frame {
                 size_bits,
                 rights,
                 device,
@@ -116,8 +126,8 @@ impl FrameCap {
         }
     }
 
-    fn cap(self) -> ArchCap {
-        ArchCap::Frame {
+    fn cap(self) -> VspaceCap {
+        VspaceCap::Frame {
             size_bits: self.size_bits,
             rights: self.rights,
             device: self.device,
@@ -133,13 +143,12 @@ impl FrameCap {
     }
 }
 
-/// Handle an invocation of the architecture capability `cap`, found in
-/// `slot`.
+/// Handle an invocation of the capability `cap`, found in `slot`.
 ///
 /// # Safety
 /// `slot` must be the live slot holding `cap`. The operations below take
 /// the same promise about the `slot` they are given.
-pub unsafe fn invoke(slot: *mut Slot, cap: ArchCap, m: &mut Message) -> Result {
+pub unsafe fn invoke(slot: *mut Slot, cap: VspaceCap, m: &mut Message) -> Result {
     if let Some(frame) = FrameCap::of(cap) {
         // SAFETY: slot holds the frame's capability (caller's guarantee).
         return unsafe {
@@ -159,13 +168,13 @@ pub unsafe fn invoke(slot: *mut Slot, cap: ArchCap, m: &mut Message) -> Result {
     }
 
     match (cap, m.label()) {
-        (ArchCap::PageTable { pa, mapping }, label::PAGE_TABLE_MAP) => match mapping {
+        (VspaceCap::PageTable { pa, mapping }, label::PAGE_TABLE_MAP) => match mapping {
             // SAFETY: slot holds the table's capability (caller's guarantee).
             PtMapping::Unmapped => unsafe { map_table(slot, pa, m) },
             _ => Err(error::INVALID_CAPABILITY),
         },
 
-        (ArchCap::PageTable { pa, mapping }, label::PAGE_TABLE_UNMAP) => match mapping {
+        (VspaceCap::PageTable { pa, mapping }, label::PAGE_TABLE_UNMAP) => match mapping {
             PtMapping::Mapped { asid, level, va } => {
                 // SAFETY: as above.
                 unsafe { unmap_table(slot, pa, asid, level, va) }
@@ -174,7 +183,7 @@ pub unsafe fn invoke(slot: *mut Slot, cap: ArchCap, m: &mut Message) -> Result {
             _ => Ok(0),
         },
 
-        (ArchCap::AsidPool, label::ASID_POOL_ASSIGN) => assign_from_pool(m),
+        (VspaceCap::AsidPool, label::ASID_POOL_ASSIGN) => assign_from_pool(m),
         _ => Err(error::ILLEGAL_OPERATION),
     }
 }
@@ -204,7 +213,7 @@ unsafe fn map_table(slot: *mut Slot, pa: usize, m: &mut Message) -> Result {
         va: base,
     };
     // SAFETY: slot holds the table's capability (caller's guarantee).
-    unsafe { set_cap(slot, ArchCap::PageTable { pa, mapping }) };
+    unsafe { set_cap(slot, VspaceCap::PageTable { pa, mapping }) };
     Ok(0)
 }
 
@@ -228,7 +237,7 @@ unsafe fn unmap_table(slot: *mut Slot, pa: usize, asid: u16, level: u8, va: usiz
     unsafe { paging::clear_table(pa) };
     let mapping = PtMapping::Unmapped;
     // SAFETY: as above.
-    unsafe { set_cap(slot, ArchCap::PageTable { pa, mapping }) };
+    unsafe { set_cap(slot, VspaceCap::PageTable { pa, mapping }) };
     Ok(0)
 }
 
@@ -258,7 +267,7 @@ unsafe fn map_frame(slot: *mut Slot, frame: FrameCap, m: &mut Message) -> Result
     }
     let granted = wanted & frame.rights as usize;
     if granted & rights::READ == 0 {
-        // RISC-V has no write-only pages, and an inaccessible page isn't a
+        // No machine has write-only pages, and an inaccessible page isn't a
         // mapping.
         return Err(error::INVALID_ARGUMENT);
     }
@@ -269,9 +278,7 @@ unsafe fn map_frame(slot: *mut Slot, frame: FrameCap, m: &mut Message) -> Result
     // Registers can't hold capabilities, whatever the mapper asks.
     let capabilities = attributes & attr::CAPABILITIES != 0 && !frame.device;
     perms.set(Perms::CAPABILITIES, capabilities);
-    // TODO: map device memory strongly ordered and uncached where the page
-    // table says so (Svpbmt, or the T-Head bits on the D1); QEMU and most
-    // boards fix it by address. Before a driver on the D1.
+    perms.set(Perms::DEVICE, frame.device);
     // SAFETY: `vspace_of` gives a live address space's root.
     let mapped = unsafe { paging::map_user_page(root, va, frame.pa, frame.level(), perms) };
     mapped.map_err(|e| match e {
@@ -279,7 +286,7 @@ unsafe fn map_frame(slot: *mut Slot, frame: FrameCap, m: &mut Message) -> Result
         MapError::Occupied => error::DELETE_FIRST,
     })?;
 
-    paging::flush_page(asid, va);
+    flush_page(asid, va);
     // SAFETY: slot holds the frame's capability (caller's guarantee).
     unsafe { set_cap(slot, FrameCap { asid, va, ..frame }.cap()) };
     Ok(0)
@@ -306,7 +313,7 @@ unsafe fn unmap_frame(slot: *mut Slot, frame: FrameCap) {
 /// root of a new address space, with a free ASID.
 fn assign_from_pool(m: &mut Message) -> Result {
     let (target, cap) = m.extra_cap(asid_pool_assign::PAGE_TABLE_CAP)?;
-    let Cap::Arch(ArchCap::PageTable { pa, mapping }) = cap else {
+    let Cap::Vspace(VspaceCap::PageTable { pa, mapping }) = cap else {
         return Err(error::INVALID_CAPABILITY);
     };
     if mapping != PtMapping::Unmapped {
@@ -318,12 +325,12 @@ fn assign_from_pool(m: &mut Message) -> Result {
     // SAFETY: an unmapped table's capability is its only one, and its table
     // is in no tree.
     unsafe { paging::make_root(pa) };
-    paging::flush_asid(asid);
+    flush_asid(asid);
     assign_asid(asid, pa);
 
     let mapping = PtMapping::Root { asid };
     // SAFETY: `extra_cap` returns the live slot holding the capability.
-    unsafe { set_cap(target, ArchCap::PageTable { pa, mapping }) };
+    unsafe { set_cap(target, VspaceCap::PageTable { pa, mapping }) };
     Ok(0)
 }
 
@@ -332,26 +339,26 @@ fn assign_from_pool(m: &mut Message) -> Result {
 ///
 /// # Safety
 /// `slot` must be a live slot holding a capability to the same object.
-unsafe fn set_cap(slot: *mut Slot, cap: ArchCap) {
+unsafe fn set_cap(slot: *mut Slot, cap: VspaceCap) {
     // SAFETY: slot is live (caller's guarantee); only the capability's own
     // state changes, not its place in the derivation tree.
-    unsafe { (*slot).cap = Cap::Arch(cap) };
+    unsafe { (*slot).cap = Cap::Vspace(cap) };
 }
 
-/// What deleting an architecture capability does. A frame capability that
+/// What deleting such a capability does to the page tables. A frame capability that
 /// maps its frame unmaps it, whether or not it was the last capability to
 /// the frame (each capability is its own mapping). Deleting the last
 /// capability to a page table unmaps it, or frees the ASID of a root.
-pub fn finalise(cap: ArchCap, last: bool) {
+pub fn finalise(cap: VspaceCap, last: bool) {
     match cap {
-        ArchCap::Frame { .. } => {
+        VspaceCap::Frame { .. } => {
             let frame = FrameCap::of(cap).expect("a frame capability");
             if frame.asid != 0 {
                 unmap(frame.asid, frame.va, frame.level(), frame.pa);
             }
         }
 
-        ArchCap::PageTable { pa, mapping } if last => match mapping {
+        VspaceCap::PageTable { pa, mapping } if last => match mapping {
             PtMapping::Mapped { asid, va, level } => {
                 // A table at `level` is pointed to by an entry one level up.
                 unmap(asid, va, level as usize + 1, pa);
@@ -360,7 +367,7 @@ pub fn finalise(cap: ArchCap, last: bool) {
             PtMapping::Root { asid } if asid_root(asid) == Some(pa) => {
                 set_table_entry(asid as usize, 0);
                 // The space may be active; its mappings must not survive.
-                paging::flush_asid(asid);
+                flush_asid(asid);
             }
 
             _ => {}
@@ -384,99 +391,33 @@ fn unmap(asid: u16, va: usize, level: usize, pa: usize) {
 
     // A table entry covers more than one page; flush the whole space.
     if level == 0 {
-        paging::flush_page(asid, va);
+        flush_page(asid, va);
     } else {
-        paging::flush_asid(asid);
+        flush_asid(asid);
     }
 }
 
-#[cfg(feature = "audit")]
-pub mod audit {
-    //! The audit's checks of address spaces (`crate::audit`).
+/// The kernel address of a thread's IPC buffer at user address `va` in the
+/// frame `frame` names. The kernel reads and writes messages there on the
+/// thread's behalf, so the capability must allow both, and be to RAM, as the
+/// kernel can't reach other frames; and the whole buffer, aligned, must be
+/// inside the frame. Returns an error code (`sap_abi::error`) otherwise.
+pub fn ipc_buffer_address(frame: Cap, va: usize) -> core::result::Result<usize, usize> {
+    const SIZE: usize = core::mem::size_of::<sap_abi::message::IpcBuffer>();
+    let Cap::Vspace(VspaceCap::Frame {
+        pa,
+        size_bits,
+        rights: FRAME_RIGHTS_ALL,
+        device: false,
+        ..
+    }) = frame
+    else {
+        return Err(error::INVALID_CAPABILITY);
+    };
 
-    use sap_abi::object;
-
-    use super::super::paging::{self, UserMapping};
-    use super::{ArchCap, MAX_ASIDS, asid_root};
-    use crate::audit::ledger::{Identity, Ledger};
-    use crate::cap::Cap;
-
-    /// Whether `cap` is a frame capability whose recorded mapping is in
-    /// place: the entry where it says it maps its frame points at the frame.
-    pub fn mapping_in_place(cap: &Cap) -> bool {
-        let Cap::Arch(ArchCap::Frame {
-            size_bits,
-            asid,
-            pa,
-            va,
-            ..
-        }) = *cap
-        else {
-            return false;
-        };
-        let Some(root) = (asid != 0).then(|| asid_root(asid)).flatten() else {
-            return false;
-        };
-
-        let level = (size_bits as usize - 12) / 9;
-        // SAFETY: the ASID table names live roots.
-        unsafe { paging::points_at(root, va, level, pa) }
+    let offset = va & ((1 << size_bits) - 1);
+    if va % SIZE != 0 || offset + SIZE > 1 << size_bits {
+        return Err(error::ALIGNMENT_ERROR);
     }
-
-    /// Check every address space the ASID table names: its root and every
-    /// page table in it a live page table, and every page a live frame of
-    /// the page's size. Counts each table's and frame's references.
-    pub fn address_spaces(ledger: &mut Ledger) {
-        for asid in 1..MAX_ASIDS {
-            let Some(root) = asid_root(asid as u16) else {
-                continue;
-            };
-
-            let identity = Identity {
-                pa: root,
-                bits: 12,
-                object_type: object::PAGE_TABLE,
-            };
-            reference(ledger, identity, asid, 0);
-
-            // SAFETY: `root` was just found live in the ledger (`reference`
-            // panics otherwise), and the ASID table names only roots; the
-            // closure only counts.
-            unsafe {
-                paging::walk_user(root, |mapping| match mapping {
-                    UserMapping::Table { pa, va, .. } => {
-                        let identity = Identity {
-                            pa,
-                            bits: 12,
-                            object_type: object::PAGE_TABLE,
-                        };
-                        reference(ledger, identity, asid, va);
-                    }
-
-                    UserMapping::Page {
-                        pa, va, size_bits, ..
-                    } => {
-                        let object_type = match size_bits {
-                            12 => object::FRAME_4K,
-                            21 => object::FRAME_2M,
-                            _ => object::FRAME_1G,
-                        };
-                        let identity = Identity {
-                            pa,
-                            bits: size_bits,
-                            object_type,
-                        };
-                        reference(ledger, identity, asid, va);
-                    }
-                })
-            };
-        }
-    }
-
-    fn reference(ledger: &mut Ledger, identity: Identity, asid: usize, va: usize) {
-        let Some(index) = ledger.live(identity) else {
-            panic!("audit: ASID {asid} maps {identity:?} at {va:#x}, which isn't live");
-        };
-        ledger.entries()[index].refs += 1;
-    }
+    Ok(phys_to_virt(pa + offset))
 }

@@ -20,10 +20,10 @@
 
 use sap_abi::message::IpcBuffer;
 
-use crate::arch::{self, UserContext};
+use crate::arch::UserContext;
 use crate::cap::Cap;
 use crate::slots::Slot;
-use crate::{endpoint, notification, sched};
+use crate::{endpoint, notification, sched, vspace};
 
 /// log2 of a TCB's size in memory, as in seL4 on RISC-V.
 pub const TCB_BITS: usize = 10;
@@ -148,7 +148,7 @@ pub unsafe fn ipc_buffer_ptr(tcb: *const Tcb) -> Option<*mut IpcBuffer> {
     // The frame capability in the TCB keeps the frame from being reused
     // while the thread exists, and `ipc_buffer_address` checks that a whole
     // IpcBuffer fits inside it.
-    let address = arch::ipc_buffer_address(frame, va).ok()?;
+    let address = vspace::ipc_buffer_address(frame, va).ok()?;
     Some(address as *mut IpcBuffer)
 }
 
@@ -248,9 +248,9 @@ pub(crate) mod audit {
     use super::{
         CSPACE_ROOT_SLOT, FAULT_SLOT, IPC_BUFFER_SLOT, Tcb, ThreadState, VSPACE_ROOT_SLOT,
     };
-    use crate::arch::ArchCap;
     use crate::audit::ledger::{Entry, Identity, Ledger};
     use crate::cap::Cap;
+    use crate::vspace::VspaceCap;
 
     /// Check `tcb`, whose ledger entry is `entry`, after the ready queues
     /// and wait queues have counted it: in a ready queue exactly when
@@ -401,14 +401,14 @@ pub(crate) mod audit {
                 VSPACE_ROOT_SLOT,
                 matches!(
                     slot_cap(VSPACE_ROOT_SLOT),
-                    Cap::Null | Cap::Arch(ArchCap::PageTable { .. })
+                    Cap::Null | Cap::Vspace(VspaceCap::PageTable { .. })
                 ),
             ),
             (
                 IPC_BUFFER_SLOT,
                 matches!(
                     slot_cap(IPC_BUFFER_SLOT),
-                    Cap::Null | Cap::Arch(ArchCap::Frame { .. })
+                    Cap::Null | Cap::Vspace(VspaceCap::Frame { .. })
                 ),
             ),
             (

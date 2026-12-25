@@ -14,8 +14,7 @@
 //! - `tcb`: configure and control threads.
 //! - `interrupt`: receive interrupts from devices.
 //! - `timer`: be signalled at a set time.
-//! - Architecture objects (page tables, frames, ASID pools) are in
-//!   `crate::arch`.
+//! - Page tables, frames and ASID pools are in `crate::vspace`.
 //!
 //! Operations follow seL4's invocations of the same name.
 
@@ -234,8 +233,8 @@ unsafe fn invoke(slot: *mut Slot, cap: Cap, message: &mut Message) -> Result {
         Cap::InterruptHandler { line } => interrupt::handler(line, message),
         // SAFETY: a timer capability names a live timer.
         Cap::Timer { ptr } => unsafe { timer::invoke(ptr as *mut _, message) },
-        // SAFETY: as above, for this architecture capability.
-        Cap::Arch(a) => unsafe { crate::arch::invoke(slot, a, message) },
+        // SAFETY: as above, for the capability to a page table, a frame or an ASID pool.
+        Cap::Vspace(a) => unsafe { crate::vspace::invoke(slot, a, message) },
         _ => Err(error::ILLEGAL_OPERATION),
     }
 }
