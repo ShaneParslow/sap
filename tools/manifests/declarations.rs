@@ -155,6 +155,7 @@ fn manifest(
             }
             "exports" => write_exports(schemas, display, *value, manifest.reborrow()),
             "takesChannels" => manifest.set_takes_channels(true),
+            "finishes" => manifest.set_finishes(true),
             "program" => {}
             _ => panic!("{display}: ${name} isn't for a program"),
         }

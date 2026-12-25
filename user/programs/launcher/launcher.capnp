@@ -18,6 +18,7 @@ using Store = import "/system/store.capnp";
 # Its bootstrap message. A capability is the index of one of its imports.
 struct LauncherBootstrap $Component.program("launcher")
     $Component.exports([(name = "launcher", interface = "system/launcher.capnp:Launcher")])
+    $Component.finishes
     $Component.defaultLimits((memory = (reservation = 25165824, limit = 25165824),
                               priority = 255, maxPriority = 255))
     $Native.parameters(()) {

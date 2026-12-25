@@ -19,7 +19,7 @@ use crate::Env;
 use crate::channels::{microseconds, time, wait_until_used, with_channel};
 use crate::components::store_capnp::store_bootstrap;
 use crate::disk::{Manager, fill, is_filled};
-use crate::processes::{Component, Ended, To, start, stop, wait};
+use crate::processes::{Component, Ended, To, finish, start, stop, wait, yield_for};
 
 /// The limits of the store, and of an account in it.
 const TOP_LIMIT: u64 = 4 << 20;
@@ -66,6 +66,7 @@ impl Store {
             routes: &[To::Serve, To::Client("log", "log"), To::Passed(0)],
             exports: &["lasting", "temporary"],
             takes_channels: true,
+            finishes: true,
             reservation: memory,
             stack_pages: 16,
             ..Component::new("saved-store", &info.store_hash, &bootstrap)
@@ -83,6 +84,12 @@ impl Store {
     fn stop(self) {
         stop(self.handle);
         self.forget(Ended::Stopped);
+    }
+
+    /// Have it end in good order.
+    fn finish(self) {
+        finish(self.handle);
+        self.forget(Ended::Exited(0));
     }
 
     /// Check that it ended by itself, for want of a disk it may use.
@@ -311,16 +318,8 @@ fn stop_while_saving(store: Store, after: u64) {
     });
 }
 
-/// Let others run for `ticks` of the time counter.
-fn yield_for(ticks: u64) {
-    let start = sys::time();
-    while sys::time() - start < ticks {
-        sys::yield_now();
-    }
-}
-
 /// Nobody asks it to, and no more calls come, but a store saves what changed within
-/// about a second.
+/// about a second, and at once when it is asked to finish.
 fn check_by_itself(info: &Env, client: &Client, manager: &Manager) {
     let store = Store::start(info, manager, false);
     let root = client.root(store.top).expect("root");
@@ -331,6 +330,12 @@ fn check_by_itself(info: &Env, client: &Client, manager: &Manager) {
     let store = Store::start(info, manager, false);
     let found = client.read(&client.root(store.top).expect("root"));
     assert_eq!(found.expect("read").hash, hash, "saved by itself");
+    let hash = client.set(&client.root(store.top).expect("root"), 22, &[]);
+    store.finish();
+
+    let store = Store::start(info, manager, false);
+    let found = client.read(&client.root(store.top).expect("root"));
+    assert_eq!(found.expect("read").hash, hash, "saved when it finished");
     store.stop();
 }
 

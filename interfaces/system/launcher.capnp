@@ -34,16 +34,22 @@ interface Launcher {
 
   # Start the entry's program unless it runs already, and have it run until it ends by
   # itself or is stopped: if the launcher ends before that, as when the machine is
-  # turned off, the next one with its state starts the program again.
+  # turned off, the next one with its state starts the program again. A launcher that is
+  # asked to finish (`Component.finishes`) has its programs finish first.
   start @4 (name :Text) -> ();
 
-  # Stop the entry's program: once this is answered, it doesn't run. Does nothing if it
-  # didn't.
+  # Stop the entry's program, whatever it does: once this is answered, it doesn't run.
+  # Does nothing if it didn't.
   stop @5 (name :Text) -> ();
 
   # The entries, the last one added first: those before the one named `after`, or from
   # the last on if that is empty. As many as fit an answer; `isAll` if there are no more.
   list @6 (after :Text) -> (entries :List(EntryStatus), isAll :Bool);
+
+  # Have the entry's program end in good order (`Instance.finish` in `supervisor.capnp`):
+  # once this is answered, it doesn't run. That may take as long as the program wants;
+  # `stop` ends it meanwhile. Does nothing if it didn't run.
+  finish @7 (name :Text) -> ();
 }
 
 struct EntryStatus {

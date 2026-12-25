@@ -26,7 +26,7 @@ use sap_rt::{account, println, slots};
 use crate::Env;
 use crate::components::launcher_capnp::launcher_bootstrap;
 use crate::components::tally_capnp::tally_bootstrap;
-use crate::processes::{Component, Ended, To, start, stop, wait};
+use crate::processes::{Component, Ended, To, finish, start, stop, wait};
 use crate::store::{Client, is_refused};
 
 /// What the launcher's state may take, and each entry's.
@@ -78,6 +78,7 @@ impl Launcher {
             exports: &["launcher"],
             // For a few programs at once.
             reservation: 16 << 20,
+            finishes: true,
             stack_pages: 16,
             max_priority: 255,
             ..Component::new("launcher", &info.launcher_hash, segments[0])
@@ -91,6 +92,13 @@ impl Launcher {
     fn stop(self) {
         stop(self.handle);
         assert_eq!(wait(self.handle), Ok(Ended::Stopped));
+        slots::free_range(self.handle, 2);
+    }
+
+    /// Have it end in good order.
+    fn finish(self) {
+        finish(self.handle);
+        assert_eq!(wait(self.handle), Ok(Ended::Exited(0)));
         slots::free_range(self.handle, 2);
     }
 
@@ -147,6 +155,21 @@ impl Launcher {
         let mut client = self.client();
         let stopped = client.stop(&mut words, |mut params, _| params.set_name(name));
         stopped.map(drop)
+    }
+
+    fn finish_entry(&self, name: &str) -> Result<(), Error> {
+        let mut words = WORDS;
+        let mut client = self.client();
+        let finished = client.finish(&mut words, |mut params, _| params.set_name(name));
+        finished.map(drop)
+    }
+
+    /// Wait until the program of the entry `name`, which was started and stays, has kept
+    /// something.
+    fn wait_until_kept(&self, name: &str, before: u64) {
+        while self.used(name).expect("usage") <= before {
+            sap_rt::sys::yield_now();
+        }
     }
 
     /// The names of all entries, the last one added first, and which of them run.
@@ -386,7 +409,36 @@ fn check_several(
     let launcher = Launcher::start(info, accounts.0, accounts.1);
     assert_eq!(launcher.list(), listed(&["fourth"]));
     launcher.stop_entry("fourth").expect("stop it");
-    for name in ["third", "fourth"] {
+
+    // One that is asked to finish ends by itself, with its count, not in the middle of
+    // something, as one that is stopped.
+    let added = launcher.add_with("fifth", "tally", STORAGE, TEMPORARY, settings);
+    added.expect("add one that stays");
+    let nothing = launcher.used("fifth").expect("usage");
+    launcher.start_entry("fifth").expect("start it");
+    launcher.wait_until_kept("fifth", nothing);
+    other.run(&launcher, "fifth");
+    launcher.finish_entry("fifth").expect("have it finish");
+    launcher.finish_entry("fifth").expect("it doesn't run");
+    assert!(launcher.finish_entry("nobody").is_err(), "no such entry");
+    assert_eq!(other.end(), Ok(Ended::Exited(1)));
+
+    // So does the launcher, after its programs, which run again with the next one.
+    launcher.remove("fifth").expect("remove it");
+    let added = launcher.add_with("fifth", "tally", STORAGE, TEMPORARY, settings);
+    added.expect("add it again");
+    launcher.start_entry("fifth").expect("start it");
+    launcher.wait_until_kept("fifth", nothing);
+    launcher.finish();
+    let launcher = Launcher::start(info, accounts.0, accounts.1);
+    let running: Vec<String> = launcher
+        .list()
+        .into_iter()
+        .filter_map(|(name, is_running)| is_running.then_some(name))
+        .collect();
+    assert_eq!(running, ["fifth"], "what runs with the next launcher");
+    launcher.stop_entry("fifth").expect("stop it");
+    for name in ["third", "fourth", "fifth"] {
         launcher.remove(name).expect("remove it");
     }
     launcher

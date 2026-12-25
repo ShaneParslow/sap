@@ -9,7 +9,8 @@
 //! - `exit` and `crash`: exit with a code, or fault, for checking how a
 //!   process manager hears of either;
 //! - `restartable`: serve an export until asked to fault, for checking that
-//!   its supervisor restarts it.
+//!   its supervisor restarts it;
+//! - `callWhenAsked` and `crashWhenAsked`: end, or fault, once asked to finish.
 //!
 //! It has a heap only to serve clients that open channels: Cap'n Proto messages are built
 //! in a fixed buffer.
@@ -121,6 +122,8 @@ fn read<'a>(
         | Mode::AskOthers(())
         | Mode::OpenAndExit(())
         | Mode::OpenAndStay(())
+        | Mode::CallWhenAsked(())
+        | Mode::CrashWhenAsked(())
         | Mode::StartAndExit(_)
         | Mode::StartAndFail(_) => Peer {
             endpoint: import(bootstrap.get_endpoint())?,
@@ -185,6 +188,16 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
         Mode::Exit(code) => sap_rt::exit(code as usize),
         Mode::Crash(()) => crash(),
         Mode::Restartable(()) => restartable(peer),
+        Mode::CallWhenAsked(()) => {
+            wait_to_finish(peer);
+            let answer = endpoint::call(peer.endpoint, restartable::COUNT, &[], &[], &mut [0; 4]);
+            let is_answered = answer.is_ok_and(|answer| answer.info.label() == 0);
+            sap_rt::exit(if is_answered { 5 } else { 1 })
+        }
+        Mode::CrashWhenAsked(()) => {
+            wait_to_finish(peer);
+            crash();
+        }
         Mode::TellExports(()) => tell_exports(peer),
         Mode::AskOthers(()) => {
             let remote = startup::import(startup, bootstrap.get_remote());
@@ -199,6 +212,12 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
 fn crash() {
     // SAFETY: deliberately reads an address nothing is mapped at.
     let _ = unsafe { core::ptr::read_volatile(mapped::<usize>(0x1000)) };
+}
+
+/// Wait until the peer is asked to finish.
+fn wait_to_finish(peer: Peer) {
+    sap_rt::parent::notification(peer.free).expect("peer: its notification");
+    sap_rt::parent::wait_to_finish(peer.free).expect("peer: wait");
 }
 
 /// Start the component that `description` has, a message, and exit: once it has ended,

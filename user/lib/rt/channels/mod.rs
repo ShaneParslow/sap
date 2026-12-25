@@ -276,7 +276,7 @@ fn map_rings(first: usize, base: usize, landing: usize) -> Result<End, sys::Erro
 /// Call the parent about channels, with `label`, `words` and `gives`: the words
 /// of its answer, and how many capabilities came with it, of at most `count`
 /// into the slots from `first`.
-fn call(
+pub(crate) fn call(
     label: usize,
     words: &[u64],
     gives: &[Give],

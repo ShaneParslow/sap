@@ -372,13 +372,13 @@ impl Supervisor {
         } = called;
         // Of the server's channels, those it may still hear about; and what else
         // signals mean.
-        let used = self
-            .channels
-            .iter()
-            .fold(signal::DOORBELL | signal::OWN, |used, channel| {
+        let used = self.channels.iter().fold(
+            signal::DOORBELL | signal::OWN | signal::FINISH,
+            |used, channel| {
                 let is_its = channel.server == server && channel.server_open;
                 used | if is_its { channel.hang_up } else { 0 }
-            });
+            },
+        );
         // None if the server's notification has no bit left.
         let hang_up = 1u64.checked_shl(used.trailing_ones())?;
 

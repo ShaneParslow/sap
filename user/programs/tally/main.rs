@@ -31,7 +31,7 @@ use sap_process::process_slot;
 use sap_rpc::{Error, Give, Object, Window};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::slots::slot;
-use sap_rt::{print, println, startup, tcb};
+use sap_rt::{parent, print, println, startup};
 
 /// The ids of the types of its values. They only tell whoever looks what a ref
 /// has.
@@ -100,7 +100,9 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
         Ok(runs) => {
             println!("run {runs}");
             if bootstrap.get_stays() {
-                stay();
+                let own = first + 4;
+                parent::notification(own).expect("tally: its notification");
+                parent::wait_to_finish(own).expect("tally: wait");
             }
             sap_rt::exit(if is_quiet { 0 } else { runs as usize })
         }
@@ -108,13 +110,6 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
             println!("can't count this run: {error:?}");
             sap_rt::exit(if is_quiet { 1 } else { 0 })
         }
-    }
-}
-
-/// Do nothing until it is stopped.
-fn stay() -> ! {
-    loop {
-        let _ = tcb::suspend(process_slot::TCB);
     }
 }
 

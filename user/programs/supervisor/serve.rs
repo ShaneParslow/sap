@@ -67,7 +67,7 @@ impl Serve for Service {
                 handle.serve(request, answer)
             }
 
-            COMPOSED_BADGE if composed.is_some_and(|c| c.ended.is_none()) => {
+            COMPOSED_BADGE if composed.is_some_and(|c| c.ended.is_none() && !c.is_finishing) => {
                 let scope = Scope::Composed(index);
                 rpc::compositions::serve(&mut Adds { supervisor, scope }, request, answer)
             }

@@ -51,6 +51,8 @@ pub enum Mode {
     OpenAndExit,
     OpenAndStay,
     TellExports,
+    CallWhenAsked,
+    CrashWhenAsked,
 }
 
 /// A peer's bootstrap message and its length, built in a buffer of its
@@ -83,6 +85,8 @@ pub fn peer_bootstrap(mode: Mode, data_pages: usize) -> ([u8; 256], usize) {
         Mode::OpenAndExit => m.set_open_and_exit(()),
         Mode::OpenAndStay => m.set_open_and_stay(()),
         Mode::TellExports => m.set_tell_exports(()),
+        Mode::CallWhenAsked => m.set_call_when_asked(()),
+        Mode::CrashWhenAsked => m.set_crash_when_asked(()),
     }
     let mut channel = bootstrap.init_channel();
     channel.set_data_pages(data_pages as u32);
@@ -342,6 +346,8 @@ pub struct Component<'a> {
     pub exports: &'a [&'a str],
     /// Whether its clients may open channels to it.
     pub takes_channels: bool,
+    /// Whether it ends by itself when it is asked to.
+    pub finishes: bool,
     pub on_end: OnEnd,
     pub reservation: u64,
     pub limit: u64,
@@ -363,6 +369,7 @@ impl<'a> Component<'a> {
             routes: &[],
             exports: &[],
             takes_channels: false,
+            finishes: false,
             on_end: OnEnd::Forget,
             reservation: 2 << 20,
             limit: 2 << 20,
@@ -392,6 +399,7 @@ pub fn fill(mut c: component::Builder, component: &Component) {
     limits.set_priority(255);
     limits.set_max_priority(component.max_priority);
     c.set_format(component.format);
+    c.set_finishes(component.finishes);
     let parameters = c.reborrow().init_parameters();
     if component.parameters > 0 {
         parameters.initn_as::<capnp::data::Builder>(component.parameters);
@@ -576,6 +584,21 @@ pub fn stop(handle: usize) {
     stopped.expect("stop");
 }
 
+pub fn finish(handle: usize) {
+    let mut words = WORDS;
+    let mut instance = instance::Client(Object::new(handle));
+    let finished = instance.finish(&mut words, |_, _| ());
+    finished.expect("finish");
+}
+
+/// Let others run for `ticks` of the time counter.
+pub fn yield_for(ticks: u64) {
+    let start = sys::time();
+    while sys::time() - start < ticks {
+        sys::yield_now();
+    }
+}
+
 /// `Supervisor.compose`, which check's account pays for, with `passed` (copied):
 /// the capability to add to the composition and its handle.
 pub fn compose(info: &Env, passed: &[usize]) -> Result<(usize, usize), Exception> {
@@ -745,6 +768,138 @@ pub fn check_compose(info: &Env) {
         "compositions made at runtime route their members to each other and to the caller's \
          imports, end with the member that ends them, and give the memory back"
     );
+}
+
+/// Compositions that end in good order (`Instance.finish`): each member is asked, or
+/// stopped if it can't be, and only once those that use its exports have ended.
+pub fn check_finish(info: &Env) {
+    let used = || account::usage(info.account).expect("check's account").used;
+    let before = used();
+    let (serves, serves_len) = peer_bootstrap(Mode::Restartable, 0);
+    let (calls, calls_len) = peer_bootstrap(Mode::CallWhenAsked, 0);
+    let (crashes, crashes_len) = peer_bootstrap(Mode::CrashWhenAsked, 0);
+    let peer = |name, bootstrap| Component::new(name, &info.peer_hash, bootstrap);
+    let server = Component {
+        routes: &[To::Serve],
+        exports: &["service"],
+        on_end: OnEnd::Restart,
+        ..peer("server", &serves[..serves_len])
+    };
+    let to_server = To::Client("server", "service");
+    let client = Component {
+        routes: &[to_server],
+        finishes: true,
+        on_end: OnEnd::EndComposition,
+        ..peer("client", &calls[..calls_len])
+    };
+
+    // Its calls once it is asked still reach the server, whichever was added first and
+    // however far they have come in starting. How it ended is how the composition did.
+    let mut finished = 0;
+    for turn in 0..16 {
+        let (cap, handle) = compose(info, &[]).expect("compose");
+        let members = if turn % 2 == 0 {
+            [&server, &client]
+        } else {
+            [&client, &server]
+        };
+        for member in members {
+            assert_eq!(add(cap, member), Ok(()), "a member");
+        }
+        assert_eq!(enact(cap), Ok(()), "enact");
+        for _ in 0..turn * 4 {
+            sys::yield_now();
+        }
+        finish(handle);
+        let late = slot(cap).identify();
+        assert!(late.is_err(), "it takes no more members");
+        finish(handle);
+        match wait(handle) {
+            Ok(Ended::Exited(5)) => finished += 1,
+            // It hadn't started yet.
+            Ok(Ended::Stopped) => (),
+            other => panic!("a client that calls its server at the end: {other:?}"),
+        }
+    }
+    assert!(finished > 0, "none ran when it was asked");
+
+    // Two that need each other: the first one still has the second.
+    let one = Component {
+        routes: &[To::Client("two", "service"), To::Serve],
+        exports: &["service"],
+        name: "one",
+        ..client
+    };
+    let two = Component {
+        routes: &[To::Serve, To::Client("one", "service")],
+        name: "two",
+        ..server
+    };
+    assert_eq!(finish_running(info, &[one, two]), Ended::Exited(5));
+
+    // One that faults when it is asked isn't started again.
+    let faulty = Component {
+        finishes: true,
+        on_end: OnEnd::Restart,
+        exports: &["service"],
+        routes: &[To::Serve],
+        ..peer("faulty", &crashes[..crashes_len])
+    };
+    let ended = finish_running(info, &[faulty]);
+    assert!(matches!(ended, Ended::Faulted(_)), "{ended:?}");
+
+    // Calls on a server that ended for good before its client fail.
+    let (exits, exits_len) = peer_bootstrap(Mode::Exit(0), 0);
+    let gone = Component {
+        bootstrap: &exits[..exits_len],
+        on_end: OnEnd::Forget,
+        ..server
+    };
+    assert_eq!(finish_running(info, &[gone, client]), Ended::Exited(1));
+
+    // One that never listens is for whoever waits to stop.
+    let deaf = Component {
+        finishes: true,
+        name: "deaf",
+        ..server
+    };
+    let (handle, export) = start(info, &deaf, &[]).expect("start");
+    assert_eq!(count(export), Ok(1), "it runs");
+    finish(handle);
+    assert_eq!(count(export), Ok(2), "it still does");
+    stop(handle);
+    assert_eq!(wait(handle), Ok(Ended::Stopped));
+
+    // Without any member that was started.
+    let (cap, handle) = compose(info, &[]).expect("compose");
+    assert_eq!(add(cap, &server), Ok(()), "a server");
+    finish(handle);
+    assert_eq!(wait(handle), Ok(Ended::Stopped), "nothing was started");
+    assert_eq!(used(), before, "the memory comes back");
+    println!(
+        "compositions end in good order: clients before their servers, each asked to finish \
+         if it can ({finished} of 16 ran by then)"
+    );
+}
+
+/// How a composition of `members` ends in good order if its first member to end is running
+/// when it is asked. It is only stopped if it isn't yet: then, once more, after longer.
+fn finish_running(info: &Env, members: &[Component]) -> Ended {
+    let mut wait_for = info.timer_hz / 50;
+    loop {
+        let (cap, handle) = compose(info, &[]).expect("compose");
+        for member in members {
+            assert_eq!(add(cap, member), Ok(()), "a member");
+        }
+        assert_eq!(enact(cap), Ok(()), "enact");
+        yield_for(wait_for);
+        finish(handle);
+        let ended = wait(handle).expect("wait");
+        if ended != Ended::Stopped || wait_for > 4 * info.timer_hz {
+            return ended;
+        }
+        wait_for *= 2;
+    }
 }
 
 /// Starting a component leaves nothing behind, in the supervisor's own memory

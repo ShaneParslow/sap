@@ -119,13 +119,22 @@ impl Acceptor {
     /// A timer that the thread hears of while it waits for calls
     /// (`sap_rpc::Serve`).
     pub fn timer(&mut self) -> Result<Timer, Error> {
-        let notification = OwnedSlot::empty().ok_or(Error::NoSlot)?;
-        let (_, caps) = call(parent::NOTIFICATION, &[], &[], notification.number(), 1)?;
-        if caps != 1 {
-            return Err(Error::Refused);
-        }
-        self.bind(notification.number())?;
+        let notification = self.bind_own()?;
         Timer::new(notification.number(), signal::OWN).map_err(Error::Timer)
+    }
+
+    /// Have the thread hear from the program's parent while it waits for calls, also
+    /// before there is a channel (`sap_rpc::Serve::finish`).
+    pub fn hear_parent(&mut self) -> Result<(), Error> {
+        self.bind_own().map(drop)
+    }
+
+    /// Bind the program's notification to the thread: a capability to it.
+    fn bind_own(&mut self) -> Result<OwnedSlot, Error> {
+        let notification = OwnedSlot::empty().ok_or(Error::NoSlot)?;
+        crate::parent::notification(notification.number())?;
+        self.bind(notification.number())?;
+        Ok(notification)
     }
 }
 

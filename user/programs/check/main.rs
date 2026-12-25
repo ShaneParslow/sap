@@ -79,7 +79,9 @@ use cheri::check_cheri;
 use components::check_capnp::{Part, check_bootstrap};
 use disk::check_disk;
 use launcher::check_launcher;
-use processes::{check_compose, check_instances, check_log, check_process, check_restart};
+use processes::{
+    check_compose, check_finish, check_instances, check_log, check_process, check_restart,
+};
 use resolver::check_arguments;
 use rt::check_heap;
 use sap_process::{Startup, process_slot, startup_flags};
@@ -284,6 +286,7 @@ fn check_runtime(info: &Env) {
     check_many_clients(info);
     check_supervisor_channel(info);
     check_compose(info);
+    check_finish(info);
     check_log(info);
     check_restart(info);
     check_arguments(info);

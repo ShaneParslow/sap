@@ -211,17 +211,34 @@ impl Supervisor {
         }
     }
 
-    /// Answer instance `index`'s `parent::NOTIFICATION`: the one its exports'
-    /// channels signal, if it has any exports.
+    /// Whether `component` has a capability to an export of `server`.
+    pub fn is_client_of(&self, component: &str, server: &str) -> bool {
+        self.clients.iter().any(|client| {
+            let its_server = self.servers[client.server].as_ref();
+            client.component == component && its_server.is_some_and(|s| s.component == server)
+        })
+    }
+
+    /// The notification of instance `index`: the one its exports' channels signal, or, if
+    /// it has no exports, one that is made the first time.
+    pub fn notification_of(&mut self, index: usize) -> Result<usize, StartError> {
+        let name = self.instance(index).name.clone();
+        match self.server(&name) {
+            Some(server) => Ok(server.notification),
+            None => self.overhead(&name)?.notification(),
+        }
+    }
+
+    /// Answer instance `index`'s `parent::NOTIFICATION`.
     pub fn give_notification(&mut self, index: usize) -> Reply {
         let refused = Reply::label(parent::NO_NOTIFICATION);
-        let Some(own) = self.server(&self.instance(index).name) else {
+        let Ok(own) = self.notification_of(index) else {
             return refused;
         };
 
         let copy = slot(self.outgoing);
         let both = rights::READ | rights::WRITE;
-        match copy.copy_from(slot(own.notification), both) {
+        match copy.copy_from(slot(own), both) {
             Ok(()) => Reply {
                 gives: vec![Give::moved(self.outgoing)],
                 ..Reply::label(0)

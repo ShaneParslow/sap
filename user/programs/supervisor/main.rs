@@ -47,6 +47,7 @@ mod channels;
 mod compose;
 mod composed;
 mod exports;
+mod finish;
 mod instance;
 mod launch;
 mod loads;

@@ -330,7 +330,8 @@ fn check_orphaned_channel(info: &Env) {
 
 /// A client that ends while its server keeps the channel: the client's memory
 /// comes back, and the channel stays, still paid for by whoever started the
-/// client, until the server is gone.
+/// client, until the server is gone. Of the client itself nothing is left, though their
+/// composition goes on.
 fn check_kept_channel(info: &Env) {
     /// What the supervisor needs for any component, with the account that is in,
     /// the memory a peer is built from, and what the server takes for its reply
@@ -365,9 +366,9 @@ fn check_kept_channel(info: &Env) {
     );
     assert_eq!(used(), before + 2 * FIXED, "what they cost, not started");
     assert_eq!(enact(cap), Ok(()), "enact");
-    // The server's own account is left, too.
-    let server = PEER + PAGE + ACCOUNT_COST;
-    wait_until_used(info, before + server + 2 * FIXED + CHANNEL);
+    // The server with its own account, and the client's channel on the client's.
+    let server = FIXED + PEER + PAGE + ACCOUNT_COST;
+    wait_until_used(info, before + server + CHANNEL + ACCOUNT_COST);
     stop(handle);
     assert_eq!(wait(handle), Ok(Ended::Stopped));
     let after = used_and_unreserved(info);

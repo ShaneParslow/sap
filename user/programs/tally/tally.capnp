@@ -9,6 +9,7 @@ using Store = import "/system/store.capnp";
 
 # Its bootstrap message. A capability is the index of one of its imports.
 struct TallyBootstrap $Component.program("tally")
+    $Component.finishes
     $Component.defaultLimits((memory = (reservation = 1048576, limit = 1048576), priority = 255))
     $Native.parameters((cnodeBits = 6, stackPages = 8)) {
   # Where it keeps the count.
@@ -19,7 +20,7 @@ struct TallyBootstrap $Component.program("tally")
   isQuiet @2 :Bool;
   # Has to be empty when it starts.
   temporary @3 :UInt32 $Component.argument("system/store.capnp:StorageAccount");
-  # Once it has counted, stay until it is stopped.
+  # Once it has counted, stay until it is asked to finish.
   stays @4 :Bool;
 }
 

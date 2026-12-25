@@ -2,7 +2,8 @@
 //! log, or the kernel's debug console), the panic handler, a slot
 //! allocator, locks, and (with the `heap` feature, on by default) a heap
 //! for `alloc`; calls on memory accounts (`account`); mapping frames
-//! (`mapping`); channels to servers and clients (`channels`); timers (`timers`);
+//! (`mapping`); channels to servers and clients (`channels`); timers (`timers`); being
+//! asked to finish (`parent`);
 //! threads, and queues between them (`threads`, `queue`); small kernel objects
 //! (`objects`). A program provides `sap_main`, and starts the runtime with
 //! `runtime::start` before it uses slots, locks or the heap.
@@ -32,6 +33,7 @@ pub mod heap;
 pub mod mapping;
 #[cfg(feature = "heap")]
 pub mod objects;
+pub mod parent;
 pub mod print;
 #[cfg(feature = "heap")]
 pub mod queue;

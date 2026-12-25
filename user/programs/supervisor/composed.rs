@@ -51,6 +51,10 @@ pub struct Composed {
     pub members: Vec<String>,
     pub pending: Vec<Kept>,
 
+    /// Whether it is ending in good order (`crate::finish`).
+    pub is_finishing: bool,
+    /// How the first member ended whose end ends the composition.
+    pub main_end: Option<End>,
     /// How it ended, until somebody who waited for that has heard.
     pub ended: Option<End>,
     /// The call that waits for it to end.
@@ -127,6 +131,8 @@ impl Supervisor {
             callers_caps: Vec::new(),
             members: Vec::new(),
             pending: Vec::new(),
+            is_finishing: false,
+            main_end: None,
             ended: None,
             waiter: None,
         });

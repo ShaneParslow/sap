@@ -166,6 +166,16 @@ impl Composition {
             .map_err(unanswered)
     }
 
+    /// Have it end in good order, which whoever waits for it hears.
+    pub fn finish(&self) -> Result<(), Exception> {
+        let mut client = instance::Client(Object::new(self.handle.number()));
+        let mut words = WORDS;
+        client
+            .finish(&mut words, |_, _| ())
+            .map(drop)
+            .map_err(unanswered)
+    }
+
     /// Wait for it to end.
     pub fn wait(&self) -> Result<Ended, Exception> {
         let mut words = WORDS;

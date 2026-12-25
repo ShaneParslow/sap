@@ -18,7 +18,7 @@
 use alloc::vec::Vec;
 
 use sap_interfaces::supervisor_capnp::instance::{
-    stop_params, stop_results, wait_params, wait_results,
+    finish_params, finish_results, stop_params, stop_results, wait_params, wait_results,
 };
 use sap_interfaces::supervisor_capnp::supervisor::{
     compose_params, compose_results, start_params, start_results,
@@ -153,6 +153,17 @@ impl rpc::instance::Server for Handle<'_> {
     ) -> Result<(), Exception> {
         self.supervisor
             .end_composed(self.composed, End::Stopped, true);
+        Ok(())
+    }
+
+    fn finish(
+        &mut self,
+        _: &Request<'_>,
+        _: finish_params::Reader<'_>,
+        _: finish_results::Builder<'_>,
+        _: &mut Gives,
+    ) -> Result<(), Exception> {
+        self.supervisor.finish_composed(self.composed);
         Ok(())
     }
 }

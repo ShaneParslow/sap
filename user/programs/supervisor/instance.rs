@@ -59,6 +59,8 @@ pub struct Instance {
     pause: Option<Pause>,
     /// The runtime composition it is a member of, by index.
     pub composed: Option<usize>,
+    /// Whether it was asked to finish (`crate::finish`): it isn't started again.
+    pub is_asked: bool,
 }
 
 /// An instance's wait to be started again.
@@ -214,6 +216,7 @@ impl Supervisor {
             rapid: 0,
             pause: None,
             composed,
+            is_asked: false,
         })
     }
 
@@ -266,7 +269,9 @@ impl Supervisor {
             }
         };
 
-        if self.instance(index).on_end == OnEnd::Restart && end != End::Exited(0) {
+        let instance = self.instance(index);
+        let is_to_run = instance.on_end == OnEnd::Restart && !instance.is_asked;
+        if is_to_run && end != End::Exited(0) {
             self.restart(index, end);
         } else {
             self.end_instance(index, end);
@@ -275,13 +280,18 @@ impl Supervisor {
     }
 
     /// Instance `index` has ended for good, as `end`. With one that ends the supervisor's
-    /// own composition, so has the supervisor.
+    /// own composition, so has the supervisor. If its composition is finishing, others may
+    /// be next.
     pub fn end_instance(&mut self, index: usize, end: End) {
         let instance = self.instance(index);
-        let is_last = instance.on_end == OnEnd::EndComposition && instance.composed.is_none();
-        self.finish(index, end);
+        let composed = instance.composed;
+        let is_last = instance.on_end == OnEnd::EndComposition && composed.is_none();
+        self.remove(index, end);
         if is_last {
             exit((end != End::Exited(0)) as usize);
+        }
+        if let Some(c) = composed {
+            self.ask_next(c);
         }
     }
 
@@ -309,7 +319,7 @@ impl Supervisor {
                 instance.name
             );
             self.instances[index] = Some(instance);
-            self.finish(index, end);
+            self.end_instance(index, end);
             return;
         }
 
@@ -414,9 +424,9 @@ impl Supervisor {
 
     /// Destroy instance `index`, which ended for good as `end`, with every
     /// composition it started. If it belongs to a runtime composition, that
-    /// ends too when the instance's end says so or it was the last member
-    /// running.
-    fn finish(&mut self, index: usize, end: End) {
+    /// ends too when it was the last member running, or the instance's end says so; not
+    /// before the last one if the composition is finishing.
+    pub fn remove(&mut self, index: usize, end: End) {
         self.stop_started_by(index);
         let Some(instance) = self.instances[index].take() else {
             return;
@@ -427,19 +437,25 @@ impl Supervisor {
         let name = instance.name.clone();
         self.destroy(instance);
 
-        // A member stays one, with its exports, until its composition ends.
+        // Nobody will answer on its exports: calls on them fail from now on, instead of
+        // waiting.
+        self.forget_exports(core::slice::from_ref(&name));
+
         let Some(c) = composed else {
-            if self.server(&name).is_none() {
-                self.end_overhead(&name);
-            }
             return;
         };
         let mut others = self.instances.iter().flatten();
         let running = others.any(|other| other.composed == Some(c));
-        let pending = self.composed[c]
-            .as_ref()
-            .is_some_and(|composed| !composed.pending.is_empty());
-        if ends_composition || (!running && !pending) {
+        let Some(composed) = &mut self.composed[c] else {
+            return;
+        };
+        if ends_composition {
+            composed.main_end.get_or_insert(end);
+        }
+
+        let is_over = !running && composed.pending.is_empty();
+        if is_over || (ends_composition && !composed.is_finishing) {
+            let end = composed.main_end.unwrap_or(end);
             self.end_composed(c, end, true);
         }
     }

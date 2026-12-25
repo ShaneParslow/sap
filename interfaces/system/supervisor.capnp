@@ -51,6 +51,8 @@ struct Component {
   # `component.capnp`'s `Manifest`: at most 32 words.
   format @8 :UInt64;
   parameters @9 :AnyPointer;
+  # Whether it ends by itself when it is asked to (`component.capnp`).
+  finishes @10 :Bool;
 }
 
 # Where one import comes from.
@@ -152,6 +154,13 @@ interface Instance {
   # Stop it, for good. Stopping one that has ended does nothing. It may take a moment
   # until its memory is back, which `wait` waits for.
   stop @1 () -> ();
+
+  # Have it end in good order, for good. A program that says it can (`Component.finishes`)
+  # is asked to: it saves what it wants to keep, and exits. Any other is stopped. In a
+  # composition, those that use a member's exports end before that member (in a circle, the
+  # first one added does), and what was added and not started never is. Answered at once: `wait` says when and how it ended.
+  # There is no limit to how long it takes; whoever has waited long enough has `stop`.
+  finish @2 () -> ();
 }
 
 struct End {

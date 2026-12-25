@@ -42,8 +42,9 @@ pub struct End {
 pub enum Caller {
     /// Who hears how it did.
     Run(Postponed),
-    /// Who had it stopped.
+    /// Who had it stopped, or asked it to finish.
     Stop(Postponed),
+    Finish(Postponed),
 }
 
 /// A program that runs.
@@ -115,6 +116,25 @@ impl Running {
             // It fails if the program has just ended.
             let _ = program.composition.stop();
         }
+    }
+
+    /// Have the program `name` finish, if it runs.
+    pub fn finish(&self, name: &str) {
+        if let Some(program) = self.programs.get(name) {
+            // It fails if the program has just ended.
+            let _ = program.composition.finish();
+        }
+    }
+
+    /// Have all programs finish.
+    pub fn finish_all(&self) {
+        for name in self.programs.keys() {
+            self.finish(name);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.programs.is_empty()
     }
 
     /// The program `name` has ended: what there was of it.

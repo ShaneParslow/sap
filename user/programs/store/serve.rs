@@ -15,6 +15,7 @@ use sap_rpc::{
     Answer, Answered, Exception, Field, Gives, Kind, MAX_CAPABILITIES, Request, Sent, Serve,
 };
 use sap_rt::channels::MAX_ANSWER;
+use sap_rt::println;
 
 use crate::graph::{Error, Graph};
 use crate::memory::Memory;
@@ -172,6 +173,15 @@ impl Serve for Service {
     fn signalled(&mut self) {
         self.keep_reserve();
         self.save_if_due();
+    }
+
+    /// Nobody uses the store any more: save what changed since the last time, and exit.
+    fn finish(&mut self) {
+        let saved = self.save(self.graph.top());
+        if let Err(error) = &saved {
+            println!("the last changes aren't saved: {error:?}");
+        }
+        sap_rt::exit(saved.is_err() as usize)
     }
 }
 

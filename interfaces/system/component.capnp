@@ -23,6 +23,10 @@ annotation exports(struct) :List(DeclaredExport);
 # badges of connections (`parent::CONNECTION_BADGES` in `sap_process`), which must
 # give access to nothing by themselves: `sap_rpc::Listener` sees to that.
 annotation takesChannels(struct) :Void;
+# The program ends by itself when it is asked to: when its notification
+# (`parent::NOTIFICATION` in `sap_process`) has the signal `FINISH`, it saves what it wants
+# to keep, and exits. One that doesn't say so is stopped without being asked.
+annotation finishes(struct) :Void;
 # The limits it runs with unless the request says otherwise.
 annotation defaultLimits(struct) :Limits;
 
@@ -105,6 +109,8 @@ struct Manifest {
   # TODO: the resolver finds what loads a format as it does what serves an interface.
   format @8 :UInt64;
   parameters @9 :AnyPointer;
+  # Whether it ends by itself when it is asked to.
+  finishes @10 :Bool;
 }
 
 struct HashField {

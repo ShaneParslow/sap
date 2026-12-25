@@ -119,6 +119,10 @@ pub trait Serve {
     /// that was replaced since.
     fn signalled(&mut self);
 
+    /// The server is to save what it wants to keep and exit, now or after more calls. Only
+    /// one that says it can finish (`Component.finishes`) hears this.
+    fn finish(&mut self) {}
+
     /// Take a message that arrived through the kernel, if it isn't meant as a call:
     /// whether that is so. The server replies to it itself, on the reply object in
     /// slot `reply`, or not at all. The capabilities that came with it are in the
@@ -264,6 +268,9 @@ impl Listener {
                     }
                     if message.badge & signal::OWN != 0 {
                         serve.signalled();
+                    }
+                    if message.badge & signal::FINISH != 0 {
+                        serve.finish();
                     }
                 }
                 _ => {}

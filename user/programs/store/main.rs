@@ -106,6 +106,8 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
         print::set_log(log);
     }
     let mut channels = Acceptor::new(CHANNELS, MAX_OBJECTS);
+    let hears = channels.hear_parent();
+    hears.expect("store: its notification");
     let mut answer = vec![0; MAX_ANSWER];
 
     // Last, when the store has all else that it needs: what it saved may take

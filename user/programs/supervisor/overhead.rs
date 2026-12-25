@@ -7,7 +7,8 @@
 //! It pays for:
 //!
 //! - the CNode that the component's capabilities wait in for the loader (`Given`),
-//! - the endpoint of its exports and the notification its clients signal,
+//! - the endpoint of its exports and the notification its clients and the supervisor
+//!   signal,
 //! - what the supervisor writes down about it,
 //! - the channels it opens, as a client (`crate::channels`).
 //!
@@ -112,6 +113,8 @@ pub struct Overhead {
     pub given: Given,
     /// The endpoint of its exports, and its notification.
     served_with: Vec<usize>,
+    /// The notification among those, of a component that has no exports.
+    notification: Option<usize>,
 }
 
 impl Overhead {
@@ -154,6 +157,7 @@ impl Overhead {
                 imports,
             },
             served_with: Vec::new(),
+            notification: None,
         };
         if let Err(error) = overhead.make_fixed(fixed_bits) {
             overhead.end();
@@ -182,6 +186,16 @@ impl Overhead {
         let (_, memory) = self.fixed.ok_or(StartError::OverLimit)?;
         let made = new_object(memory, object_type, 0)?;
         self.served_with.push(made);
+        Ok(made)
+    }
+
+    /// The notification of a component that has no exports, made the first time.
+    pub fn notification(&mut self) -> Result<usize, StartError> {
+        if let Some(notification) = self.notification {
+            return Ok(notification);
+        }
+        let made = self.make(object::NOTIFICATION)?;
+        self.notification = Some(made);
         Ok(made)
     }
 

@@ -52,7 +52,7 @@ use sap_rt::objects::Pool;
 use sap_rt::queue::{Queue, server_signal};
 use sap_rt::runtime::{self, Memory, Resources};
 use sap_rt::threads::Threads;
-use sap_rt::{print, println, startup, tcb};
+use sap_rt::{parent, print, println, slots, startup, tcb};
 
 use crate::entries::{Entries, New};
 use crate::run::{Accounts, Runner};
@@ -104,7 +104,9 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     // What the threads wait for, and the locks of what they share.
     let mut notifications = Pool::new(object::NOTIFICATION);
     let mut notification = || notifications.take().expect("launcher: a notification");
-    let own = notification();
+    // The one that its parent signals, too.
+    let own = slots::alloc().expect("launcher: a slot");
+    parent::notification(own).expect("launcher: its notification");
     tcb::bind_notification(process_slot::TCB, own).expect("launcher: bind its notification");
     let own_signal = server_signal(own).expect("launcher: a signal of its own");
     let was_started = notification();
@@ -123,6 +125,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
         running: Running::new(shared.clone(), Threads::new(STACKS, STACK_PAGES, PRIORITY)),
         shared,
         replies: Pool::new(object::REPLY),
+        is_finishing: false,
     };
     let listener = Listener {
         endpoint: import(bootstrap.get_endpoint()),
@@ -146,6 +149,8 @@ struct Service {
     running: Running,
     shared: Arc<Shared>,
     replies: Pool,
+    /// Whether it exits once no program runs.
+    is_finishing: bool,
 }
 
 impl Service {
@@ -173,6 +178,9 @@ impl Service {
         if self.running.has(name) {
             return Ok(());
         }
+        if self.is_finishing {
+            return Err(Exception::failed("the launcher is about to end"));
+        }
 
         let entry = self.entries.find(name)?;
         self.running.make_room()?;
@@ -194,7 +202,7 @@ impl Service {
     }
 
     /// A program has ended: clean up after it, and answer who waits for that.
-    fn finish(&mut self, end: End) {
+    fn ended(&mut self, end: End) {
         let program = self.running.remove(&end.name);
         let cleaned = self.entries.end(program.temporary);
         let cleaned = cleaned.and_then(|()| self.clean(&end.name));
@@ -215,19 +223,25 @@ impl Service {
                 (Caller::Stop(caller), Ok(_)) => {
                     caller.results::<methods::stop_results::Owned>(&mut words, |_| Ok(()))
                 }
-                (Caller::Run(caller) | Caller::Stop(caller), Err(exception)) => {
-                    caller.exception(&mut words, &exception)
+                (Caller::Finish(caller), Ok(_)) => {
+                    caller.results::<methods::finish_results::Owned>(&mut words, |_| Ok(()))
                 }
+                (
+                    Caller::Run(caller) | Caller::Stop(caller) | Caller::Finish(caller),
+                    Err(exception),
+                ) => caller.exception(&mut words, &exception),
             };
             self.replies.give_back(reply);
         }
     }
 
     /// Free what the program of the entry `name` made and didn't keep, however it ended.
-    /// It isn't to run any more.
+    /// It isn't to run any more, unless it was the launcher that had it finish.
     fn clean(&mut self, name: &str) -> Result<(), Exception> {
         self.entries.collect(&self.entries.find(name)?)?;
-        self.entries.set_started(name, false)?;
+        if !self.is_finishing {
+            self.entries.set_started(name, false)?;
+        }
         self.entries.save()
     }
 
@@ -254,6 +268,27 @@ impl Service {
         self.running.answer_later(name, Caller::Stop(caller));
         Ok(true)
     }
+
+    /// The same for a `finish`.
+    fn finish_for(&mut self, request: &Request, caller: Postponed) -> Result<bool, Exception> {
+        let params = request.params::<methods::finish_params::Owned>()?;
+        let name = name(params.get_name())?;
+        self.entries.find(name)?;
+        if !self.running.has(name) {
+            return Ok(false);
+        }
+        self.running.finish(name);
+        self.running.answer_later(name, Caller::Finish(caller));
+        Ok(true)
+    }
+
+    /// Exit if that is all that is left to do. What there is to keep was saved as each
+    /// program ended.
+    fn exit_if_finished(&self) {
+        if self.is_finishing && self.running.is_empty() {
+            sap_rt::exit(0);
+        }
+    }
 }
 
 impl Serve for Service {
@@ -266,6 +301,7 @@ impl Serve for Service {
         let is_later = match (ordinal, request.postpone()) {
             (ordinals::RUN, Some(caller)) => self.run_for(request, caller).map(|()| true),
             (ordinals::STOP, Some(caller)) => self.stop_for(request, caller),
+            (ordinals::FINISH, Some(caller)) => self.finish_for(request, caller),
             _ => Ok(false),
         };
         match is_later {
@@ -277,8 +313,17 @@ impl Serve for Service {
 
     fn signalled(&mut self) {
         while let Some(end) = self.shared.ended.try_take() {
-            self.finish(end);
+            self.ended(end);
         }
+        self.exit_if_finished();
+    }
+
+    /// Have the programs finish, and then exit. Those that were started, the next launcher
+    /// starts again.
+    fn finish(&mut self) {
+        self.is_finishing = true;
+        self.running.finish_all();
+        self.exit_if_finished();
     }
 
     fn next_reply(&mut self) -> usize {
@@ -348,6 +393,20 @@ impl launcher::Server for Service {
         let name = name(params.get_name())?;
         self.entries.find(name)?;
         self.running.stop(name);
+        Ok(())
+    }
+
+    /// One that is waited for, of a program that runs, is answered later (`finish_for`).
+    fn finish(
+        &mut self,
+        _: &Request,
+        params: methods::finish_params::Reader,
+        _: methods::finish_results::Builder,
+        _: &mut Gives,
+    ) -> Result<(), Exception> {
+        let name = name(params.get_name())?;
+        self.entries.find(name)?;
+        self.running.finish(name);
         Ok(())
     }
 

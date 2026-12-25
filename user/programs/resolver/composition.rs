@@ -197,6 +197,7 @@ fn describe(
     component.set_on_end(this.on_end);
     component.set_limits(manifest.get_limits()?)?;
     component.set_takes_channels(manifest.get_takes_channels());
+    component.set_finishes(manifest.get_finishes());
     component.set_format(manifest.get_format());
     let mut parameters = component.reborrow().init_parameters();
     parameters.set_as(manifest.get_parameters())?;
