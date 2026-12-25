@@ -1,6 +1,6 @@
-//! The driver of the watchdog in Allwinner's D1: serves it, whose registers it gets as an
-//! argument, as a `Watchdog` (`interfaces/system/watchdog.capnp`). `registers` talks to the
-//! device; this file is the server around it.
+//! The driver of a board's watchdog: serves it, whose registers it gets as an argument, as a
+//! `Watchdog` (`interfaces/system/watchdog.capnp`). `registers` talks to the device, of which
+//! each maker has its own; this file is the server around it.
 //!
 //! It winds the watchdog every few seconds, for as long as its clients asked for. So the
 //! machine is also reset if this program doesn't get to run any more.
@@ -15,22 +15,19 @@ extern crate alloc;
 
 mod registers;
 
-/// Generated from the component schema of `allwinner-watchdog`
+/// Generated from the component schema of `watchdog`
 /// (`user/programs/<name>/<name>.capnp`).
 mod components {
     #[allow(clippy::all, dead_code)]
-    pub mod allwinner_watchdog_capnp {
-        include!(concat!(
-            env!("OUT_DIR"),
-            "/allwinner-watchdog/allwinner_watchdog_capnp.rs"
-        ));
+    pub mod watchdog_capnp {
+        include!(concat!(env!("OUT_DIR"), "/watchdog/watchdog_capnp.rs"));
     }
 }
 
 use alloc::vec;
 
 use capnp::message::{Reader, ReaderOptions, SegmentArray};
-use components::allwinner_watchdog_capnp::allwinner_watchdog_bootstrap;
+use components::watchdog_capnp::watchdog_bootstrap;
 use sap_interfaces::rpc::watchdog;
 use sap_interfaces::watchdog_capnp::watchdog as methods;
 use sap_process::process_slot;
@@ -44,7 +41,7 @@ use sap_rt::{mapping, print, println, startup, sys};
 
 use registers::{Period, Registers};
 
-/// Seconds from one winding to the next: well within the 16 that the watchdog takes to run
+/// Seconds from one winding to the next: well within the 16 that a watchdog takes to run
 /// down, so that a machine which is merely busy isn't reset.
 const INTERVAL: u64 = 4;
 
@@ -61,23 +58,25 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let segments = [startup::bootstrap(startup)];
     let reader = Reader::new(SegmentArray::new(&segments), ReaderOptions::new());
     let bootstrap = reader
-        .get_root::<allwinner_watchdog_bootstrap::Reader>()
-        .expect("allwinner-watchdog: bootstrap message");
+        .get_root::<watchdog_bootstrap::Reader>()
+        .expect("watchdog: bootstrap message");
     let import = |index| {
         let import = startup::import(startup, index);
-        import.expect("allwinner-watchdog: no such import")
+        import.expect("watchdog: no such import")
     };
     print::set_log(import(bootstrap.get_log()));
 
     let page = import(bootstrap.get_registers());
     let page = mapping::map_for_good(&[page], rights::READ | rights::WRITE);
-    let page = page.expect("allwinner-watchdog: map its registers");
-    // SAFETY: the page is mapped for good, and the device manager found the watchdog's
-    // registers at that offset.
-    let registers = unsafe { Registers::new(page + bootstrap.get_registers_offset() as usize) };
+    let page = page.expect("watchdog: map its registers");
+    let address = page + bootstrap.get_registers_offset() as usize;
+    let maker = bootstrap.get_maker().expect("watchdog: a known maker");
+    // SAFETY: the page is mapped for good, and the device manager found the registers of
+    // this maker's watchdog at that offset.
+    let registers = unsafe { Registers::new(address, maker) };
 
     let mut channels = Acceptor::new(OBJECTS);
-    let timer = channels.timer().expect("allwinner-watchdog: a timer");
+    let timer = channels.timer().expect("watchdog: a timer");
     let mut service = Service {
         registers,
         alarm: Alarm::new(timer.number()),
@@ -88,7 +87,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let reply = Pool::new(object::REPLY).take();
     let listener = Listener {
         endpoint: import(bootstrap.get_endpoint()),
-        reply: reply.expect("allwinner-watchdog: a reply object"),
+        reply: reply.expect("watchdog: a reply object"),
         space: process_slot::CNODE,
         // It has no objects to give, and no call brings any.
         outgoing: 0,
@@ -96,7 +95,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     };
     let mut answer = vec![0; MAX_ANSWER];
     let error = listener.run_with(&mut channels, &mut answer, &mut service);
-    panic!("allwinner-watchdog: receive: {error:?}");
+    panic!("watchdog: receive: {error:?}");
 }
 
 /// The watchdog, as every client has it.
@@ -123,10 +122,10 @@ impl Service {
             return;
         }
 
-        self.registers.wind(Period::Longest);
+        self.registers.wind(Period::SixteenSeconds);
         let next = until.min(now + INTERVAL * self.timer_hz);
         let set = self.alarm.signal_by(next);
-        set.expect("allwinner-watchdog: its timer");
+        set.expect("watchdog: its timer");
     }
 }
 

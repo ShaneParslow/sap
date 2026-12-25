@@ -53,7 +53,7 @@ struct CheckBootstrap $Component.program("check")
   # And of the program that speaks TCP/IP.
   networkHash @18 :Data $Component.imageHash("network");
   # And of the driver of the D1's watchdog.
-  allwinnerWatchdogHash @19 :Data $Component.imageHash("allwinner-watchdog");
+  watchdogHash @19 :Data $Component.imageHash("watchdog");
 }
 
 enum Part {

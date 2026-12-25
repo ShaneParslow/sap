@@ -13,18 +13,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "allwinner-watchdog"
-version = "0.1.0"
-dependencies = [
- "capnp 0.27.2",
- "sap-bindings",
- "sap-interfaces",
- "sap-process",
- "sap-rpc",
- "sap-rt",
-]
-
-[[package]]
 name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1031,4 +1019,16 @@ dependencies = [
  "sap-rpc",
  "sap-rt",
  "sap-virtio",
+]
+
+[[package]]
+name = "watchdog"
+version = "0.1.0"
+dependencies = [
+ "capnp 0.27.2",
+ "sap-bindings",
+ "sap-interfaces",
+ "sap-process",
+ "sap-rpc",
+ "sap-rt",
 ]

@@ -25,11 +25,11 @@ use sap_rt::endpoint::Give;
 use sap_rt::slots::{self, slot};
 use sap_virtio::device;
 
-use crate::components::allwinner_watchdog_capnp::allwinner_watchdog_bootstrap;
 use crate::components::virtio_block_capnp::virtio_block_bootstrap;
 use crate::components::virtio_ethernet_capnp::virtio_ethernet_bootstrap;
 use crate::components::virtio_random_capnp::virtio_random_bootstrap;
 use crate::components::virtio_serial_capnp::virtio_serial_bootstrap;
+use crate::components::watchdog_capnp::{Maker, watchdog_bootstrap};
 use crate::machine::{self, DmaMemory, Machine, PAGE};
 use crate::tree::Found;
 
@@ -114,18 +114,27 @@ pub fn random(image_hash: &[u8]) -> Driver<'_> {
     }
 }
 
-/// The driver of the watchdog in Allwinner's D1 that resets all of it, whose image has
-/// `image_hash`. The chip has two more of the kind, for one of its processors each.
-pub fn watchdog(image_hash: &[u8]) -> Driver<'_> {
-    Driver {
-        kind: Kind::Named("allwinner,sun20i-d1-wdt-reset"),
+/// The drivers of the boards' watchdogs, which are one program, whose image has `image_hash`:
+/// it is told whose watchdog it has.
+pub fn watchdogs(image_hash: &[u8]) -> [Driver<'_>; 2] {
+    let of = |compatible, bootstrap| Driver {
+        kind: Kind::Named(compatible),
         name: "watchdog",
         image_hash,
         pages: 0,
         interface: watchdog_capnp::watchdog::TYPE_ID,
         takes_channels: true,
-        bootstrap: watchdog_bootstrap,
-    }
+        bootstrap,
+    };
+    [
+        // The D1's that resets all of it: it has two more, for one of its processors each.
+        of("allwinner,sun20i-d1-wdt-reset", |registers_offset| {
+            watchdog_bootstrap(registers_offset, Maker::Allwinner)
+        }),
+        of("mstar,msc313e-wdt", |registers_offset| {
+            watchdog_bootstrap(registers_offset, Maker::SigmaStar)
+        }),
+    ]
 }
 
 fn block_bootstrap(registers_offset: u32) -> Vec<u8> {
@@ -182,12 +191,13 @@ fn random_bootstrap(registers_offset: u32) -> Vec<u8> {
     })
 }
 
-fn watchdog_bootstrap(registers_offset: u32) -> Vec<u8> {
-    message::<allwinner_watchdog_bootstrap::Owned>(|mut root| {
+fn watchdog_bootstrap(registers_offset: u32, maker: Maker) -> Vec<u8> {
+    message::<watchdog_bootstrap::Owned>(|mut root| {
         root.set_endpoint(0);
         root.set_registers(1);
         root.set_registers_offset(registers_offset);
         root.set_log(2);
+        root.set_maker(maker);
     })
 }
 

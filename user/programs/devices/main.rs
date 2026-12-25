@@ -35,13 +35,6 @@ mod virtio;
 /// (`user/programs/<name>/<name>.capnp`).
 mod components {
     #[allow(clippy::all, dead_code)]
-    pub mod allwinner_watchdog_capnp {
-        include!(concat!(
-            env!("OUT_DIR"),
-            "/allwinner-watchdog/allwinner_watchdog_capnp.rs"
-        ));
-    }
-    #[allow(clippy::all, dead_code)]
     pub mod devices_capnp {
         include!(concat!(env!("OUT_DIR"), "/devices/devices_capnp.rs"));
     }
@@ -72,6 +65,10 @@ mod components {
             env!("OUT_DIR"),
             "/virtio-serial/virtio_serial_capnp.rs"
         ));
+    }
+    #[allow(clippy::all, dead_code)]
+    pub mod watchdog_capnp {
+        include!(concat!(env!("OUT_DIR"), "/watchdog/watchdog_capnp.rs"));
     }
 }
 
@@ -111,16 +108,17 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let ethernet = bootstrap.get_virtio_ethernet();
     let serial = bootstrap.get_virtio_serial();
     let random = bootstrap.get_virtio_random();
-    let watchdog = bootstrap.get_allwinner_watchdog();
+    let watchdog = bootstrap.get_watchdog();
     // Whoever starts this may leave some out, and those devices are left alone.
     let drivers = [
         driver::block(block.expect("devices: a driver's hash")),
         driver::ethernet(ethernet.expect("devices: a driver's hash")),
         driver::serial(serial.expect("devices: a driver's hash")),
         driver::random(random.expect("devices: a driver's hash")),
-        driver::watchdog(watchdog.expect("devices: a driver's hash")),
     ];
-    let drivers: Vec<Driver> = drivers.into_iter().filter(Driver::is_there).collect();
+    let watchdogs = driver::watchdogs(watchdog.expect("devices: a driver's hash"));
+    let drivers = drivers.into_iter().chain(watchdogs);
+    let drivers: Vec<Driver> = drivers.filter(Driver::is_there).collect();
     let supervisor = import(bootstrap.get_supervisor());
     let machine = import(bootstrap.get_machine());
     let mut service = Service::start(machine, supervisor, &drivers);

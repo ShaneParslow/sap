@@ -2,9 +2,8 @@
 # A watchdog: a clock on the board that resets the machine unless it is wound again in
 # time, so that a machine which hangs starts again by itself.
 #
-# Its driver (`user/programs/allwinner-watchdog`) winds it, but only for as long as
-# somebody asked for. So the machine is reset, within the board's own time (16 seconds on
-# the D1),
+# Its driver (`user/programs/watchdog`) winds it, but only for as long as
+# somebody asked for. So the machine is reset, within 16 seconds,
 #
 # - if the kernel or the driver hangs, whatever was asked for;
 # - if whoever asks doesn't do so again in time, because it hangs itself or because

@@ -51,7 +51,7 @@ impl Manager {
             root.set_virtio_random(&info.virtio_random_hash);
             root.set_virtio_ethernet(&info.virtio_ethernet_hash);
         }
-        root.set_allwinner_watchdog(&info.allwinner_watchdog_hash);
+        root.set_watchdog(&info.watchdog_hash);
 
         let bootstrap = message.get_segments_for_output()[0].to_vec();
         let component = Component {

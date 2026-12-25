@@ -12,7 +12,7 @@
 # - run.sh winds it while it loads. If that is interrupted, which leaves the
 #   boot ROM waiting for the rest of a transfer, the board comes back by itself.
 # - Then sap has 16 s, unless a program asks its driver for more
-#   (user/programs/allwinner-watchdog), as check does. The D1 has no
+#   (user/programs/watchdog), as check does. The D1 has no
 #   power-off, so this also ends a run that is over.
 #
 # So runs can follow each other unattended.
@@ -88,7 +88,7 @@ printer=$!
 trap 'kill $reader $printer 2>/dev/null || true' EXIT
 
 # The watchdog at 0x020500a0: registers and key as in the driver
-# (user/programs/allwinner-watchdog/registers.rs).
+# (user/programs/watchdog/registers/allwinner.rs).
 #
 # Have it reset the whole chip 16 s from now.
 start_watchdog() {

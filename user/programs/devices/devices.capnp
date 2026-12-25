@@ -31,6 +31,6 @@ struct DevicesBootstrap $Component.program("devices")
   virtioRandom @6 :Data $Component.imageHash("virtio-random");
   # And of virtio network devices.
   virtioEthernet @7 :Data $Component.imageHash("virtio-ethernet");
-  # The driver of the watchdog in Allwinner's D1.
-  allwinnerWatchdog @8 :Data $Component.imageHash("allwinner-watchdog");
+  # The driver of the boards' watchdogs.
+  watchdog @8 :Data $Component.imageHash("watchdog");
 }

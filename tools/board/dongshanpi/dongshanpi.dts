@@ -45,6 +45,11 @@
 		interrupt-controller;
 	};
 
+	watchdog@1f006000 {
+		compatible = "mstar,msc313e-wdt";
+		reg = <0x1f006000 0x1f>;
+	};
+
 	// Its interrupt goes through a controller of SigmaStar's own, which sap has no driver for.
 	serial@1f221000 {
 		compatible = "ns16550a";

@@ -13,7 +13,6 @@ include!("../../build_program.rs");
 /// The programs that can be started, by crate name under
 /// user/programs/.
 const PROGRAMS: [&str; 20] = [
-    "allwinner-watchdog",
     "bridge",
     "check",
     "composer",
@@ -33,6 +32,7 @@ const PROGRAMS: [&str; 20] = [
     "virtio-ethernet",
     "virtio-random",
     "virtio-serial",
+    "watchdog",
 ];
 
 /// What to run: `SAP_BOOT`, the name of a request in `requests` or of a
