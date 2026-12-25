@@ -90,7 +90,8 @@ struct DeclaredExport {
 
 # What the build makes of a program's declarations. It says which image is the program's,
 # so it is all there is to know about a program, whoever has the image: a program's hash
-# is the BLAKE3 hash of its manifest, as a canonical message.
+# is the BLAKE3 hash of its manifest, a message of one segment without a frame. The build
+# writes that in canonical form, so that equal manifests have equal hashes.
 struct Manifest {
   # The program, by crate name.
   name @0 :Text;

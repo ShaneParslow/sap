@@ -12,7 +12,7 @@ use sap_interfaces::rpc::storage_account;
 use sap_ring::as_bytes_mut;
 use sap_rpc::{Error, Kind, Window};
 use sap_rt::slots::OwnedSlot;
-use sap_rt::{account, println, slots, sys};
+use sap_rt::{account, println, slots};
 
 use super::blob::some_bytes;
 use super::{Client, LONGEST, SAMPLE, is_refused};

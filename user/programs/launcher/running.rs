@@ -13,8 +13,8 @@ use sap_rt::println;
 use sap_rt::queue::Queue;
 use sap_rt::threads::Threads;
 
-use crate::entries::Temporary;
 use crate::run::{Composition, Ended};
+use crate::storage::Made;
 
 /// What the threads have in common.
 pub struct Shared {
@@ -50,7 +50,8 @@ pub enum Caller {
 /// A program that runs.
 pub struct Program {
     composition: Arc<Composition>,
-    pub temporary: Temporary,
+    /// Its temporary account.
+    pub temporary: Made,
     pub callers: Vec<Caller>,
 }
 
@@ -90,7 +91,7 @@ impl Running {
     }
 
     /// The program of the entry `name` was started, after `make_room`.
-    pub fn add(&mut self, name: &str, composition: Composition, temporary: Temporary) {
+    pub fn add(&mut self, name: &str, composition: Composition, temporary: Made) {
         let composition = Arc::new(composition);
         self.shared.started.add(Waited {
             name: name.into(),

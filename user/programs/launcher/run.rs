@@ -1,22 +1,37 @@
 //! Running an entry's program: a composition of its own through the supervisor
 //! (`Supervisor.compose`), filled by the resolver, with the entry's storage
 //! account as the program's argument `state`, a temporary one as `temporary` if it
-//! declares that, and the launcher's log as its `log`. The composition ends with the
-//! program, or with the launcher.
+//! declares that, and the launcher's log as its `log`. An installed program's manifest and
+//! image go with that. The composition ends with the program, or with the launcher.
 //!
 //! The main thread starts and stops them; others wait for one each (`running`).
 
+use alloc::vec;
+
+use sap_interfaces::component_capnp::manifest;
 use sap_interfaces::loader_capnp::StartFailure;
+use sap_interfaces::resolver_capnp::catalog_entry;
 use sap_interfaces::resolver_capnp::resolver::resolve_params;
 use sap_interfaces::rpc::{compositions, instance, resolver, supervisor};
 use sap_interfaces::supervisor_capnp::{OnEnd, end};
 use sap_process::process_slot;
-use sap_rpc::{Error, Exception, Kind, Object, Window};
+use sap_rpc::{Error, Exception, Kind, Object, Stash, Window};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
+use sap_rt::channels::{MAX_CALL, Room};
 use sap_rt::endpoint::Give;
 use sap_rt::slots::{self, OwnedSlot, slot};
 
 use crate::entries::Entry;
+use crate::installed::Contents;
+use crate::read_message;
+
+/// Where the channel to the resolver is mapped.
+const CHANNEL: usize = 0x30_0000_0000;
+
+/// What is passed for a composition, by index.
+const PASSED_STATE: u32 = 0;
+const PASSED_TEMPORARY: u32 = 1;
+const PASSED_IMAGE: u32 = 2;
 
 /// Memory for the messages of one call.
 const WORDS: [u64; MAX_MESSAGE_LENGTH] = [0; MAX_MESSAGE_LENGTH];
@@ -51,6 +66,9 @@ pub struct Accounts {
 pub struct Runner {
     supervisor: usize,
     resolver: usize,
+    /// For the channel to the resolver: a program's manifest may be longer than a call
+    /// through the kernel.
+    room: Room,
     /// Where the two capabilities to a new composition arrive.
     window: Window,
 }
@@ -66,9 +84,11 @@ impl Runner {
     /// With the capabilities to the supervisor and the resolver.
     pub fn new(supervisor: usize, resolver: usize) -> Self {
         const COUNT: usize = 2;
+        let room = slots::alloc_range(Room::slots(1)).expect("launcher: slots");
         Runner {
             supervisor,
             resolver,
+            room: Room::new(room, CHANNEL, 1).expect("launcher: room for a channel"),
             window: Window {
                 space: process_slot::CNODE,
                 first: slots::alloc_range(COUNT).expect("launcher: slots"),
@@ -77,10 +97,18 @@ impl Runner {
         }
     }
 
-    /// Start the program of `entry` as the component of that name, with `accounts`.
-    pub fn start(&self, entry: &Entry, accounts: Accounts) -> Result<Composition, Exception> {
-        let composition = self.compose(accounts)?;
-        self.resolve(&composition, entry)?;
+    /// Start the program of `entry`, which is `program` if it is an installed one, as the
+    /// component of that name, with `accounts`.
+    pub fn start(
+        &self,
+        entry: &Entry,
+        program: Option<&Contents>,
+        accounts: Accounts,
+    ) -> Result<Composition, Exception> {
+        let image = program.map(|program| program.image.as_ref().ok_or_else(no_image));
+        let image = image.transpose()?;
+        let composition = self.compose(accounts, image)?;
+        self.resolve(&composition, entry, program)?;
 
         let mut client = compositions::Client(Object::new(composition.compositions.number()));
         let mut words = WORDS;
@@ -89,18 +117,25 @@ impl Runner {
         Ok(composition)
     }
 
-    /// A new composition, whose components may be given `accounts`.
-    fn compose(&self, accounts: Accounts) -> Result<Composition, Exception> {
+    /// A new composition, whose components may be given `accounts`, and may have the image
+    /// `image`: passed in this order (`PASSED_STATE` and after).
+    fn compose(
+        &self,
+        accounts: Accounts,
+        image: Option<&OwnedSlot>,
+    ) -> Result<Composition, Exception> {
+        let accounts = [accounts.state, accounts.temporary];
+        let all = accounts.into_iter().chain(image.map(OwnedSlot::number));
         let mut client = supervisor::Client(Object {
             capability: self.supervisor,
             window: self.window,
         });
         let mut words = WORDS;
         let reply = client.compose(&mut words, |params, gives| {
-            let mut passed = params.init_passed(2);
-            for (i, account) in [accounts.state, accounts.temporary].into_iter().enumerate() {
+            let mut passed = params.init_passed(all.clone().count() as u32);
+            for (i, capability) in all.enumerate() {
                 let mut entry = passed.reborrow().get(i as u32);
-                entry.give_capability(gives, Give::copy(account));
+                entry.give_capability(gives, Give::copy(capability));
             }
         });
         let reply = reply.map_err(unanswered)?;
@@ -113,18 +148,46 @@ impl Runner {
         })
     }
 
-    /// Have the resolver fill `composition` with the program of `entry`, and what it
-    /// needs.
-    fn resolve(&self, composition: &Composition, entry: &Entry) -> Result<(), Exception> {
-        let mut client = resolver::Client(Object::new(self.resolver));
-        let mut words = WORDS;
+    /// Have the resolver fill `composition` with the program of `entry`, which is `program`
+    /// if it is an installed one, and what it needs.
+    fn resolve(
+        &self,
+        composition: &Composition,
+        entry: &Entry,
+        program: Option<&Contents>,
+    ) -> Result<(), Exception> {
+        let mut answer = WORDS;
+        let opened = self.room.open(0, self.resolver, &mut answer);
+        let opened = opened.map_err(|_| no_resolver())?;
+        let mut connection = opened.connect(Window::NONE, Stash::none());
+        let mut words = vec![0; MAX_CALL];
+        let on_resolver = connection.adopt(Give::copy(self.resolver), &mut words);
+        let on_resolver = on_resolver.map_err(|_| no_resolver())?;
+
+        let mut client = resolver::Client(connection.object(&on_resolver));
+        let mut described = Ok(());
         let resolved = client.resolve(&mut words, |mut params, gives| {
             let to = composition.compositions.number();
             params.give_compositions(gives, Give::copy(to));
+            if let Some(program) = program {
+                let entry = params.reborrow().init_programs(1).get(0);
+                described = describe_program(entry, &program.manifest);
+            }
             describe(params, entry);
         });
+        described?;
         resolved.map(drop).map_err(unanswered)
     }
+}
+
+/// Write the program with `manifest`, whose image is passed for the composition, into
+/// `entry`.
+fn describe_program(mut entry: catalog_entry::Builder, manifest: &[u8]) -> Result<(), Exception> {
+    entry.set_image(PASSED_IMAGE);
+    read_message(manifest, |message| {
+        let manifest = message.get_root::<manifest::Reader>()?;
+        Ok(entry.set_manifest(manifest)?)
+    })
 }
 
 /// Write a request for the program of `entry` into `params`: its arguments are the
@@ -141,12 +204,12 @@ fn describe(params: resolve_params::Builder, entry: &Entry) {
     let mut routes = wanted.init_routes(3);
     let mut state = routes.reborrow().get(0);
     state.set_field("state");
-    state.set_passed(0);
+    state.set_passed(PASSED_STATE);
 
     let mut temporary = routes.reborrow().get(1);
     temporary.set_field("temporary");
     temporary.set_if_declared(true);
-    temporary.set_passed(1);
+    temporary.set_passed(PASSED_TEMPORARY);
 
     let mut log = routes.get(2);
     log.set_field("log");
@@ -210,6 +273,14 @@ fn take(arrived: Option<usize>) -> Result<OwnedSlot, Exception> {
     let moved = slot(taken.number()).move_from(slot(arrived));
     moved.map_err(|_| missing())?;
     Ok(taken)
+}
+
+fn no_image() -> Exception {
+    Exception::failed("the program's image is gone")
+}
+
+fn no_resolver() -> Exception {
+    Exception::new(Kind::Disconnected, "the resolver doesn't answer")
 }
 
 /// Why there is no program to run: what the supervisor or the resolver said, if they

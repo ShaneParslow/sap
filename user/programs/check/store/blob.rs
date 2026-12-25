@@ -20,11 +20,11 @@ const PIECE: usize = 32 * 1024;
 
 /// The most bytes that a call through the kernel takes, and that its answer gives: what
 /// the message's own words and the pointer to them leave.
-const WRITTEN: usize = (MAX_MESSAGE_LENGTH - CALL_WORDS - 1) * 8;
+pub const WRITTEN: usize = (MAX_MESSAGE_LENGTH - CALL_WORDS - 1) * 8;
 const READ: usize = (MAX_MESSAGE_LENGTH - RETURN_WORDS - 1) * 8;
 
 /// The same on a channel.
-const WRITTEN_ON_CHANNEL: usize = (MAX_CALL - CALL_WORDS - 1) * 8;
+pub const WRITTEN_ON_CHANNEL: usize = (MAX_CALL - CALL_WORDS - 1) * 8;
 
 /// `size` bytes, no two pieces of which are the same.
 pub fn some_bytes(size: usize) -> Vec<u8> {

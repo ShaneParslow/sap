@@ -65,10 +65,11 @@ const MEMORY_BITS: usize = 22;
 const MEMORY_SPARE_BITS: usize = 20;
 /// log2 of the memory the supervisor's process is made from.
 const SUPERVISOR_BITS: u8 = 20;
-/// log2 of the memory the loader's process is made from, which is mostly its bootstrap
-/// message's; and what its account has at least, for its heap too.
-const LOADER_BITS: u8 = 23;
-const LOADER_MEMORY: u64 = 10 << 20;
+/// What the loader's process takes at most besides its image and its bootstrap message,
+/// which has all programs' images; and what its account has at least besides the process,
+/// for its heap and threads.
+const LOADER_EXTRA: usize = 1 << 20;
+const LOADER_HEAP: u64 = 2 << 20;
 
 /// Badges on the capabilities the two programs report their end through,
 /// faults included.
@@ -148,7 +149,8 @@ fn sap_main(boot_info: usize, _: usize, _: usize) -> ! {
     };
     // More threads, if programs come from sources that don't answer (`loader/pool.rs`).
     let usage = account::usage(account).expect("root task: the root account");
-    let made = account::child(account, LOADER_MEMORY, usage.limit, slot(between.account));
+    let reservation = LOADER_HEAP + (1 << loader_bits());
+    let made = account::child(account, reservation, usage.limit, slot(between.account));
     made.expect("root task: an account for the loader");
     start_supervisor(&parent, account, [status, machine], &between, ends);
     start_loader(&parent, &between);
@@ -288,11 +290,17 @@ fn start_supervisor(
     start("the supervisor", SUPERVISOR, &parent, launch, end);
 }
 
+/// log2 of the memory that the loader's process is made from.
+fn loader_bits() -> u8 {
+    let size = LOADER.len() + LOADER_BOOTSTRAP.len() + LOADER_EXTRA;
+    size.next_power_of_two().ilog2() as u8
+}
+
 /// Start the loader, made from memory of its account, with its share of `between`. Its
 /// parent is the supervisor.
 fn start_loader(parent: &Parent, between: &Between) {
     let memory = new_slot();
-    account::allocate(between.account, LOADER_BITS, slot(memory))
+    account::allocate(between.account, loader_bits(), slot(memory))
         .expect("root task: memory for the loader");
     let parent = Parent {
         untyped: memory,

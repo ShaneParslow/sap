@@ -28,23 +28,28 @@ const INTERFACE: u64 = 0xf00d;
 /// What the manifest of a program of these checks says. Its image is `peer`'s, whatever
 /// it is called.
 #[derive(Clone, Copy)]
-struct Declares<'a> {
-    name: &'a str,
-    image_hash: &'a [u8],
-    /// Its image, among what is passed for the composition.
-    image: u32,
-    /// What it imports besides its endpoint, if anything.
-    imports: Option<u64>,
+pub struct Declares<'a> {
+    pub name: &'a str,
+    pub image_hash: &'a [u8],
+    /// What it imports besides its endpoint, by field.
+    pub imports: &'a [(&'a str, Imported)],
     /// The name of its export, and its interface.
-    exports: (&'a str, u64),
+    pub exports: (&'a str, u64),
+    /// How much memory its account may use.
+    pub memory: u64,
     /// More words than its bootstrap struct has.
-    more_words: u16,
+    pub more_words: u16,
+}
+
+/// An import, by the interface it is declared with.
+#[derive(Clone, Copy)]
+pub enum Imported {
+    Interface(u64),
+    Argument(u64),
 }
 
 impl Declares<'_> {
-    fn write(&self, mut entry: catalog_entry::Builder) {
-        entry.set_image(self.image);
-        let mut manifest = entry.init_manifest();
+    pub fn write(&self, mut manifest: manifest::Builder) {
         manifest.set_name(self.name);
         manifest.set_image_hash(self.image_hash);
 
@@ -65,45 +70,57 @@ impl Declares<'_> {
         let mut limits = manifest.init_limits();
         limits.set_priority(255);
         let mut memory = limits.init_memory();
-        memory.set_reservation(2 << 20);
-        memory.set_limit(2 << 20);
+        memory.set_reservation(self.memory);
+        memory.set_limit(self.memory);
     }
 
     fn write_imports(&self, manifest: manifest::Builder) {
-        let mut imports = manifest.init_imports(1 + u32::from(self.imports.is_some()));
+        let mut imports = manifest.init_imports(1 + self.imports.len() as u32);
         let mut endpoint = imports.reborrow().get(0);
         endpoint.set_field("endpoint");
         endpoint.set_serves(());
 
-        if let Some(interface) = self.imports {
-            // Where nothing reads it in the mode that these run in.
-            let mut other = imports.get(1);
-            other.set_field("other");
+        for (i, &(field, imported)) in self.imports.iter().enumerate() {
+            let mut other = imports.reborrow().get(1 + i as u32);
+            other.set_field(field);
+            // Where nothing reads it in the modes that these run in.
             other.set_offset(3);
-            other.set_interface(interface);
+            match imported {
+                Imported::Interface(interface) => other.set_interface(interface),
+                Imported::Argument(interface) => other.set_argument(interface),
+            }
         }
     }
 }
 
-/// Write `programs` as the ones a call brings.
-fn write(mut entries: struct_list::Builder<catalog_entry::Owned>, programs: &[Declares]) {
+/// Write `programs` as the ones a call brings, all with their image at `image` among what is
+/// passed for the composition.
+fn write(
+    mut entries: struct_list::Builder<catalog_entry::Owned>,
+    programs: &[Declares],
+    image: u32,
+) {
     for (i, program) in programs.iter().enumerate() {
-        program.write(entries.reborrow().get(i as u32));
+        let mut entry = entries.reborrow().get(i as u32);
+        entry.set_image(image);
+        program.write(entry.init_manifest());
     }
 }
 
-/// Resolve what `describe` asks for, with `programs`, into a composition that is passed
-/// `passed`: its two capabilities, and what the resolver said.
+/// Resolve what `describe` asks for, with `programs`, whose image is among `passed` at
+/// `image`, into a composition that is passed these: its two capabilities, and what the
+/// resolver said.
 fn resolve(
     info: &Env,
     passed: &[usize],
+    image: u32,
     programs: &[Declares],
     describe: impl FnOnce(request::Builder),
 ) -> ((usize, usize), Result<(), Exception>) {
     let composition = compose(info, passed).expect("compose");
     let resolved = resolve_with(info, composition.0, |mut params| {
         let count = programs.len() as u32;
-        write(params.reborrow().init_programs(count), programs);
+        write(params.reborrow().init_programs(count), programs, image);
         describe(params.init_request());
     });
     (composition, resolved)
@@ -125,9 +142,9 @@ pub fn check_catalogs(info: &Env, image: usize, image_hash: &[u8]) {
     let peer = Declares {
         name: "peer",
         image_hash,
-        image: 0,
-        imports: None,
+        imports: &[],
         exports: ("service", INTERFACE),
+        memory: 2 << 20,
         more_words: 0,
     };
 
@@ -141,7 +158,7 @@ pub fn check_catalogs(info: &Env, image: usize, image_hash: &[u8]) {
         ..peer
     };
     let programs = [as_probe_wants];
-    let ((compositions, handle), resolved) = resolve(info, &[image], &programs, served);
+    let ((compositions, handle), resolved) = resolve(info, &[image], 0, &programs, served);
     assert_eq!(resolved, Ok(()));
     assert_eq!(enact(compositions), Ok(()));
     assert_eq!(wait(handle), Ok(Ended::Exited(1)), "it was called once");
@@ -151,7 +168,7 @@ pub fn check_catalogs(info: &Env, image: usize, image_hash: &[u8]) {
         image_hash: &[7; 32],
         ..peer
     };
-    let ((compositions, handle), resolved) = resolve(info, &[image], &[wrong], alone("peer"));
+    let ((compositions, handle), resolved) = resolve(info, &[image], 0, &[wrong], alone("peer"));
     assert_eq!(resolved, Ok(()));
     assert_eq!(enact(compositions), Ok(()));
     let why = StartFailure::BadSource;
@@ -171,7 +188,7 @@ pub fn check_catalogs(info: &Env, image: usize, image_hash: &[u8]) {
 fn check_plans(info: &Env, image: usize, peer: Declares) {
     let asks = Declares {
         name: "asks",
-        imports: Some(INTERFACE),
+        imports: &[("other", Imported::Interface(INTERFACE))],
         exports: ("asks", 0),
         ..peer
     };
@@ -182,7 +199,7 @@ fn check_plans(info: &Env, image: usize, peer: Declares) {
     let too_long: String = "e".repeat(parent::MAX_NAME + 1);
     let malformed = "malformed: a manifest, or too long a one";
 
-    let cases: [(&[Declares], Result<(), &str>); 7] = [
+    let cases: [(&[Declares], Result<(), &str>); 6] = [
         (&[asks, serves], Ok(())),
         (
             &[asks],
@@ -219,17 +236,22 @@ fn check_plans(info: &Env, image: usize, peer: Declares) {
             ],
             Err(malformed),
         ),
-        (
-            // Nobody passed its image.
-            &[Declares { image: 1, ..asks }, serves],
-            Err("adding alone: malformed, or more than it may have"),
-        ),
     ];
     for (programs, expected) in cases {
-        let ((compositions, handle), resolved) = resolve(info, &[image], programs, alone("asks"));
+        let ((compositions, handle), resolved) =
+            resolve(info, &[image], 0, programs, alone("asks"));
         assert_eq!(resolved, expected.map_err(Exception::failed));
         stop(handle);
         assert_eq!(wait(handle), Ok(Ended::Stopped));
         slots::free_range(compositions, 2);
     }
+
+    // Nobody passed its image.
+    let programs = [asks, serves];
+    let ((compositions, handle), resolved) = resolve(info, &[image], 1, &programs, alone("asks"));
+    let why = "adding alone: malformed, or more than it may have";
+    assert_eq!(resolved, Err(Exception::failed(why)));
+    stop(handle);
+    assert_eq!(wait(handle), Ok(Ended::Stopped));
+    slots::free_range(compositions, 2);
 }

@@ -26,6 +26,7 @@ mod channels;
 mod cheri;
 mod disk;
 mod images;
+mod installed;
 mod launcher;
 mod processes;
 mod resolver;

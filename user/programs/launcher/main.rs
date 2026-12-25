@@ -2,7 +2,8 @@
 //! starts programs from them.
 //!
 //! It gets a storage account as its own state, as the programs it starts do from
-//! it, and keeps everything there (`entries`): it can be stopped and started
+//! it, and keeps everything there (`storage`, `list`), the entries (`entries`) and the
+//! programs that were installed (`installed`): it can be stopped and started
 //! again like any of them, and a launcher in another one's entry works the same.
 //! Programs it starts through its supervisor and the resolver (`run`), neither of
 //! which knows about entries or the store.
@@ -19,8 +20,11 @@
 extern crate alloc;
 
 mod entries;
+mod installed;
+mod list;
 mod run;
 mod running;
+mod storage;
 
 /// Generated from the component schema of `launcher`
 /// (`user/programs/<name>/<name>.capnp`).
@@ -34,17 +38,19 @@ mod components {
 
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use capnp::message::{Reader, ReaderOptions, SegmentArray};
 use components::launcher_capnp::launcher_bootstrap;
-use sap_interfaces::launcher_capnp::launcher as methods;
+use sap_interfaces::launcher_capnp::{launcher as methods, program};
 use sap_interfaces::methods::launcher as ordinals;
 use sap_interfaces::rpc::launcher;
 use sap_process::process_slot;
+use sap_ring::{as_bytes, as_bytes_mut};
 use sap_rpc::{
-    Answer, Answered, Exception, Gives, Listener, NoChannels, Postponed, RETURN_WORDS, Request,
-    Serve, Window,
+    Answer, Answered, Exception, Give, Gives, Listener, NoChannels, Postponed, RETURN_WORDS,
+    Request, Serve, Window,
 };
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::object;
@@ -54,9 +60,11 @@ use sap_rt::runtime::{self, Memory, Resources};
 use sap_rt::threads::Threads;
 use sap_rt::{parent, print, println, slots, startup, tcb};
 
-use crate::entries::{Entries, New};
+use crate::entries::{Entries, New, NewProgram};
+use crate::installed::{Contents, InstalledPrograms, program_hash};
 use crate::run::{Accounts, Runner};
 use crate::running::{Caller, End, Running, Shared};
+use crate::storage::Storage;
 
 /// Where the heap grows, and where the stacks of the threads are.
 const HEAP: core::ops::Range<usize> = 0x08_0000_0000..0x08_4000_0000;
@@ -70,10 +78,11 @@ const PRIORITY: usize = 255;
 /// request to the resolver, and a component's name in what the supervisor takes.
 const MAX_NAME: usize = 32;
 
-/// The words of `list`'s results without the entries, and of each of those without its
-/// texts.
+/// The words of the results of `list` and `installed` without what is listed, and of each
+/// `EntryStatus` and `InstalledProgram` without its texts and hashes.
 const LIST_WORDS: usize = 4;
-const STATUS_WORDS: usize = 3;
+const STATUS_WORDS: usize = 4;
+const INSTALLED_WORDS: usize = 2;
 
 #[unsafe(no_mangle)]
 fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
@@ -96,10 +105,11 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let import = |index| startup::import(startup, index).expect("launcher: no such import");
     print::set_log(import(bootstrap.get_log()));
 
-    let entries = Entries::open(
-        import(bootstrap.get_state()),
-        import(bootstrap.get_temporary()),
-    );
+    let storage = Storage::new(import(bootstrap.get_state()));
+    let collected = storage.collect(storage.own());
+    collected.expect("launcher: its storage account");
+    let entries = Entries::open(&storage, import(bootstrap.get_temporary()));
+    let programs = InstalledPrograms::open(&storage);
 
     // What the threads wait for, and the locks of what they share.
     let mut notifications = Pool::new(object::NOTIFICATION);
@@ -117,7 +127,9 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     });
 
     let mut service = Service {
-        entries: entries.expect("launcher: its state"),
+        storage,
+        entries: entries.expect("launcher: its entries"),
+        programs: programs.expect("launcher: the installed programs"),
         runner: Runner::new(
             import(bootstrap.get_supervisor()),
             import(bootstrap.get_resolver()),
@@ -131,7 +143,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
         endpoint: import(bootstrap.get_endpoint()),
         reply: service.next_reply(),
         space: process_slot::CNODE,
-        // It has no objects to give.
+        // It has no objects of its own to give.
         outgoing: 0,
         // No call on a launcher brings capabilities.
         window: Window::NONE,
@@ -144,7 +156,9 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
 }
 
 struct Service {
+    storage: Storage,
     entries: Entries,
+    programs: InstalledPrograms,
     runner: Runner,
     running: Running,
     shared: Arc<Shared>,
@@ -157,7 +171,7 @@ impl Service {
     /// Start the programs that ran when the last launcher with this state ended.
     fn start_again(&mut self) {
         let mut names: Vec<String> = Vec::new();
-        let listed = self.entries.list("", |entry| {
+        let listed = self.entries.list(&self.storage, "", |entry| {
             if entry.is_started {
                 names.push(entry.name.clone());
             }
@@ -182,20 +196,24 @@ impl Service {
             return Err(Exception::failed("the launcher is about to end"));
         }
 
-        let entry = self.entries.find(name)?;
+        let entry = self.entries.find(&self.storage, name)?;
+        let program = match &entry.installed {
+            None => None,
+            Some(program) => Some(Contents::read(&self.storage, program.account.number())?),
+        };
         self.running.make_room()?;
-        let temporary = self.entries.temporary_for(&entry)?;
+        let temporary = self.entries.temporary_for(&self.storage, &entry)?;
         let accounts = Accounts {
             state: entry.account.number(),
             temporary: temporary.account.number(),
         };
-        match self.runner.start(&entry, accounts) {
+        match self.runner.start(&entry, program.as_ref(), accounts) {
             Ok(composition) => {
                 self.running.add(name, composition, temporary);
                 Ok(())
             }
             Err(exception) => {
-                self.entries.end(temporary)?;
+                self.storage.end(temporary)?;
                 Err(exception)
             }
         }
@@ -204,7 +222,7 @@ impl Service {
     /// A program has ended: clean up after it, and answer who waits for that.
     fn ended(&mut self, end: End) {
         let program = self.running.remove(&end.name);
-        let cleaned = self.entries.end(program.temporary);
+        let cleaned = self.storage.end(program.temporary);
         let cleaned = cleaned.and_then(|()| self.clean(&end.name));
         if let Err(error) = &cleaned {
             println!("after {} ended: {error:?}", end.name);
@@ -238,11 +256,12 @@ impl Service {
     /// Free what the program of the entry `name` made and didn't keep, however it ended.
     /// It isn't to run any more, unless it was the launcher that had it finish.
     fn clean(&mut self, name: &str) -> Result<(), Exception> {
-        self.entries.collect(&self.entries.find(name)?)?;
+        let entry = self.entries.find(&self.storage, name)?;
+        self.storage.collect(entry.account.number())?;
         if !self.is_finishing {
-            self.entries.set_started(name, false)?;
+            self.entries.set_started(&self.storage, name, false)?;
         }
-        self.entries.save()
+        self.storage.save()
     }
 
     /// Have `caller` answered when the program that `request`, a `run`, names has ended.
@@ -260,7 +279,7 @@ impl Service {
     fn stop_for(&mut self, request: &Request, caller: Postponed) -> Result<bool, Exception> {
         let params = request.params::<methods::stop_params::Owned>()?;
         let name = name(params.get_name())?;
-        self.entries.find(name)?;
+        self.entries.find(&self.storage, name)?;
         if !self.running.has(name) {
             return Ok(false);
         }
@@ -273,7 +292,7 @@ impl Service {
     fn finish_for(&mut self, request: &Request, caller: Postponed) -> Result<bool, Exception> {
         let params = request.params::<methods::finish_params::Owned>()?;
         let name = name(params.get_name())?;
-        self.entries.find(name)?;
+        self.entries.find(&self.storage, name)?;
         if !self.running.has(name) {
             return Ok(false);
         }
@@ -340,6 +359,40 @@ fn name<'a>(text: capnp::Result<capnp::text::Reader<'a>>) -> Result<&'a str, Exc
     Ok(name)
 }
 
+/// What an answer has room for, besides the results' own words.
+struct ListRoom(usize);
+
+impl ListRoom {
+    fn new() -> Self {
+        ListRoom(MAX_MESSAGE_LENGTH - RETURN_WORDS - LIST_WORDS)
+    }
+
+    /// Take room for something of `words` words, with texts and data of these `lengths` in
+    /// bytes: whether there was as much.
+    fn take(&mut self, words: usize, lengths: &[usize]) -> bool {
+        let texts: usize = lengths.iter().map(|length| length / 8 + 1).sum();
+        let left = self.0.checked_sub(words + texts);
+        self.0 = left.unwrap_or(self.0);
+        left.is_some()
+    }
+}
+
+fn malformed() -> Exception {
+    Exception::failed("malformed params")
+}
+
+/// Call `read` with the message `bytes`, which is copied to be aligned.
+fn read_message<R>(
+    bytes: &[u8],
+    read: impl FnOnce(Reader<SegmentArray>) -> Result<R, Exception>,
+) -> Result<R, Exception> {
+    let mut words = vec![0u64; bytes.len().div_ceil(8)];
+    as_bytes_mut(&mut words)[..bytes.len()].copy_from_slice(bytes);
+    let segments = [as_bytes(&words)];
+    let options = sap_rpc::reader_options(words.len());
+    read(Reader::new(SegmentArray::new(&segments), options))
+}
+
 impl launcher::Server for Service {
     fn add(
         &mut self,
@@ -348,14 +401,23 @@ impl launcher::Server for Service {
         _: methods::add_results::Builder,
         _: &mut Gives,
     ) -> Result<(), Exception> {
-        self.entries.add(&New {
+        let program = params.get_program()?;
+        let program = match program.which().map_err(|_| malformed())? {
+            program::Boot(program) => NewProgram::Boot(name(program)?),
+            program::Installed(hash) => {
+                let found = self.programs.find(&self.storage, &program_hash(hash)?);
+                NewProgram::Installed(found?)
+            }
+        };
+        let new = New {
             name: name(params.get_name())?,
-            program: name(params.get_program())?,
+            program,
             storage: params.get_storage(),
             temporary: params.get_temporary(),
             settings: params.get_settings()?,
-        })?;
-        self.entries.save()
+        };
+        self.entries.add(&self.storage, new)?;
+        self.storage.save()
     }
 
     /// One that is waited for is answered later (`run_for`).
@@ -378,8 +440,8 @@ impl launcher::Server for Service {
     ) -> Result<(), Exception> {
         let name = name(params.get_name())?;
         self.begin(name)?;
-        self.entries.set_started(name, true)?;
-        self.entries.save()
+        self.entries.set_started(&self.storage, name, true)?;
+        self.storage.save()
     }
 
     /// One that is waited for, of a program that runs, is answered later (`stop_for`).
@@ -391,7 +453,7 @@ impl launcher::Server for Service {
         _: &mut Gives,
     ) -> Result<(), Exception> {
         let name = name(params.get_name())?;
-        self.entries.find(name)?;
+        self.entries.find(&self.storage, name)?;
         self.running.stop(name);
         Ok(())
     }
@@ -405,7 +467,7 @@ impl launcher::Server for Service {
         _: &mut Gives,
     ) -> Result<(), Exception> {
         let name = name(params.get_name())?;
-        self.entries.find(name)?;
+        self.entries.find(&self.storage, name)?;
         self.running.finish(name);
         Ok(())
     }
@@ -418,26 +480,27 @@ impl launcher::Server for Service {
         _: &mut Gives,
     ) -> Result<(), Exception> {
         let after = params.get_after()?.to_str()?;
-        // What an answer has room for, besides the results' own words.
-        let mut room = MAX_MESSAGE_LENGTH - RETURN_WORDS - LIST_WORDS;
-        let mut listed: Vec<(String, String)> = Vec::new();
-        let is_all = self.entries.list(after, |entry| {
-            let texts = [&entry.name, &entry.program];
-            let words: usize = texts.iter().map(|text| text.len() / 8 + 1).sum();
-            let has_room = STATUS_WORDS + words <= room;
+        let mut room = ListRoom::new();
+        let mut listed = Vec::new();
+        let is_all = self.entries.list(&self.storage, after, |entry| {
+            let hash = entry.installed.as_ref().map(|program| program.hash);
+            let lengths = [entry.name.len(), entry.program.len(), size_of_val(&hash)];
+            let has_room = room.take(STATUS_WORDS, &lengths);
             if has_room {
-                room -= STATUS_WORDS + words;
-                listed.push((entry.name.clone(), entry.program.clone()));
+                listed.push((entry.name.clone(), entry.program.clone(), hash));
             }
             has_room
         })?;
 
         results.set_is_all(is_all);
         let mut entries = results.init_entries(listed.len() as u32);
-        for (i, (name, program)) in listed.iter().enumerate() {
+        for (i, (name, program, hash)) in listed.iter().enumerate() {
             let mut entry = entries.reborrow().get(i as u32);
             entry.set_name(name);
             entry.set_program(program);
+            if let Some(hash) = hash {
+                entry.set_installed(hash);
+            }
             entry.set_is_running(self.running.has(name));
         }
         Ok(())
@@ -454,8 +517,8 @@ impl launcher::Server for Service {
         if self.running.has(name) {
             return Err(Exception::failed("its program runs"));
         }
-        self.entries.remove(name)?;
-        self.entries.save()
+        self.entries.remove(&self.storage, name)?;
+        self.storage.save()
     }
 
     fn usage(
@@ -465,10 +528,86 @@ impl launcher::Server for Service {
         mut results: methods::usage_results::Builder,
         _: &mut Gives,
     ) -> Result<(), Exception> {
-        let entry = self.entries.find(name(params.get_name())?)?;
-        let (used, limit) = self.entries.usage(&entry)?;
+        let name = name(params.get_name())?;
+        let entry = self.entries.find(&self.storage, name)?;
+        let (used, limit) = self.storage.usage(entry.account.number())?;
         results.set_used(used);
         results.set_limit(limit);
+        Ok(())
+    }
+
+    fn install(
+        &mut self,
+        _: &Request,
+        params: methods::install_params::Reader,
+        mut results: methods::install_results::Builder,
+        gives: &mut Gives,
+    ) -> Result<(), Exception> {
+        let manifest = params.get_manifest()?;
+        let size = params.get_image_size();
+        let (program, writer) = self.programs.install(&self.storage, manifest, size)?;
+        results.set_program(&program);
+        if let Some(writer) = writer {
+            results.give_image(gives, Give::copy(writer));
+        }
+        Ok(())
+    }
+
+    fn complete_install(
+        &mut self,
+        _: &Request,
+        params: methods::complete_install_params::Reader,
+        _: methods::complete_install_results::Builder,
+        _: &mut Gives,
+    ) -> Result<(), Exception> {
+        let program = program_hash(params.get_program())?;
+        self.programs.complete(&self.storage, &program)?;
+        self.storage.save()
+    }
+
+    fn uninstall(
+        &mut self,
+        _: &Request,
+        params: methods::uninstall_params::Reader,
+        _: methods::uninstall_results::Builder,
+        _: &mut Gives,
+    ) -> Result<(), Exception> {
+        let program = program_hash(params.get_program())?;
+        self.programs.uninstall(&self.storage, &program)?;
+        self.storage.save()
+    }
+
+    fn installed(
+        &mut self,
+        _: &Request,
+        params: methods::installed_params::Reader,
+        mut results: methods::installed_results::Builder,
+        _: &mut Gives,
+    ) -> Result<(), Exception> {
+        let after = match params.get_after()? {
+            [] => None,
+            hash => Some(program_hash(Ok(hash))?),
+        };
+        let mut room = ListRoom::new();
+        let mut listed = Vec::new();
+        let is_all = self
+            .programs
+            .list(&self.storage, after.as_ref(), |program| {
+                let lengths = [program.name.len(), program.hash.len()];
+                let has_room = room.take(INSTALLED_WORDS, &lengths);
+                if has_room {
+                    listed.push((program.hash, program.name.clone()));
+                }
+                has_room
+            })?;
+
+        results.set_is_all(is_all);
+        let mut programs = results.init_programs(listed.len() as u32);
+        for (i, (hash, name)) in listed.iter().enumerate() {
+            let mut program = programs.reborrow().get(i as u32);
+            program.set_hash(hash);
+            program.set_name(name);
+        }
         Ok(())
     }
 }

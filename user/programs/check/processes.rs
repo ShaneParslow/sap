@@ -564,7 +564,7 @@ pub fn crash(cap: usize) -> Result<(), usize> {
 }
 
 /// How an instance ended, as `wait` reports it.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Ended {
     Exited(u64),
     Faulted(u64),

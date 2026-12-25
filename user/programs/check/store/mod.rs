@@ -23,6 +23,7 @@ use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::slots::{self, OwnedSlot, slot};
 use sap_rt::{endpoint, println};
 
+pub use self::blob::WRITTEN;
 use self::blob::check_blobs;
 use self::channel::check_channel;
 pub use self::saved::check_saved;

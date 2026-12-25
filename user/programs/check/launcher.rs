@@ -44,16 +44,16 @@ const WORDS: [u64; MAX_MESSAGE_LENGTH] = [0; MAX_MESSAGE_LENGTH];
 const THREAD: usize = 0x11_0000_0000;
 
 /// A launcher that runs.
-struct Launcher {
+pub struct Launcher {
     /// The supervisor's handle to it, and after it the launcher's export.
     handle: usize,
-    export: usize,
+    pub export: usize,
 }
 
 impl Launcher {
     /// Start one with the storage account in slot `state` as its state, and the one
     /// in slot `temporary` for its programs' temporary ones.
-    fn start(info: &Env, state: usize, temporary: usize) -> Self {
+    pub fn start(info: &Env, state: usize, temporary: usize) -> Self {
         let mut scratch = [0u64; 16];
         let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
         let mut message = Builder::new(&mut allocator);
@@ -89,7 +89,7 @@ impl Launcher {
     }
 
     /// End it in the middle of whatever it does.
-    fn stop(self) {
+    pub fn stop(self) {
         stop(self.handle);
         assert_eq!(wait(self.handle), Ok(Ended::Stopped));
         slots::free_range(self.handle, 2);
@@ -102,7 +102,7 @@ impl Launcher {
         slots::free_range(self.handle, 2);
     }
 
-    fn client(&self) -> launcher::Client<Object> {
+    pub fn client(&self) -> launcher::Client<Object> {
         launcher::Client(Object::new(self.export))
     }
 
@@ -121,7 +121,7 @@ impl Launcher {
         let mut words = WORDS;
         let added = self.client().add(&mut words, |mut params, _| {
             params.set_name(name);
-            params.set_program(program);
+            params.reborrow().init_program().set_boot(program);
             params.set_storage(storage);
             params.set_temporary(temporary);
             params.set_settings(settings);
@@ -129,7 +129,7 @@ impl Launcher {
         added.map(drop)
     }
 
-    fn run(&self, name: &str) -> Result<Ended, Error> {
+    pub fn run(&self, name: &str) -> Result<Ended, Error> {
         let mut words = WORDS;
         let mut client = self.client();
         let reply = client.run(&mut words, |mut params, _| params.set_name(name))?;
@@ -193,7 +193,7 @@ impl Launcher {
         }
     }
 
-    fn remove(&self, name: &str) -> Result<(), Error> {
+    pub fn remove(&self, name: &str) -> Result<(), Error> {
         let mut words = WORDS;
         let mut client = self.client();
         let removed = client.remove(&mut words, |mut params, _| params.set_name(name));
