@@ -25,7 +25,7 @@ use sap_virtio::device;
 
 use crate::components::virtio_block_capnp::virtio_block_bootstrap;
 use crate::components::virtio_serial_capnp::virtio_serial_bootstrap;
-use crate::machine::{self, DmaMemory, Machine};
+use crate::machine::{self, DmaMemory, Machine, PAGE};
 use crate::virtio::Found;
 
 /// The memory of a driver, in bytes.
@@ -44,8 +44,8 @@ pub struct Driver<'a> {
     /// The id of the interface it serves the device with, and whether on channels too.
     interface: u64,
     takes_channels: bool,
-    /// Its bootstrap message.
-    bootstrap: Vec<u8>,
+    /// Its bootstrap message, for a device whose registers are at an offset in their page.
+    bootstrap: fn(u32) -> Vec<u8>,
 }
 
 /// The driver of virtio block devices, whose image has `image_hash`.
@@ -57,14 +57,7 @@ pub fn block(image_hash: &[u8]) -> Driver<'_> {
         pages: 2,
         interface: block_capnp::block_device::TYPE_ID,
         takes_channels: true,
-        bootstrap: message::<virtio_block_bootstrap::Owned>(|mut root| {
-            root.set_endpoint(0);
-            root.set_registers(1);
-            root.set_interrupt(2);
-            root.set_queue(3);
-            root.set_buffer(4);
-            root.set_log(5);
-        }),
+        bootstrap: block_bootstrap,
     }
 }
 
@@ -77,17 +70,34 @@ pub fn serial(image_hash: &[u8]) -> Driver<'_> {
         pages: 4,
         interface: serial_capnp::serial_port::TYPE_ID,
         takes_channels: false,
-        bootstrap: message::<virtio_serial_bootstrap::Owned>(|mut root| {
-            root.set_endpoint(0);
-            root.set_registers(1);
-            root.set_interrupt(2);
-            root.set_events(3);
-            root.set_requests(4);
-            root.set_input(5);
-            root.set_output(6);
-            root.set_log(7);
-        }),
+        bootstrap: serial_bootstrap,
     }
+}
+
+fn block_bootstrap(registers_offset: u32) -> Vec<u8> {
+    message::<virtio_block_bootstrap::Owned>(|mut root| {
+        root.set_endpoint(0);
+        root.set_registers(1);
+        root.set_registers_offset(registers_offset);
+        root.set_interrupt(2);
+        root.set_queue(3);
+        root.set_buffer(4);
+        root.set_log(5);
+    })
+}
+
+fn serial_bootstrap(registers_offset: u32) -> Vec<u8> {
+    message::<virtio_serial_bootstrap::Owned>(|mut root| {
+        root.set_endpoint(0);
+        root.set_registers(1);
+        root.set_registers_offset(registers_offset);
+        root.set_interrupt(2);
+        root.set_events(3);
+        root.set_requests(4);
+        root.set_input(5);
+        root.set_output(6);
+        root.set_log(7);
+    })
 }
 
 /// The message whose root `build` writes.
@@ -128,7 +138,7 @@ impl Driver<'_> {
         device: &Found,
         number: usize,
     ) -> Result<usize, Error> {
-        let mut passed = vec![device.registers.frame, machine.interrupt(device.line)?];
+        let mut passed = vec![device.page.frame, machine.interrupt(device.line)?];
         for _ in 0..self.pages {
             passed.push(memory.frame()?);
         }
@@ -147,7 +157,7 @@ impl Driver<'_> {
         });
         let mut words = [0; MAX_MESSAGE_LENGTH];
         let started = supervisor.start(&mut words, |mut params, gives| {
-            self.describe(params.reborrow().init_component(), number);
+            self.describe(params.reborrow().init_component(), device, number);
             let mut list = params.init_passed(passed.len() as u32);
             for (i, &cap) in passed.iter().enumerate() {
                 let mut entry = list.reborrow().get(i as u32);
@@ -169,8 +179,8 @@ impl Driver<'_> {
         device
     }
 
-    /// Write into `component` this driver for device `number` of its kind.
-    fn describe(&self, mut component: component::Builder, number: usize) {
+    /// Write into `component` this driver for `device`, number `number` of its kind.
+    fn describe(&self, mut component: component::Builder, device: &Found, number: usize) {
         component.set_name(format!("{}{number}", self.name));
         component.set_image_hash(self.image_hash);
         component.set_on_end(OnEnd::Restart);
@@ -178,7 +188,8 @@ impl Driver<'_> {
         set_limits(component.reborrow().init_limits());
         // With the parameters that a native program has unless it says otherwise.
         component.set_format(native_capnp::FORMAT);
-        component.set_bootstrap(&self.bootstrap);
+        let registers_offset = (device.address % PAGE) as u32;
+        component.set_bootstrap(&(self.bootstrap)(registers_offset));
 
         let mut export = component.reborrow().init_exports(1).get(0);
         export.set_name("device");

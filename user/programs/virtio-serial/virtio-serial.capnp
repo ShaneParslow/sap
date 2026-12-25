@@ -29,4 +29,6 @@ struct VirtioSerialBootstrap $Component.program("virtio-serial")
   input @5 :UInt32 $Component.argument("");
   output @6 :UInt32 $Component.argument("");
   log @7 :UInt32 $Component.interface("system/log.capnp:Log");
+  # Where they start in the page, in bytes. Other devices' may be in it too.
+  registersOffset @8 :UInt32;
 }

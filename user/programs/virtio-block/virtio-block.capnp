@@ -27,4 +27,6 @@ struct VirtioBlockBootstrap $Component.program("virtio-block")
   queue @3 :UInt32 $Component.argument("");
   buffer @4 :UInt32 $Component.argument("");
   log @5 :UInt32 $Component.interface("system/log.capnp:Log");
+  # Where they start in the page, in bytes. Other devices' may be in it too.
+  registersOffset @6 :UInt32;
 }

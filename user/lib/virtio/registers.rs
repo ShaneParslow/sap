@@ -77,7 +77,7 @@ pub struct Registers {
 }
 
 impl Registers {
-    /// The registers in the page mapped at `address`.
+    /// The registers mapped at `address`.
     ///
     /// # Safety
     /// They must stay mapped, readable and writable, while this is used, and be

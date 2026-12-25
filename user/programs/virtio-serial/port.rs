@@ -68,8 +68,10 @@ const EVENTS: usize = Queue::SIZE as usize;
 
 /// The capabilities a port is made of.
 pub struct Parts {
-    /// The frame with its registers, and the handler of its interrupt.
+    /// The frame with its registers, where they are in it, and the handler of its
+    /// interrupt.
     pub registers: usize,
+    pub registers_offset: usize,
     pub interrupt: usize,
     /// The notification that the program's thread waits on.
     pub notification: usize,
@@ -163,7 +165,7 @@ impl Port {
         let granted = rights::READ | rights::WRITE;
         let registers = mapping::map_for_good(&[parts.registers], granted)?;
         // SAFETY: the page is mapped for good, and holds a device's registers.
-        let registers = unsafe { Registers::new(registers) };
+        let registers = unsafe { Registers::new(registers + parts.registers_offset) };
         if registers.device() != Some(device::CONSOLE) {
             return Err(StartError::NotSerial);
         }

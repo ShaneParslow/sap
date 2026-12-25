@@ -67,6 +67,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let objects = Objects::new();
     let port = Port::start(Parts {
         registers: import(bootstrap.get_registers()),
+        registers_offset: bootstrap.get_registers_offset() as usize,
         interrupt: import(bootstrap.get_interrupt()),
         notification: objects.notification,
         events: import(bootstrap.get_events()),

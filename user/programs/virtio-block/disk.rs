@@ -64,8 +64,10 @@ const UNWRITTEN: u8 = 0xff;
 
 /// The capabilities a disk is made of.
 pub struct Parts {
-    /// The frame with its registers, and the handler of its interrupt.
+    /// The frame with its registers, where they are in it, and the handler of its
+    /// interrupt.
     pub registers: usize,
+    pub registers_offset: usize,
     pub interrupt: usize,
     /// Two frames of RAM for the device: for the queue, the header and the
     /// status; and for blocks.
@@ -138,7 +140,7 @@ impl Disk {
         let buffer_at = queue_at + PAGE;
 
         // SAFETY: the page is mapped for good, and holds a device's registers.
-        let registers = unsafe { Registers::new(registers) };
+        let registers = unsafe { Registers::new(registers + parts.registers_offset) };
         if registers.device() != Some(device::BLOCK) {
             return Err(StartError::NotADisk);
         }

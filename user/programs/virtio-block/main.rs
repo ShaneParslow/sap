@@ -69,6 +69,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let (reply, notification) = new_objects();
     let disk = Disk::start(Parts {
         registers: import(bootstrap.get_registers()),
+        registers_offset: bootstrap.get_registers_offset() as usize,
         interrupt: import(bootstrap.get_interrupt()),
         queue: import(bootstrap.get_queue()),
         buffer: import(bootstrap.get_buffer()),
