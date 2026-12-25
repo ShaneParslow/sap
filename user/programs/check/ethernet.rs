@@ -36,7 +36,7 @@ pub fn check_ethernet(info: &Env) {
     let manager = Manager::start(info);
     let Some(device) = device(&manager) else {
         manager.stop();
-        println!("no Ethernet device to check");
+        println!("missing device: an Ethernet device");
         return;
     };
     let device = device.number();

@@ -50,7 +50,8 @@ pub fn registers(info: &BootInfo) {
     let has_clock = read_device_tree(info, tables);
     if !has_clock {
         ok("revoke", slot(parent).revoke());
-        println!("device tree reaches user mode; no clock to test device memory with");
+        println!("device tree reaches user mode");
+        println!("missing device: a clock, to test device memory with");
         return;
     }
 
@@ -121,7 +122,7 @@ pub fn interrupts(info: &BootInfo) {
     make_many(parent, object::PAGE_TABLE, tables, 2);
     if !read_device_tree(info, tables) {
         ok("revoke", slot(parent).revoke());
-        println!("no clock to test interrupts with");
+        println!("missing device: a clock, to test interrupts with");
         return;
     }
     let (first, region) = device_region(info, CLOCK_ADDRESS);

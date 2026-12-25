@@ -93,7 +93,7 @@ pub fn check_random(info: &Env) {
     if has_device {
         println!("random bytes come from the machine's device, and never twice");
     } else {
-        println!("no random device, and so no random bytes");
+        println!("missing device: a random device");
     }
 }
 

@@ -117,7 +117,7 @@ pub fn check_saved(info: &Env) {
     let manager = Manager::start(info);
     if manager.count() == 0 {
         manager.stop();
-        println!("no disk to check a store on");
+        println!("missing device: a disk, to check a store on");
         return;
     }
 

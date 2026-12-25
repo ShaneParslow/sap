@@ -157,7 +157,7 @@ pub fn check_disk(info: &Env) {
     refused("a disk there isn't", manager.disk(count));
     if count == 0 {
         manager.stop();
-        println!("no disk to check");
+        println!("missing device: a disk");
         return;
     }
 

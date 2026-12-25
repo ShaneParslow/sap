@@ -30,8 +30,12 @@
 # The machine is that of tools/qemu.sh, which SAP_QEMU_MEMORY is for, with an
 # empty disk.
 #
-# The last line says how it ended: PASS, FAIL, IDLE, SILENT or LIMIT, with
-# the time taken. The exit status is 0 only for PASS.
+# A test that can't find the device it is for says `missing device: ...` and goes on, as
+# machines differ. This one has them all, so that counts as a failure here, unless
+# SAP_MISSING_DEVICES=1.
+#
+# The last line says how it ended: PASS, FAIL, MISSING (a device), IDLE, SILENT or LIMIT,
+# with the time taken. The exit status is 0 only for PASS.
 set -euo pipefail
 
 # The whole script is one function, read before it runs, so editing the
@@ -170,9 +174,12 @@ main() {
 
   elapsed=$(($(date +%s) - start))
   tail -n 5 "$run/log"
+  if [ "$verdict" = PASS ] && [ "${SAP_MISSING_DEVICES:-0}" != 1 ] &&
+    grep -a "missing device: " "$run/log"; then
+    verdict=MISSING
+  fi
   echo "$verdict $label after ${elapsed}s (log: $run/log)"
   [ "$verdict" = PASS ]
 }
 
-main "$@"
-exit
+main "$@"; exit

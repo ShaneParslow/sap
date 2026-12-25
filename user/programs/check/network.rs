@@ -103,7 +103,7 @@ pub fn check_network(info: &Env) {
     }
     manager.stop();
     if !has_device {
-        println!("no Ethernet device, and so no network");
+        println!("missing device: an Ethernet device, to check the network on");
     }
 }
 
