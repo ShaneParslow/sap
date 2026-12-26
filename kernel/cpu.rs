@@ -8,14 +8,12 @@
 //! are started (design/multicore.md in sap-docs, step 5).
 
 use core::mem::offset_of;
-use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::{AtomicU32, AtomicUsize};
 
 use crate::clock::Clock;
-use crate::global::Global;
 use crate::sched::Scheduler;
 
-/// One CPU's own. The other CPUs may look at it, so all of it is atomic or a `Global`,
-/// which only its own CPU gets at.
+/// One CPU's own. The other CPUs may look at it, so all of it is atomic or has a lock.
 #[repr(C)]
 pub struct Cpu {
     /// The end of its kernel stack, from where it grows down. The stack holds nothing
@@ -23,11 +21,13 @@ pub struct Cpu {
     /// can only reach a little way into this.
     stack_top: *const u8,
     /// Which thread it runs, and which are waiting to.
-    pub scheduler: Global<Scheduler>,
+    pub scheduler: Scheduler,
     /// When its timer interrupts next, and why.
     pub clock: Clock,
     /// How often long operations have looked whether to stop (`crate::preempt`).
     pub preemption_checks: AtomicUsize,
+    /// The ranks of the locks it has, a bit for each, in debug builds (`crate::lock`).
+    pub locks_held: AtomicU32,
 }
 
 /// Where the entry code finds the stack.
@@ -44,9 +44,10 @@ unsafe extern "C" {
 /// The one that the machine starts with.
 static BOOT: Cpu = Cpu {
     stack_top: &raw const __boot_stack_top,
-    scheduler: Global::new(Scheduler::new()),
+    scheduler: Scheduler::new(),
     clock: Clock::new(),
     preemption_checks: AtomicUsize::new(0),
+    locks_held: AtomicU32::new(0),
 };
 
 /// Have the CPU that boots know its `Cpu`. Call before anything else: most of the kernel

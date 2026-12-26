@@ -10,16 +10,21 @@
 //! So a reply object is in one of three states: free, lent to a receiver
 //! that waits, or linked to a caller that waits. Lent, the object and the
 //! receiver's TCB (`ipc_reply`) point at each other; linked, the object and
-//! the caller's TCB (`blocked_on`) do. The functions here keep both ends of
+//! the caller's TCB (what it waits on) do. The functions here keep both ends of
 //! those links; `send` and `recv` (`super`) decide when.
+//!
+//! Both ends of a link change only with the object's lock (`LockedReply`),
+//! which also protects the registers of a caller that waits.
 
 use core::ptr;
+use core::sync::atomic::Ordering;
 
 use sap_abi::error;
 use sap_abi::message::MessageInfo;
 use sap_abi::syscall::register::ipc::INFO;
 
 use super::transfer::{set_error, transfer};
+use crate::lock::{Held, Lock, rank};
 use crate::sched;
 use crate::thread::{Tcb, ThreadState};
 
@@ -29,70 +34,125 @@ pub const REPLY_BITS: usize = 5;
 /// A reply object, a kernel object holding one caller's wait for an answer.
 #[repr(C)]
 pub struct Reply {
-    /// The caller waiting for an answer through this object, or null.
-    pub(super) caller: *mut Tcb,
+    lock: Lock<{ rank::REPLY }>,
+    /// Whether the last capability to it is gone.
+    is_dead: bool,
     /// Whether the answer may carry capabilities: the caller's capability
     /// had GRANT_REPLY.
-    pub(super) grant: bool,
+    grant: bool,
+    /// The caller waiting for an answer through this object, or null.
+    pub(super) caller: *mut Tcb,
     /// The receiver this object is lent to while it waits in RECV, or null.
     pub(super) receiver: *mut Tcb,
 }
 
 const _: () = assert!(core::mem::size_of::<Reply>() <= 1 << REPLY_BITS);
 
-/// Whether `reply` is lent to a receiver or holds a waiting caller. Lending
-/// it again would strand that caller, or, if another receiver waits with
-/// it, the caller of whichever message reaches that receiver second.
-///
-/// # Safety
-/// `reply` must be a live reply object.
-pub(super) unsafe fn in_use(reply: *mut Reply) -> bool {
-    // SAFETY: per the caller's guarantee; two fields, read by value.
-    let (caller, receiver) = unsafe { ((*reply).caller, (*reply).receiver) };
-    !caller.is_null() || !receiver.is_null()
+/// A live reply object and its lock, held until this is dropped.
+pub(super) struct LockedReply {
+    reply: *mut Reply,
+    _held: Held<'static>,
 }
 
-/// Lend `reply` to `receiver`, about to wait for a message.
-///
-/// # Safety
-/// `reply` must be a live reply object not in use, and `receiver` a live
-/// TCB holding none.
-pub(super) unsafe fn lend(reply: *mut Reply, receiver: *mut Tcb) {
-    // SAFETY: both are live (caller's guarantee); one field each.
-    unsafe {
-        (*reply).receiver = receiver;
-        (*receiver).ipc_reply = reply;
+impl LockedReply {
+    /// Take the lock of `reply`.
+    ///
+    /// # Safety
+    /// `reply` must be a live reply object, and stay one while this is held.
+    pub(super) unsafe fn hold(reply: *mut Reply) -> LockedReply {
+        // SAFETY: `reply` is live (caller's guarantee); a reference to the lock
+        // alone, which is only ever used by shared ones.
+        let lock = unsafe { &(*reply).lock };
+        LockedReply {
+            reply,
+            _held: lock.hold(),
+        }
+    }
+
+    /// The object's address, which a caller waits on.
+    pub(super) fn address(&self) -> usize {
+        self.reply as usize
+    }
+
+    /// Whether its last capability was deleted since it was looked up.
+    pub(super) fn is_dead(&self) -> bool {
+        // SAFETY: the object is live and locked; one field.
+        unsafe { (*self.reply).is_dead }
+    }
+
+    /// Whether it is lent to a receiver or holds a waiting caller. Lending
+    /// it again would strand that caller, or, if another receiver waits with
+    /// it, the caller of whichever message reaches that receiver second.
+    pub(super) fn in_use(&self) -> bool {
+        // SAFETY: the object is live and locked; two fields, read by value.
+        let (caller, receiver) = unsafe { ((*self.reply).caller, (*self.reply).receiver) };
+        !caller.is_null() || !receiver.is_null()
+    }
+
+    /// Lend it to `receiver`, which waits for a message.
+    ///
+    /// # Safety
+    /// It must not be in use, and `receiver` be a live TCB holding none, whose
+    /// endpoint's lock is held.
+    pub(super) unsafe fn lend(&self, receiver: *mut Tcb) {
+        // SAFETY: both are live (caller's guarantee); one field each.
+        unsafe {
+            (*self.reply).receiver = receiver;
+            (*receiver).ipc_reply.store(self.reply, Ordering::Relaxed);
+        }
+    }
+
+    /// Take it back from `receiver`, which it is lent to, as that stops
+    /// waiting.
+    ///
+    /// # Safety
+    /// `receiver` must be the live TCB that it is lent to.
+    pub(super) unsafe fn take_back(&self, receiver: *mut Tcb) {
+        // SAFETY: both are live (caller's guarantee); one field each.
+        unsafe {
+            (*self.reply).receiver = ptr::null_mut();
+            (*receiver)
+                .ipc_reply
+                .store(ptr::null_mut(), Ordering::Relaxed);
+        }
+    }
+
+    /// Make it the way to answer `caller`, whose CALL was just delivered;
+    /// `grant` is whether the answer may carry capabilities. The caller's own
+    /// end of the link, that it is blocked on the object, is for `super` to set.
+    ///
+    /// # Safety
+    /// It must not be in use, and `caller` be a live TCB that is blocked on it
+    /// before its lock is given back.
+    pub(super) unsafe fn link_caller(&self, caller: *mut Tcb, grant: bool) {
+        // SAFETY: the object is live and locked; two fields.
+        unsafe {
+            (*self.reply).caller = caller;
+            (*self.reply).grant = grant;
+        }
     }
 }
 
-/// Take back the reply object `receiver` was lent, as it stops waiting.
-/// Returns it, or null if there was none.
+/// The reply object that `receiver`, waiting in RECV, has lent, if any.
 ///
 /// # Safety
-/// `receiver` must be a live TCB.
-pub(super) unsafe fn take_back(receiver: *mut Tcb) -> *mut Reply {
+/// `receiver` must be a live TCB in the queue of an endpoint whose lock is
+/// held.
+pub(super) unsafe fn lent_by(receiver: *mut Tcb) -> Option<LockedReply> {
     // SAFETY: per the caller's guarantee; one field.
-    let reply = unsafe { ptr::replace(&raw mut (*receiver).ipc_reply, ptr::null_mut()) };
-    if !reply.is_null() {
-        // SAFETY: a lent reply object is live; one field.
-        unsafe { (*reply).receiver = ptr::null_mut() };
+    let reply = unsafe { (*receiver).ipc_reply.load(Ordering::Relaxed) };
+    if reply.is_null() {
+        return None;
     }
-    reply
-}
 
-/// Make `reply` the way to answer `caller`, whose CALL was just delivered;
-/// `grant` is whether the answer may carry capabilities. The caller's own
-/// end of the link, that it is blocked on `reply`, is for `super` to set.
-///
-/// # Safety
-/// `reply` must be a live reply object not in use, and `caller` a live TCB
-/// that is blocked on `reply` before anything else runs.
-pub(super) unsafe fn link_caller(reply: *mut Reply, caller: *mut Tcb, grant: bool) {
-    // SAFETY: `reply` is live (caller's guarantee); two fields.
-    unsafe {
-        (*reply).caller = caller;
-        (*reply).grant = grant;
-    }
+    // SAFETY: it was lent a moment ago, and what this CPU found isn't reused
+    // while it is in the kernel.
+    let locked = unsafe { LockedReply::hold(reply) };
+    // Its last capability may have been deleted before the lock was taken, which
+    // took it from the receiver (`finalise`).
+    // SAFETY: live and locked; one field.
+    let is_lent = unsafe { (*reply).receiver } == receiver;
+    is_lent.then_some(locked)
 }
 
 /// Answer the caller waiting on `reply` with the replier's message, and wake
@@ -104,7 +164,9 @@ pub(super) unsafe fn link_caller(reply: *mut Reply, caller: *mut Tcb, grant: boo
 /// `reply` must be a live reply object and `replier` a live TCB, with no
 /// reference to its registers live.
 pub unsafe fn answer(reply: *mut Reply, replier: *mut Tcb) {
-    // SAFETY: `reply` is live (caller's guarantee); one field.
+    // SAFETY: `reply` is live (caller's guarantee).
+    let _locked = unsafe { LockedReply::hold(reply) };
+    // SAFETY: as above; one field.
     let caller = unsafe { ptr::replace(&raw mut (*reply).caller, ptr::null_mut()) };
     if caller.is_null() {
         return;
@@ -112,15 +174,13 @@ pub unsafe fn answer(reply: *mut Reply, replier: *mut Tcb) {
 
     // The caller waits for the reply, so it isn't the replier.
     // SAFETY: a reply object's caller is live; one field.
-    unsafe { (*caller).blocked_on = 0 };
-    // SAFETY: as above.
     let faulted = unsafe { (*caller).fault.is_some() };
     if faulted {
         // SAFETY: `replier` is live, its registers referred to by nothing
         // else; one read.
         let label = MessageInfo::from_register(unsafe { (*replier).context.arg(INFO) }).label();
-        // SAFETY: the caller is live, waiting for its fault's reply, and on
-        // no queue.
+        // SAFETY: the caller is live, waiting for its fault's reply with the
+        // lock of what it waits on held, and on no queue.
         unsafe { crate::fault::answered(caller, label) };
         return;
     }
@@ -133,18 +193,27 @@ pub unsafe fn answer(reply: *mut Reply, replier: *mut Tcb) {
     unsafe { sched::make_runnable(caller) };
 }
 
-/// Stop `tcb` waiting for an answer, as when it is suspended or deleted:
-/// unlink it from its reply object, so a later REPLY finds nobody.
+/// Stop `tcb` waiting for an answer through `reply`, as when it is suspended
+/// or deleted: unlink it from the object, so a later REPLY finds nobody, and
+/// leave it inactive. Returns false, with nothing done, if it doesn't wait
+/// there any more.
 ///
 /// # Safety
-/// `tcb` must be live and blocked on reply.
-pub unsafe fn cancel(tcb: *mut Tcb) {
-    // SAFETY: per the caller's guarantee; one field.
-    let reply = unsafe { (*tcb).blocked_on } as *mut Reply;
-    // SAFETY: the reply object a caller waits on is live; one field.
-    unsafe { (*reply).caller = ptr::null_mut() };
+/// `tcb` must be a live TCB that was found blocked on `reply`, and `reply`
+/// a live reply object.
+pub unsafe fn cancel(tcb: *mut Tcb, reply: *mut Reply) -> bool {
+    // SAFETY: `reply` is live (caller's guarantee).
+    let locked = unsafe { LockedReply::hold(reply) };
     // SAFETY: `tcb` is live; one field.
-    unsafe { (*tcb).blocked_on = 0 };
+    let activity = unsafe { &(*tcb).activity };
+    if activity.get() != (ThreadState::BlockedOnReply, locked.address()) {
+        return false;
+    }
+
+    // SAFETY: `reply` is live and locked; one field.
+    unsafe { (*reply).caller = ptr::null_mut() };
+    activity.set(ThreadState::Inactive, 0);
+    true
 }
 
 /// Unlink `reply` from every thread before its memory can be reused, when
@@ -155,19 +224,22 @@ pub unsafe fn cancel(tcb: *mut Tcb) {
 /// # Safety
 /// `reply` must be a live reply object.
 pub unsafe fn finalise(reply: *mut Reply) {
-    // SAFETY: per the caller's guarantee; one field.
+    // SAFETY: per the caller's guarantee.
+    let locked = unsafe { LockedReply::hold(reply) };
+    // SAFETY: live and locked; one field.
+    unsafe { (*reply).is_dead = true };
+
+    // SAFETY: as above; one field.
     let caller = unsafe { ptr::replace(&raw mut (*reply).caller, ptr::null_mut()) };
     if !caller.is_null() {
         // A reply object's caller is live and blocked on it, so on no queue
         // and nothing refers to its registers.
-        // SAFETY: as above; two fields.
-        unsafe {
-            (*caller).blocked_on = 0;
-            (*caller).state = ThreadState::Inactive;
-        }
         // SAFETY: as above; one field.
         let faulted = unsafe { (*caller).fault.take() };
-        if !faulted {
+        if faulted {
+            // SAFETY: as above; one field.
+            unsafe { (*caller).activity.set(ThreadState::Inactive, 0) };
+        } else {
             // SAFETY: as above.
             unsafe { set_error(caller, error::NO_REPLY) };
             // SAFETY: as above.
@@ -175,10 +247,10 @@ pub unsafe fn finalise(reply: *mut Reply) {
         }
     }
 
-    // SAFETY: `reply` is live; one field.
-    let receiver = unsafe { ptr::replace(&raw mut (*reply).receiver, ptr::null_mut()) };
+    // SAFETY: `reply` is live and locked; one field.
+    let receiver = unsafe { (*reply).receiver };
     if !receiver.is_null() {
-        // SAFETY: a lent reply object's receiver is live; one field.
-        unsafe { (*receiver).ipc_reply = ptr::null_mut() };
+        // SAFETY: the receiver it is lent to is live.
+        unsafe { locked.take_back(receiver) };
     }
 }

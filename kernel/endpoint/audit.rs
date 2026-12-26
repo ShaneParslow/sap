@@ -2,6 +2,7 @@
 //! (`crate::audit`): every link leads to a live thread that points back.
 
 use core::ptr;
+use core::sync::atomic::Ordering;
 
 use sap_abi::object;
 
@@ -46,10 +47,9 @@ pub unsafe fn queue(ep: *mut Endpoint, ledger: &mut Ledger) {
         ledger.entries()[index].waits += 1;
 
         // SAFETY: a live thread (checked above); fields read by value.
-        let (t_state, blocked_on, prev, next) = unsafe {
+        let ((t_state, blocked_on), prev, next) = unsafe {
             (
-                (*thread).state,
-                (*thread).blocked_on,
+                (*thread).activity.get(),
                 (*thread).ipc_prev,
                 (*thread).ipc_next,
             )
@@ -99,8 +99,8 @@ pub unsafe fn reply(reply: *mut Reply, ledger: &Ledger) {
 
     if !caller.is_null() {
         live_thread(ledger, caller, "a reply object's caller");
-        // SAFETY: a live thread (checked above); fields read by value.
-        let (state, blocked_on) = unsafe { ((*caller).state, (*caller).blocked_on) };
+        // SAFETY: a live thread (checked above); one field.
+        let (state, blocked_on) = unsafe { (*caller).activity.get() };
         let waiting = state == ThreadState::BlockedOnReply;
         assert!(waiting, "{at} {reply:p}'s caller isn't waiting for a reply");
         assert!(
@@ -112,7 +112,10 @@ pub unsafe fn reply(reply: *mut Reply, ledger: &Ledger) {
     if !receiver.is_null() {
         live_thread(ledger, receiver, "a reply object's receiver");
         // SAFETY: as above.
-        let (state, lent) = unsafe { ((*receiver).state, (*receiver).ipc_reply) };
+        let (state, lent) = unsafe {
+            let lent = (*receiver).ipc_reply.load(Ordering::Relaxed);
+            ((*receiver).activity.state(), lent)
+        };
         let receiving = state == ThreadState::BlockedOnReceive;
         assert!(
             receiving,

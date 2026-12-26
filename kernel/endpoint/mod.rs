@@ -12,6 +12,16 @@
 //! This file has the two sides of the rendezvous, `send` and `recv`, and
 //! the ways a waiting thread stops waiting: a signal on its bound
 //! notification, being suspended or deleted, or the endpoint going away.
+//!
+//! An endpoint's lock protects its queue, and what the threads in it wait
+//! with: their registers and the `ipc_` fields of their TCBs. A thread starts
+//! and stops waiting only with the lock of the object it waits on, so whoever
+//! has that finds the thread either waiting, with all that goes with it, or
+//! not. The locks are taken in the order notification, endpoint, reply object,
+//! scheduler (`crate::lock`).
+//!
+//! TODO: messages with capabilities need the lock on capabilities, which comes
+//! before all of these (design/multicore.md in sap-docs, step 4).
 
 mod queue;
 pub mod reply;
@@ -27,19 +37,26 @@ use sap_abi::error;
 use sap_abi::message::MessageInfo;
 use sap_abi::syscall::recv_source;
 
-use crate::sched;
-use crate::thread::{Tcb, ThreadState};
+use crate::lock::{Held, Lock, rank};
+use crate::thread::{self, Tcb, ThreadState};
+use crate::{notification, sched};
 use queue::{dequeue, enqueue, first_in};
+use reply::LockedReply;
 use transfer::{received, transfer};
 
 /// log2 of an endpoint's size in memory.
-pub const ENDPOINT_BITS: usize = 4;
+pub const ENDPOINT_BITS: usize = 5;
 
 /// An endpoint, a kernel object threads meet at to pass messages. It
 /// stores no messages: a thread whose partner hasn't come waits in the
 /// queue, its message still in its own registers and IPC buffer.
 #[repr(C)]
 pub struct Endpoint {
+    lock: Lock<{ rank::ENDPOINT }>,
+    /// Whether its last capability is being deleted, or is gone: nobody waits
+    /// here any more. Who comes with a capability that they looked up before
+    /// starts the system call again, and won't find it.
+    is_dead: bool,
     /// The first waiting thread, or null; its state says whether the queue
     /// is of senders or receivers.
     head: *mut Tcb,
@@ -56,6 +73,17 @@ pub struct Rights {
     pub grant: bool,
     /// The reply to this call may carry capabilities.
     pub grant_reply: bool,
+}
+
+/// Take the lock of `ep`, until the result is dropped.
+///
+/// # Safety
+/// `ep` must be a live endpoint, and stay one while the lock is held.
+unsafe fn hold(ep: *mut Endpoint) -> Held<'static> {
+    // SAFETY: `ep` is live (caller's guarantee); a reference to the lock alone,
+    // which is only ever used by shared ones.
+    let lock = unsafe { &(*ep).lock };
+    lock.hold()
 }
 
 /// Send the running thread's message to `ep`: the SEND, NB_SEND and CALL
@@ -79,23 +107,24 @@ pub unsafe fn send(
     blocking: bool,
 ) {
     // SAFETY: `ep` is live (caller's guarantee).
+    let _held = unsafe { hold(ep) };
+    // SAFETY: as above; one field.
+    if unsafe { (*ep).is_dead } {
+        // SAFETY: `sender` is live, its registers referred to by nothing else.
+        unsafe { thread::start_over(sender) };
+        return;
+    }
+
+    // SAFETY: as above.
     let receiver = unsafe { first_in(ep, ThreadState::BlockedOnReceive) };
-
     if !receiver.is_null() {
-        // Hand the message over; the receiver's lent reply object comes
-        // back for the call. The receiver is blocked, so it isn't `sender`.
-        // SAFETY: `receiver` is in `ep`'s queue.
-        unsafe { dequeue(ep, receiver) };
-        // SAFETY: a queued thread is live.
-        let reply = unsafe { reply::take_back(receiver) };
-
-        // SAFETY: distinct live TCBs; nothing refers to their registers.
-        unsafe { transfer(sender, receiver, badge, rights.grant) };
-        // SAFETY: `receiver` is live and, dequeued, on no queue.
-        unsafe { sched::make_runnable(receiver) };
-        // SAFETY: `sender` is the running thread; `reply` null or live.
-        unsafe { after_delivery(sender, call, rights.grant_reply, reply, true) };
+        // SAFETY: `receiver` is in the queue of `ep`, which is locked.
+        unsafe { hand_over(ep, sender, receiver, badge, rights, call) };
     } else if blocking || call {
+        // SAFETY: `sender` is the live, running thread.
+        if !unsafe { sched::block(sender, ThreadState::BlockedOnSend, ep as usize) } {
+            return;
+        }
         // Wait in the queue with what the message needs.
         // SAFETY: `sender` is live (caller's guarantee); four fields.
         unsafe {
@@ -104,8 +133,6 @@ pub unsafe fn send(
             (*sender).ipc_grant = rights.grant;
             (*sender).ipc_grant_reply = rights.grant_reply;
         }
-        // SAFETY: `sender` is the live, running thread.
-        unsafe { sched::block(sender, ThreadState::BlockedOnSend, ep as usize) };
         // SAFETY: `ep` is live; `sender`, just blocked, is on no queue.
         unsafe { enqueue(ep, sender) };
     } else {
@@ -113,6 +140,56 @@ pub unsafe fn send(
         // SAFETY: `sender` is live, its registers referred to by nothing
         // else.
         unsafe { set_error(sender, error::OK) };
+    }
+}
+
+/// Give the message of `sender`, the running thread, to `receiver`, which
+/// waits in `ep`'s queue: the half of `send` with a receiver there. If the
+/// message is a `call` and the receiver lent a reply object, the sender waits
+/// on that.
+///
+/// # Safety
+/// `ep` must be a live endpoint whose lock is held, `receiver` in its queue,
+/// and `sender` the live, running thread with no reference to its registers
+/// live.
+unsafe fn hand_over(
+    ep: *mut Endpoint,
+    sender: *mut Tcb,
+    receiver: *mut Tcb,
+    badge: u64,
+    rights: Rights,
+    call: bool,
+) {
+    // Locked to the end: once the receiver runs, on another CPU, it may answer,
+    // and has to find the caller.
+    // SAFETY: `receiver` is in the queue of `ep`, whose lock is held.
+    let lent = unsafe { reply::lent_by(receiver) };
+    let answered_through = lent.as_ref().filter(|_| call);
+    if let Some(reply) = answered_through {
+        // SAFETY: `sender` is the live, running thread.
+        if !unsafe { sched::block(sender, ThreadState::BlockedOnReply, reply.address()) } {
+            return;
+        }
+    }
+
+    // The receiver is blocked, so it isn't `sender`.
+    // SAFETY: `receiver` is in `ep`'s queue.
+    unsafe { dequeue(ep, receiver) };
+    if let Some(reply) = &lent {
+        // SAFETY: the receiver, a live TCB, has lent it.
+        unsafe { reply.take_back(receiver) };
+    }
+
+    // SAFETY: distinct live TCBs; nothing refers to their registers.
+    unsafe { transfer(sender, receiver, badge, rights.grant) };
+    // SAFETY: `receiver` is live and, dequeued, on no queue.
+    unsafe { sched::make_runnable(receiver) };
+
+    match answered_through {
+        // SAFETY: just taken back, so not in use; `sender` is blocked on it.
+        Some(reply) => unsafe { reply.link_caller(sender, rights.grant_reply) },
+        // SAFETY: `sender` is the live, running thread.
+        None => unsafe { go_on(sender, call, true) },
     }
 }
 
@@ -130,22 +207,32 @@ pub unsafe fn send(
 /// no reference to its registers live, and `reply` null or a live reply
 /// object.
 pub unsafe fn recv(ep: *mut Endpoint, receiver: *mut Tcb, reply: *mut Reply, blocking: bool) {
-    // Pending signals on the bound notification come first.
-    // SAFETY: `receiver` is live (caller's guarantee); one field.
-    let bound = unsafe { (*receiver).bound_notification };
-    if !bound.is_null() {
-        // SAFETY: a bound notification is live.
-        if let Some(bits) = unsafe { crate::notification::poll(bound) } {
-            // SAFETY: `receiver` is live and running, so on no queue.
-            unsafe { deliver_signal(receiver, bits) };
-            return;
-        }
+    // Pending signals on the bound notification come first. It stays locked
+    // until the thread is in the queue, or a signal in between would find it
+    // neither receiving nor about to look.
+    // SAFETY: `receiver` is live (caller's guarantee).
+    let bound = unsafe { notification::hold_bound(receiver) };
+    if let Some(bits) = bound.as_ref().and_then(|bound| bound.take_signals()) {
+        // SAFETY: `receiver` is live and running, so on no queue.
+        unsafe { deliver_signal(receiver, bits) };
+        return;
     }
 
+    // SAFETY: `ep` is live (caller's guarantee).
+    let _held = unsafe { hold(ep) };
     // SAFETY: `reply`, if not null, is live (caller's guarantee).
-    if !reply.is_null() && unsafe { reply::in_use(reply) } {
+    let reply = (!reply.is_null()).then(|| unsafe { LockedReply::hold(reply) });
+
+    // SAFETY: `ep` is live; one field.
+    let is_dead = unsafe { (*ep).is_dead };
+    if is_dead || reply.as_ref().is_some_and(LockedReply::is_dead) {
         // SAFETY: `receiver` is live, its registers referred to by nothing
         // else.
+        unsafe { thread::start_over(receiver) };
+        return;
+    }
+    if reply.as_ref().is_some_and(LockedReply::in_use) {
+        // SAFETY: as above.
         unsafe { set_error(receiver, error::ILLEGAL_OPERATION) };
         return;
     }
@@ -153,31 +240,19 @@ pub unsafe fn recv(ep: *mut Endpoint, receiver: *mut Tcb, reply: *mut Reply, blo
     // SAFETY: `ep` is live (caller's guarantee).
     let sender = unsafe { first_in(ep, ThreadState::BlockedOnSend) };
     if !sender.is_null() {
-        // The sender is blocked, so it isn't `receiver`.
-        // SAFETY: `sender` is in `ep`'s queue.
-        unsafe { dequeue(ep, sender) };
-        // SAFETY: a queued thread is live; four fields, read by value.
-        let (badge, grant, call, grant_reply) = unsafe {
-            (
-                (*sender).ipc_badge,
-                (*sender).ipc_grant,
-                (*sender).ipc_call,
-                (*sender).ipc_grant_reply,
-            )
-        };
-
-        // SAFETY: distinct live TCBs; nothing refers to their registers.
-        unsafe { transfer(sender, receiver, badge, grant) };
-        // SAFETY: `sender` is live, blocked and, dequeued, on no queue;
-        // `reply` null or live.
-        unsafe { after_delivery(sender, call, grant_reply, reply, false) };
+        // SAFETY: `sender` is in the queue of `ep`, which is locked;
+        // `receiver` is the running thread, and `reply` not in use.
+        unsafe { take_over(ep, receiver, sender, reply) };
     } else if blocking {
-        if !reply.is_null() {
-            // SAFETY: both are live, and `reply` isn't in use (above).
-            unsafe { reply::lend(reply, receiver) };
-        }
         // SAFETY: `receiver` is the live, running thread.
-        unsafe { sched::block(receiver, ThreadState::BlockedOnReceive, ep as usize) };
+        if !unsafe { sched::block(receiver, ThreadState::BlockedOnReceive, ep as usize) } {
+            return;
+        }
+        if let Some(reply) = &reply {
+            // SAFETY: it isn't in use (above), and `receiver` waits on `ep`,
+            // which is locked.
+            unsafe { reply.lend(receiver) };
+        }
         // SAFETY: `ep` is live; `receiver`, just blocked, is on no queue.
         unsafe { enqueue(ep, receiver) };
     } else {
@@ -187,63 +262,78 @@ pub unsafe fn recv(ep: *mut Endpoint, receiver: *mut Tcb, reply: *mut Reply, blo
     }
 }
 
+/// Take the message of `sender`, which waits in `ep`'s queue, for `receiver`,
+/// the running thread: the half of `recv` with a sender there. If the message
+/// is a CALL, the sender goes on to wait on `reply`, if there is one.
+///
+/// # Safety
+/// `ep` must be a live endpoint whose lock is held, `sender` in its queue,
+/// `receiver` the live, running thread with no reference to its registers
+/// live, and `reply` not in use.
+unsafe fn take_over(
+    ep: *mut Endpoint,
+    receiver: *mut Tcb,
+    sender: *mut Tcb,
+    reply: Option<LockedReply>,
+) {
+    // The sender is blocked, so it isn't `receiver`.
+    // SAFETY: `sender` is in `ep`'s queue.
+    unsafe { dequeue(ep, sender) };
+    // SAFETY: a queued thread is live; four fields, read by value.
+    let (badge, grant, call, grant_reply) = unsafe {
+        (
+            (*sender).ipc_badge,
+            (*sender).ipc_grant,
+            (*sender).ipc_call,
+            (*sender).ipc_grant_reply,
+        )
+    };
+
+    // SAFETY: distinct live TCBs; nothing refers to their registers.
+    unsafe { transfer(sender, receiver, badge, grant) };
+    match reply.filter(|_| call) {
+        Some(reply) => {
+            // SAFETY: not in use (caller's guarantee); `sender` waits on it from
+            // here on.
+            unsafe { reply.link_caller(sender, grant_reply) };
+            // SAFETY: `sender` is live, blocked and on no queue; one field.
+            let activity = unsafe { &(*sender).activity };
+            activity.set(ThreadState::BlockedOnReply, reply.address());
+        }
+        // SAFETY: `sender` is live, blocked and, dequeued, on no queue.
+        None => unsafe { go_on(sender, call, false) },
+    }
+}
+
 /// Complete `receiver`'s receive with a signal instead of a message: `bits`
 /// from its bound notification arrive where a message's badge would.
 ///
 /// # Safety
 /// `receiver` must be a live TCB, not queued anywhere, with no reference to
 /// its registers live.
-pub unsafe fn deliver_signal(receiver: *mut Tcb, bits: u64) {
+unsafe fn deliver_signal(receiver: *mut Tcb, bits: u64) {
     // SAFETY: per the caller's guarantee.
     unsafe { received(receiver, bits, MessageInfo(0), recv_source::NOTIFICATION) };
 }
 
-/// Decide what `sender` does once its message is delivered. After a `call`
-/// it waits on `reply` for the answer; if the receiver lent no reply object
-/// it can't be answered, so it continues with the error NO_REPLY. After a
-/// plain send it continues. A faulting thread nobody can answer stays
-/// stopped.
-///
-/// `grant_reply` is whether the answer may carry capabilities.
+/// Let `sender` go on, once its message is delivered, without an answer to
+/// wait for. After a `call` it gets the error NO_REPLY, as the receiver lent no
+/// reply object. A faulting thread, which nobody can answer, stays stopped.
 ///
 /// # Safety
 /// `sender` must be a live TCB, with no reference to its registers live,
-/// and the running thread if `sender_was_running` (otherwise blocked and on
-/// no queue); `reply` null or a live reply object.
-unsafe fn after_delivery(
-    sender: *mut Tcb,
-    call: bool,
-    grant_reply: bool,
-    reply: *mut Reply,
-    sender_was_running: bool,
-) {
-    if call && !reply.is_null() {
-        // SAFETY: both are live (caller's guarantee), and `sender` waits on
-        // `reply` from here on.
-        unsafe { reply::link_caller(reply, sender, grant_reply) };
-        if sender_was_running {
-            // SAFETY: `sender` is the live, running thread.
-            unsafe { sched::block(sender, ThreadState::BlockedOnReply, reply as usize) };
-        } else {
-            // SAFETY: `sender` is live and on no queue; two fields.
-            unsafe {
-                (*sender).state = ThreadState::BlockedOnReply;
-                (*sender).blocked_on = reply as usize;
-            }
-        }
-        return;
-    }
-
+/// and the running thread if `is_running`; otherwise blocked, on no queue, and
+/// with the lock of what it was blocked on held.
+unsafe fn go_on(sender: *mut Tcb, call: bool, is_running: bool) {
     // SAFETY: `sender` is live; one field.
     let faulted = unsafe { (*sender).fault.take() };
     if faulted {
-        // A fault the handler can't answer: the thread stays stopped.
-        if sender_was_running {
+        if is_running {
             // SAFETY: `sender` is the live, running thread.
             unsafe { sched::make_inactive(sender) };
         } else {
             // SAFETY: `sender` is live and on no queue; one field.
-            unsafe { (*sender).state = ThreadState::Inactive };
+            unsafe { (*sender).activity.set(ThreadState::Inactive, 0) };
         }
         return;
     }
@@ -251,77 +341,109 @@ unsafe fn after_delivery(
     let code = if call { error::NO_REPLY } else { error::OK };
     // SAFETY: `sender` is live, its registers referred to by nothing else.
     unsafe { set_error(sender, code) };
-    if !sender_was_running {
+    if !is_running {
         // SAFETY: `sender` is live and on no queue.
         unsafe { sched::make_runnable(sender) };
     }
 }
 
-/// Wake a thread waiting to receive because its bound notification was
-/// signalled (`crate::notification`): it leaves the endpoint's queue, and
-/// its receive completes with the signal's `bits`.
+/// Wake `receiver`, if it waits to receive, because its bound notification was
+/// signalled (`crate::notification`): it leaves the endpoint's queue, and its
+/// receive completes with the signal's `bits`. Returns whether it did.
 ///
 /// # Safety
-/// `receiver` must be live and blocked on receive, with no reference to its
-/// registers live.
-pub unsafe fn wake_bound(receiver: *mut Tcb, bits: u64) {
-    // SAFETY: `receiver` is live and blocked on receive (caller's
-    // guarantee).
-    unsafe { cancel(receiver) };
-    // SAFETY: as above; one field.
-    unsafe { (*receiver).state = ThreadState::Inactive };
+/// `receiver` must be a live TCB whose bound notification's lock is held.
+pub unsafe fn wake_bound(receiver: *mut Tcb, bits: u64) -> bool {
+    // SAFETY: `receiver` is live (caller's guarantee); one field.
+    let activity = unsafe { &(*receiver).activity };
+    let waiting = activity.get();
+    if waiting.0 != ThreadState::BlockedOnReceive {
+        return false;
+    }
+
+    let ep = waiting.1 as *mut Endpoint;
+    // SAFETY: a thread waited on it a moment ago, and what this CPU found isn't
+    // reused while it is in the kernel.
+    let _held = unsafe { hold(ep) };
+    if activity.get() != waiting {
+        // A message came first. It doesn't wait to receive again yet: that
+        // takes the notification's lock.
+        return false;
+    }
+
+    // SAFETY: `receiver` is in the queue of `ep`, which is locked.
+    unsafe { leave(ep, receiver) };
     // SAFETY: live, now on no queue, its registers referred to by nothing
     // else.
     unsafe { deliver_signal(receiver, bits) };
     // SAFETY: live and on no queue.
     unsafe { sched::make_runnable(receiver) };
+    true
 }
 
-/// Stop `tcb` waiting on an endpoint, as when it is suspended or deleted:
-/// take it out of the queue, and take back any reply object it had lent.
-/// Its state is left for the caller to set.
+/// Take `tcb` out of `ep`'s queue, and back any reply object it had lent. Its
+/// state is left for the caller to set.
 ///
 /// # Safety
-/// `tcb` must be live and blocked on send or receive.
-pub unsafe fn cancel(tcb: *mut Tcb) {
-    // SAFETY: per the caller's guarantee; one field.
-    let ep = unsafe { (*tcb).blocked_on } as *mut Endpoint;
-    // SAFETY: a thread blocked on an endpoint is in its queue, and the
-    // endpoint is live.
+/// `ep` must be a live endpoint whose lock is held, and `tcb` in its queue.
+unsafe fn leave(ep: *mut Endpoint, tcb: *mut Tcb) {
+    // SAFETY: per the caller's guarantee.
     unsafe { dequeue(ep, tcb) };
+    // SAFETY: as above.
+    if let Some(reply) = unsafe { reply::lent_by(tcb) } {
+        // SAFETY: `tcb` is live, and has lent it.
+        unsafe { reply.take_back(tcb) };
+    }
+}
 
-    // SAFETY: `tcb` is live (caller's guarantee).
-    unsafe { reply::take_back(tcb) };
+/// Stop `tcb` waiting in `state`, to send or receive, on `ep`, as when it is
+/// suspended or deleted, and leave it inactive. Returns false, with nothing
+/// done, if it doesn't wait there any more.
+///
+/// # Safety
+/// `tcb` must be a live TCB that was found in `state` on `ep`, and `ep` a live
+/// endpoint.
+pub unsafe fn cancel(tcb: *mut Tcb, state: ThreadState, ep: *mut Endpoint) -> bool {
+    // SAFETY: `ep` is live (caller's guarantee).
+    let _held = unsafe { hold(ep) };
+    // SAFETY: `tcb` is live; one field.
+    let activity = unsafe { &(*tcb).activity };
+    if activity.get() != (state, ep as usize) {
+        return false;
+    }
+
+    // SAFETY: a thread blocked on an endpoint is in its queue.
+    unsafe { leave(ep, tcb) };
+    activity.set(ThreadState::Inactive, 0);
+    true
 }
 
 /// Wake the first thread waiting on `ep`, which is going away, and return
 /// whether more wait: one step of deleting the last capability to it
-/// (`slots::close`), which can be preempted between steps. The thread's
-/// system call is restarted, so it runs again, finds the capability gone and
-/// fails; a thread delivering a fault re-runs the faulting instruction
-/// instead.
+/// (`slots::close`), which can be preempted between steps. From the first one
+/// on nobody can begin to wait. The thread's system call is restarted, so it
+/// runs again, finds the capability gone and fails; a thread delivering a fault
+/// re-runs the faulting instruction instead.
 ///
 /// # Safety
 /// `ep` must be a live endpoint.
 pub unsafe fn wake_first(ep: *mut Endpoint) -> bool {
-    // SAFETY: per the caller's guarantee; one field.
+    // SAFETY: per the caller's guarantee.
+    let _held = unsafe { hold(ep) };
+    // SAFETY: as above; one field.
+    unsafe { (*ep).is_dead = true };
+    // SAFETY: as above; one field.
     let tcb = unsafe { (*ep).head };
     if tcb.is_null() {
         return false;
     }
 
     // A queued thread is blocked, so nothing refers to its registers.
-    // SAFETY: a queued thread is live and blocked on `ep`.
-    unsafe { cancel(tcb) };
-    // SAFETY: as above; one field.
-    unsafe { (*tcb).state = ThreadState::Inactive };
-    // SAFETY: as above; one field.
-    let faulted = unsafe { (*tcb).fault.take() };
-    if !faulted {
-        // SAFETY: as above; one write of its registers.
-        unsafe { (*tcb).context.restart_syscall() };
-    }
-    // SAFETY: live and, cancelled, on no queue.
+    // SAFETY: a queued thread is live, and `ep` is locked.
+    unsafe { leave(ep, tcb) };
+    // SAFETY: as above.
+    unsafe { thread::start_over(tcb) };
+    // SAFETY: live and on no queue.
     unsafe { sched::make_runnable(tcb) };
 
     // SAFETY: `ep` is live; one field.

@@ -16,6 +16,7 @@ mod fault;
 mod global;
 mod interrupt;
 mod invocation;
+mod lock;
 mod log;
 mod mm;
 mod notification;

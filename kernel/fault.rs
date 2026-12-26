@@ -15,7 +15,7 @@ use sap_abi::{fault, rights};
 use crate::cap::Cap;
 use crate::endpoint::{self, Endpoint, Rights};
 use crate::sched;
-use crate::thread::{FAULT_SLOT, Tcb};
+use crate::thread::{FAULT_SLOT, Tcb, ThreadState};
 
 /// A fault waiting to be delivered or answered. `kind` 0 means none.
 #[derive(Clone, Copy, Default)]
@@ -102,12 +102,13 @@ pub unsafe fn deliver(tcb: *mut Tcb, f: Fault) {
 /// faulting instruction if 0, otherwise leave it suspended.
 ///
 /// # Safety
-/// `caller` must be live, waiting for its fault's reply, and on no queue.
+/// `caller` must be live, waiting for its fault's reply, and on no queue, with
+/// the lock of the reply object it waits on held.
 pub unsafe fn answered(caller: *mut Tcb, label: usize) {
     // SAFETY: per the caller's guarantee; two fields.
     unsafe {
         (*caller).fault.take();
-        (*caller).state = crate::thread::ThreadState::Inactive;
+        (*caller).activity.set(ThreadState::Inactive, 0);
     }
     if label == 0 {
         // SAFETY: live and on no queue (caller's guarantee).

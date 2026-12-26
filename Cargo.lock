@@ -766,6 +766,7 @@ dependencies = [
  "fdt",
  "riscv",
  "sap-abi",
+ "sap-sync",
  "sbi-rt",
 ]
 

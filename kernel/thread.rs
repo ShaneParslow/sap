@@ -18,6 +18,8 @@
 //! A TCB occupies a block of `1 << TCB_BITS` bytes, from untyped memory or,
 //! for the root task, boot memory.
 
+use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+
 use sap_abi::message::IpcBuffer;
 
 use crate::arch::UserContext;
@@ -51,15 +53,57 @@ pub enum ThreadState {
     /// Runnable, and in the scheduler's ready queue (whether or not it is
     /// the thread currently on the CPU).
     Running,
-    /// Waiting on the notification at `blocked_on`.
+    /// Waiting on a notification.
     BlockedOnNotification,
-    /// Waiting to send on the endpoint at `blocked_on`; the message is in
-    /// its registers and IPC buffer.
+    /// Waiting to send on an endpoint; the message is in its registers and
+    /// IPC buffer.
     BlockedOnSend,
-    /// Waiting to receive on the endpoint at `blocked_on`.
+    /// Waiting to receive on an endpoint.
     BlockedOnReceive,
-    /// Waiting for an answer through the reply object at `blocked_on`.
+    /// Waiting for an answer through a reply object.
     BlockedOnReply,
+}
+
+/// A thread's state and the kernel address of the object it waits on, 0 if it
+/// waits on none. Both are in one word, so that a CPU that looks without a lock
+/// doesn't take one kind of object for another: the state is in the low bits,
+/// which are 0 in an object's address. All zero, the thread is inactive.
+///
+/// It changes from or to waiting only with the lock of the object, and from or to
+/// running only with that of the thread's scheduler (`crate::sched`). To do
+/// something with a thread that waits: look on what, take that object's lock, and
+/// look again whether it still does.
+pub struct Activity(AtomicUsize);
+
+impl Activity {
+    /// The bits that have the state.
+    const STATE: usize = 0b111;
+
+    /// The state, and the address of the object waited on.
+    pub fn get(&self) -> (ThreadState, usize) {
+        let word = self.0.load(Ordering::Relaxed);
+        let state = match word & Self::STATE {
+            0 => ThreadState::Inactive,
+            1 => ThreadState::Running,
+            2 => ThreadState::BlockedOnNotification,
+            3 => ThreadState::BlockedOnSend,
+            4 => ThreadState::BlockedOnReceive,
+            5 => ThreadState::BlockedOnReply,
+            other => unreachable!("thread: no state has the number {other}"),
+        };
+        (state, word & !Self::STATE)
+    }
+
+    /// The state alone.
+    pub fn state(&self) -> ThreadState {
+        self.get().0
+    }
+
+    /// Set both; `on` is 0 if the thread doesn't wait.
+    pub fn set(&self, state: ThreadState, on: usize) {
+        debug_assert!(on & Self::STATE == 0, "thread: waiting on no object");
+        self.0.store(on | state as usize, Ordering::Relaxed);
+    }
 }
 
 #[repr(C)]
@@ -68,7 +112,9 @@ pub struct Tcb {
     /// the TCB's address.
     pub context: UserContext,
     pub slots: [Slot; TCB_SLOTS],
-    pub state: ThreadState,
+    /// What it does: running, or waiting on what.
+    pub(crate) activity: Activity,
+    /// Changed with the lock of its scheduler.
     pub priority: u8,
     /// Maximum controlled priority: the highest priority this thread may
     /// give itself or another thread when used as the authority, as in
@@ -79,13 +125,12 @@ pub struct Tcb {
     /// Links in the scheduler's ready queue.
     pub(crate) queue_next: *mut Tcb,
     pub(crate) queue_prev: *mut Tcb,
-    /// The object this thread is blocked on (kernel address), when blocked.
-    pub(crate) blocked_on: usize,
-    /// Links in that object's queue of waiting threads.
+    /// Links in the queue of the object it waits on.
     pub(crate) ipc_next: *mut Tcb,
     pub(crate) ipc_prev: *mut Tcb,
-    /// The notification bound to this thread, if any.
-    pub(crate) bound_notification: *mut notification::Notification,
+    /// The notification bound to this thread, if any. Changed with that one's
+    /// lock.
+    pub(crate) bound_notification: AtomicPtr<notification::Notification>,
     /// While blocked on send: the badge the message carries and whether it
     /// is a CALL.
     pub(crate) ipc_badge: u64,
@@ -94,8 +139,9 @@ pub struct Tcb {
     /// capabilities (GRANT) and whether a reply may (GRANT_REPLY).
     pub(crate) ipc_grant: bool,
     pub(crate) ipc_grant_reply: bool,
-    /// While blocked on receive: the reply object lent for a CALL.
-    pub(crate) ipc_reply: *mut endpoint::Reply,
+    /// While blocked on receive: the reply object lent for a CALL. Changed with
+    /// that one's lock.
+    pub(crate) ipc_reply: AtomicPtr<endpoint::Reply>,
     /// The fault being delivered, while the thread waits for its handler
     /// (kind 0 when none, so a zeroed TCB has none).
     pub(crate) fault: crate::fault::Fault,
@@ -152,29 +198,68 @@ pub unsafe fn ipc_buffer_ptr(tcb: *const Tcb) -> Option<*mut IpcBuffer> {
     Some(address as *mut IpcBuffer)
 }
 
-/// Take a blocked thread off whatever it is blocked on. Returns whether it
-/// was blocked.
+/// Take a blocked thread off whatever it is blocked on, which leaves it
+/// inactive. Returns whether it was blocked.
 ///
 /// # Safety
 /// `tcb` must point at a live TCB.
 unsafe fn cancel_blocking(tcb: *mut Tcb) -> bool {
-    // SAFETY: tcb is live (caller's guarantee); one field.
-    let state = unsafe { (*tcb).state };
+    loop {
+        // SAFETY: tcb is live (caller's guarantee); one field.
+        let (state, on) = unsafe { (*tcb).activity.get() };
 
-    // SAFETY: each cancel gets a live thread in the state it handles; the
-    // object a thread is blocked on is live while it is blocked there.
-    unsafe {
-        match state {
-            ThreadState::BlockedOnNotification => notification::cancel(tcb),
-            ThreadState::BlockedOnSend | ThreadState::BlockedOnReceive => endpoint::cancel(tcb),
-            ThreadState::BlockedOnReply => endpoint::reply::cancel(tcb),
-            ThreadState::Inactive | ThreadState::Running => return false,
+        // SAFETY: each cancel gets a live thread and the object it was found
+        // blocked on, which was live then, and isn't reused while this CPU is in
+        // the kernel.
+        let cancelled = unsafe {
+            match state {
+                ThreadState::BlockedOnNotification => notification::cancel(tcb, on as *mut _),
+                ThreadState::BlockedOnSend | ThreadState::BlockedOnReceive => {
+                    endpoint::cancel(tcb, state, on as *mut _)
+                }
+                ThreadState::BlockedOnReply => endpoint::reply::cancel(tcb, on as *mut _),
+                ThreadState::Inactive | ThreadState::Running => return false,
+            }
+        };
+        // If not, another CPU woke it, or a call it made was received.
+        if cancelled {
+            return true;
         }
     }
+}
 
-    // SAFETY: tcb is live; one field.
-    unsafe { (*tcb).state = ThreadState::Inactive };
-    true
+/// Make a thread inactive, whether it runs or waits. Returns whether it waited.
+///
+/// # Safety
+/// `tcb` must point at a live TCB.
+unsafe fn halt(tcb: *mut Tcb) -> bool {
+    loop {
+        // SAFETY: tcb is live (caller's guarantee).
+        if unsafe { cancel_blocking(tcb) } {
+            return true;
+        }
+        // It may begin to wait in between, on another CPU.
+        // SAFETY: as above.
+        if unsafe { sched::make_inactive(tcb) } {
+            return false;
+        }
+    }
+}
+
+/// Have `tcb` do again what brought it into the kernel, when it runs next: its
+/// system call, or, if it was delivering a fault, which is dropped, the
+/// instruction that faulted.
+///
+/// # Safety
+/// `tcb` must point at a live TCB that is in a system call or delivers a fault,
+/// with no reference to its registers live.
+pub unsafe fn start_over(tcb: *mut Tcb) {
+    // SAFETY: tcb is live (caller's guarantee); one field.
+    let faulted = unsafe { (*tcb).fault.take() };
+    if !faulted {
+        // SAFETY: as above; one write of its registers.
+        unsafe { (*tcb).context.restart_syscall() };
+    }
 }
 
 /// Stop a thread. One blocked in a system call has the call restarted, so
@@ -184,19 +269,12 @@ unsafe fn cancel_blocking(tcb: *mut Tcb) -> bool {
 /// `tcb` must point at a live TCB.
 pub unsafe fn suspend(tcb: *mut Tcb) {
     // SAFETY: tcb is live (caller's guarantee).
-    let was_blocked = unsafe { cancel_blocking(tcb) };
-
-    // A thread delivering a fault isn't in a system call: drop the fault,
-    // and resuming it re-runs the faulting instruction.
-    // SAFETY: tcb is live; one field. A blocked thread isn't the one
-    // running, so nothing else is using its registers.
-    if was_blocked && !unsafe { (*tcb).fault.take() } {
-        // SAFETY: as above.
-        unsafe { (*tcb).context.restart_syscall() };
+    let was_blocked = unsafe { halt(tcb) };
+    if was_blocked {
+        // SAFETY: tcb is live. It was blocked, so it isn't the one running, and
+        // nothing else is using its registers.
+        unsafe { start_over(tcb) };
     }
-
-    // SAFETY: tcb is live and, after cancel_blocking, runnable or inactive.
-    unsafe { sched::make_inactive(tcb) };
 }
 
 /// Make an inactive thread runnable. A thread that is runnable or blocked
@@ -206,7 +284,7 @@ pub unsafe fn suspend(tcb: *mut Tcb) {
 /// `tcb` must point at a live TCB.
 pub unsafe fn resume(tcb: *mut Tcb) {
     // SAFETY: tcb is live (caller's guarantee); one field.
-    let inactive = unsafe { (*tcb).state } == ThreadState::Inactive;
+    let inactive = unsafe { (*tcb).activity.state() } == ThreadState::Inactive;
     if inactive {
         // SAFETY: tcb is live, and an inactive thread is blocked on nothing.
         unsafe { sched::make_runnable(tcb) };
@@ -220,28 +298,18 @@ pub unsafe fn resume(tcb: *mut Tcb) {
 /// # Safety
 /// `tcb` must point at a live TCB.
 pub unsafe fn stop(tcb: *mut Tcb) {
-    // SAFETY: tcb is live (caller's guarantee); after cancel_blocking it is
-    // runnable or inactive, as make_inactive needs.
-    unsafe {
-        cancel_blocking(tcb);
-        sched::make_inactive(tcb);
-    }
+    // SAFETY: tcb is live (caller's guarantee).
+    unsafe { halt(tcb) };
 
-    // SAFETY: tcb is live; one field.
-    let bound = unsafe { (*tcb).bound_notification };
-    if !bound.is_null() {
-        // SAFETY: a bound notification is live and names tcb; one field of
-        // each.
-        unsafe {
-            (*bound).bound = core::ptr::null_mut();
-            (*tcb).bound_notification = core::ptr::null_mut();
-        }
-    }
+    // SAFETY: tcb is live.
+    unsafe { notification::unbind(tcb) };
 }
 
 #[cfg(feature = "audit")]
 pub(crate) mod audit {
     //! The audit's checks of threads (`crate::audit`).
+
+    use core::sync::atomic::Ordering;
 
     use sap_abi::object;
 
@@ -265,17 +333,15 @@ pub(crate) mod audit {
         // Fields, one at a time, so no reference covers the registers of the
         // current thread, which the trap entry may be using.
         // SAFETY: tcb is live (caller's guarantee); one field each.
-        let state = unsafe { (*tcb).state };
+        let (state, blocked_on) = unsafe { (*tcb).activity.get() };
         // SAFETY: as above.
         let ipc_prev = unsafe { (*tcb).ipc_prev };
         // SAFETY: as above.
         let ipc_next = unsafe { (*tcb).ipc_next };
         // SAFETY: as above.
-        let blocked_on = unsafe { (*tcb).blocked_on };
+        let reply = unsafe { (*tcb).ipc_reply.load(Ordering::Relaxed) };
         // SAFETY: as above.
-        let reply = unsafe { (*tcb).ipc_reply };
-        // SAFETY: as above.
-        let bound = unsafe { (*tcb).bound_notification };
+        let bound = unsafe { (*tcb).bound_notification.load(Ordering::Relaxed) };
         // SAFETY: as above.
         let slot_cap = |index: usize| unsafe { (*tcb).slots[index].cap };
         let at = "audit: thread";
@@ -382,7 +448,7 @@ pub(crate) mod audit {
                 "{at} {tcb:p} is bound to {bound:p}, which isn't a live notification"
             );
             // SAFETY: a live notification.
-            let back = unsafe { (*bound).bound };
+            let back = unsafe { crate::notification::audit::bound(bound) };
             assert!(back == tcb, "{at} {tcb:p}'s notification isn't bound to it");
         }
 

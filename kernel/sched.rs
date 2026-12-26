@@ -1,8 +1,12 @@
-//! The scheduler, one for each CPU (`crate::cpu`): fixed priorities, round
-//! robin within a priority, as in seL4 without MCS. Every runnable thread is in the ready queue of its
-//! priority, including the one on the CPU; the thread that runs is the head
-//! of the highest non-empty queue. Preemption and yielding move the current
-//! thread to the tail of its queue.
+//! The scheduler, one for each CPU (`crate::cpu`): fixed priorities, round robin
+//! within a priority, as in seL4 without MCS. Every runnable thread is in the
+//! ready queue of its priority, including the one on the CPU; the thread that runs
+//! is the head of the highest non-empty queue. Preemption and yielding move the
+//! current thread to the tail of its queue.
+//!
+//! The ready queues have a lock, the last in the order (`crate::lock`), as any CPU
+//! may make a thread runnable. A thread's `activity` changes from and to running
+//! only with it, and so does its priority.
 //!
 //! Threads are reached only through raw pointers, a field at a time, never
 //! through a reference to a whole `Tcb`: the current thread's registers are
@@ -13,127 +17,152 @@
 //! following seL4's MCS configuration (design/kernel.md in sap-docs).
 
 use core::ptr;
+use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
-use crate::cpu;
-use crate::thread::{Tcb, ThreadState, VSPACE_ROOT_SLOT};
+use crate::lock::{self, Locked, rank};
+use crate::thread::{self, Tcb, ThreadState, VSPACE_ROOT_SLOT};
+use crate::{arch, cpu, vspace};
 
 const PRIORITIES: usize = 256;
 
 /// Timer ticks a thread runs before others at its priority get a turn.
 const TIME_SLICE: u32 = 5;
 
-#[derive(Clone, Copy)]
-struct Queue {
-    head: *mut Tcb,
-    tail: *mut Tcb,
-}
-
-/// One CPU's threads: those that are ready to run there, and the one that does.
+/// What one CPU runs.
 pub struct Scheduler {
-    queues: [Queue; PRIORITIES],
-    /// Bit `p` is set when queue `p` is non-empty.
-    bitmap: [u64; PRIORITIES / 64],
     /// The thread on the CPU, or null when idle.
-    current: *mut Tcb,
-    slice_left: u32,
+    current: AtomicPtr<Tcb>,
+    /// How many ticks that has left. Only its own CPU uses it.
+    slice_left: AtomicU32,
+    ready: Locked<ReadyQueues, { rank::SCHEDULER }>,
 }
-
-const EMPTY: Queue = Queue {
-    head: ptr::null_mut(),
-    tail: ptr::null_mut(),
-};
 
 impl Scheduler {
     /// With no threads.
     pub const fn new() -> Self {
         Scheduler {
-            queues: [EMPTY; PRIORITIES],
-            bitmap: [0; PRIORITIES / 64],
-            current: ptr::null_mut(),
-            slice_left: TIME_SLICE,
+            current: AtomicPtr::new(ptr::null_mut()),
+            slice_left: AtomicU32::new(TIME_SLICE),
+            ready: Locked::new(ReadyQueues {
+                queues: [EMPTY; PRIORITIES],
+                bitmap: [0; PRIORITIES / 64],
+            }),
+        }
+    }
+
+    /// Make the head of the highest non-empty ready queue the current thread, and
+    /// return it: null if no thread is runnable.
+    fn choose(&self) -> *mut Tcb {
+        let ready = self.ready.lock();
+        let next = ready.highest();
+        if self.current.load(Ordering::Relaxed) != next {
+            self.current.store(next, Ordering::Relaxed);
+            self.slice_left.store(TIME_SLICE, Ordering::Relaxed);
+        }
+        next
+    }
+
+    /// Let other threads of the current one's priority run first.
+    fn rotate(&self) {
+        self.slice_left.store(TIME_SLICE, Ordering::Relaxed);
+        let current = self.current.load(Ordering::Relaxed);
+        if current.is_null() {
+            return;
+        }
+
+        let mut ready = self.ready.lock();
+        // SAFETY: the current thread is live while it is set; one field.
+        let running = unsafe { (*current).activity.state() } == ThreadState::Running;
+        if running {
+            // SAFETY: a live runnable thread is in its priority's ready queue;
+            // after dequeue it is in none.
+            unsafe {
+                ready.dequeue(current);
+                ready.enqueue(current);
+            }
         }
     }
 }
 
-/// The state of this CPU's scheduler.
-///
-/// # Safety
-/// The reference must not be used after the next call to `sched`, including
-/// calls made by functions it is passed to or that run while it is held
-/// (this module's own: every caller uses it in a stretch that calls nothing
-/// here).
-unsafe fn sched() -> &'static mut Scheduler {
-    // SAFETY: the caller uses no earlier reference from here again, so this
-    // is the only one in use (global.rs: one hart, no re-entry).
-    unsafe { cpu::this().scheduler.get() }
+/// This CPU's scheduler.
+fn own() -> &'static Scheduler {
+    &cpu::this().scheduler
 }
 
-/// Make `tcb` runnable and append it to its ready queue.
+/// The scheduler that `tcb` belongs to.
+///
+/// TODO: that of the thread's own CPU, once there are several
+/// (design/multicore.md in sap-docs, step 6).
+fn of(_tcb: *mut Tcb) -> &'static Scheduler {
+    own()
+}
+
+/// Make `tcb` runnable and append it to its ready queue. Nothing happens if it is
+/// already.
 ///
 /// # Safety
-/// `tcb` must point at a live TCB that is not blocked on any object.
+/// `tcb` must point at a live TCB that is in no object's queue. If it was waiting
+/// on an object, that one's lock must be held.
 pub unsafe fn make_runnable(tcb: *mut Tcb) {
+    let mut ready = of(tcb).ready.lock();
     // SAFETY: tcb is live (caller's guarantee); one field.
-    let state = unsafe { (*tcb).state };
-    if state == ThreadState::Running {
+    let activity = unsafe { &(*tcb).activity };
+    if activity.state() == ThreadState::Running {
         return;
     }
 
-    // SAFETY: as above.
-    let blocked_on = unsafe { (*tcb).blocked_on };
-    debug_assert!(
-        blocked_on == 0,
-        "making a thread runnable while it is still queued on an object"
-    );
-    // SAFETY: as above.
-    unsafe { (*tcb).state = ThreadState::Running };
-    // SAFETY: as above; not runnable until now, so in no ready queue.
-    unsafe { enqueue(tcb) };
+    activity.set(ThreadState::Running, 0);
+    // SAFETY: tcb is live; not runnable until now, so in no ready queue.
+    unsafe { ready.enqueue(tcb) };
 }
 
 /// Block `tcb` in `state` on the object at `on`: off the CPU and out of the
-/// ready queue until something makes it runnable.
+/// ready queue until something makes it runnable. Returns false if it was stopped
+/// meanwhile, by another CPU: then it doesn't wait, and starts its system call over
+/// when it is resumed.
 ///
 /// # Safety
-/// `tcb` must point at a live, runnable TCB.
-pub unsafe fn block(tcb: *mut Tcb, state: ThreadState, on: usize) {
-    // SAFETY: tcb is live and runnable (caller's guarantee), so it is in
-    // the ready queue of its priority.
-    unsafe {
-        debug_assert_eq!((*tcb).state, ThreadState::Running);
-        dequeue(tcb);
+/// `tcb` must point at the live TCB of the running thread, with no reference to its
+/// registers live, and the lock of the object at `on` must be held.
+#[must_use]
+pub unsafe fn block(tcb: *mut Tcb, state: ThreadState, on: usize) -> bool {
+    let mut ready = of(tcb).ready.lock();
+    // SAFETY: tcb is live (caller's guarantee); one field.
+    let activity = unsafe { &(*tcb).activity };
+    if activity.state() != ThreadState::Running {
+        // SAFETY: as above, and in a system call or delivering a fault.
+        unsafe { thread::start_over(tcb) };
+        return false;
     }
 
-    // SAFETY: tcb is live; two fields.
-    unsafe {
-        (*tcb).state = state;
-        (*tcb).blocked_on = on;
-    }
+    // SAFETY: a live runnable thread is in its priority's ready queue.
+    unsafe { ready.dequeue(tcb) };
+    activity.set(state, on);
+    true
 }
 
-/// Take `tcb` off the CPU and out of its queue.
+/// Take `tcb` off the CPU and out of its queue, and leave it inactive. Returns false,
+/// with nothing done, if it waits on an object.
 ///
 /// # Safety
-/// `tcb` must point at a live TCB that is runnable or inactive.
-pub unsafe fn make_inactive(tcb: *mut Tcb) {
+/// `tcb` must point at a live TCB.
+pub unsafe fn make_inactive(tcb: *mut Tcb) -> bool {
+    let scheduler = of(tcb);
+    let mut ready = scheduler.ready.lock();
     // SAFETY: tcb is live (caller's guarantee); one field.
-    let state = unsafe { (*tcb).state };
-    debug_assert!(
-        matches!(state, ThreadState::Running | ThreadState::Inactive),
-        "inactivating a blocked thread"
-    );
-    if state == ThreadState::Running {
+    let activity = unsafe { &(*tcb).activity };
+    match activity.state() {
         // SAFETY: a live runnable thread is in its priority's ready queue.
-        unsafe { dequeue(tcb) };
+        ThreadState::Running => unsafe { ready.dequeue(tcb) },
+        ThreadState::Inactive => {}
+        _ => return false,
     }
 
-    // SAFETY: as above; one field.
-    unsafe { (*tcb).state = ThreadState::Inactive };
-    // SAFETY: no other scheduler reference is in use here.
-    let s = unsafe { sched() };
-    if s.current == tcb {
-        s.current = ptr::null_mut();
+    activity.set(ThreadState::Inactive, 0);
+    if scheduler.current.load(Ordering::Relaxed) == tcb {
+        scheduler.current.store(ptr::null_mut(), Ordering::Relaxed);
     }
+    true
 }
 
 /// Change a thread's priority, moving it to the new priority's queue if it
@@ -142,95 +171,65 @@ pub unsafe fn make_inactive(tcb: *mut Tcb) {
 /// # Safety
 /// `tcb` must point at a live TCB.
 pub unsafe fn set_priority(tcb: *mut Tcb, priority: u8) {
+    let mut ready = of(tcb).ready.lock();
     // SAFETY: tcb is live (caller's guarantee); one field.
-    let running = unsafe { (*tcb).state } == ThreadState::Running;
+    let running = unsafe { (*tcb).activity.state() } == ThreadState::Running;
     if running {
         // SAFETY: a live runnable thread is in its priority's ready queue.
-        unsafe { dequeue(tcb) };
+        unsafe { ready.dequeue(tcb) };
     }
 
     // SAFETY: as above; one field.
     unsafe { (*tcb).priority = priority };
     if running {
         // SAFETY: dequeued above, so in no ready queue.
-        unsafe { enqueue(tcb) };
+        unsafe { ready.enqueue(tcb) };
     }
 }
 
-/// The thread on the CPU, or null when idle.
+/// The thread on this CPU, or null when idle.
 pub fn current() -> *mut Tcb {
-    // SAFETY: one field read; no other scheduler reference is in use.
-    unsafe { sched().current }
+    own().current.load(Ordering::Relaxed)
 }
 
 /// Called on every timer tick.
 pub fn tick() {
-    // SAFETY: used only before `rotate_current` takes its own.
-    let s = unsafe { sched() };
-    if s.current.is_null() {
+    if current().is_null() {
         return;
     }
 
-    s.slice_left -= 1;
-    if s.slice_left == 0 {
-        rotate_current();
+    let left = own().slice_left.load(Ordering::Relaxed) - 1;
+    own().slice_left.store(left, Ordering::Relaxed);
+    if left == 0 {
+        own().rotate();
     }
 }
 
 /// Let other threads of the same priority run first.
 pub fn yield_current() {
-    rotate_current();
-}
-
-fn rotate_current() {
-    // SAFETY: used only before `dequeue` and `enqueue` take their own.
-    let s = unsafe { sched() };
-    s.slice_left = TIME_SLICE;
-    let current = s.current;
-    if current.is_null() {
-        return;
-    }
-
-    // SAFETY: the current thread is live while it is set; one field.
-    let running = unsafe { (*current).state } == ThreadState::Running;
-    if running {
-        // SAFETY: a live runnable thread is in its priority's ready queue;
-        // after dequeue it is in none.
-        unsafe {
-            dequeue(current);
-            enqueue(current);
-        }
-    }
+    own().rotate();
 }
 
 /// Run the highest-priority runnable thread, waiting for an interrupt while
 /// there is none. Called at the end of every entry from user mode.
 pub fn run() -> ! {
     loop {
-        let Some(next) = highest() else {
-            // SAFETY: one field write; no other scheduler reference is in
-            // use.
-            unsafe { sched().current = ptr::null_mut() };
-            crate::arch::idle_once();
+        lock::assert_none_held();
+        let next = own().choose();
+        if next.is_null() {
+            arch::idle_once();
             continue;
-        };
-
-        // SAFETY: used only in this stretch, which calls nothing here.
-        let s = unsafe { sched() };
-        if s.current != next {
-            s.current = next;
-            s.slice_left = TIME_SLICE;
         }
 
-        // SAFETY: queued TCBs are live; one field.
+        // SAFETY: the current thread is live; one field.
         let vspace = unsafe { (*next).slots[VSPACE_ROOT_SLOT].cap };
-        if crate::vspace::activate(vspace) {
+        if vspace::activate(vspace) {
             // SAFETY: next is live, and this is the only reference to its
             // registers: the trap entry holds the current thread's by raw
             // pointer, and `return_to_user` restores them and leaves the
             // kernel, ending this entry.
             let context = unsafe { &mut (*next).context };
-            crate::arch::return_to_user(context);
+            arch::return_to_user(context);
         }
 
         // TODO: deliver a fault to the thread's handler instead, as
@@ -243,77 +242,98 @@ pub fn run() -> ! {
     }
 }
 
-/// The head of the highest non-empty ready queue.
-fn highest() -> Option<*mut Tcb> {
-    // SAFETY: used only in this function, which calls nothing here.
-    let s = unsafe { sched() };
-    let (word, bits) = s.bitmap.iter().enumerate().rev().find(|(_, b)| **b != 0)?;
-    let priority = word * 64 + (63 - bits.leading_zeros() as usize);
-    Some(s.queues[priority].head)
+/// The threads that are ready to run on one CPU, a queue for each priority.
+struct ReadyQueues {
+    queues: [Queue; PRIORITIES],
+    /// Bit `p` is set when queue `p` is non-empty.
+    bitmap: [u64; PRIORITIES / 64],
 }
 
-/// Append `tcb` to the ready queue of its priority.
-///
-/// # Safety
-/// `tcb` must point at a live TCB in no ready queue.
-unsafe fn enqueue(tcb: *mut Tcb) {
-    // SAFETY: used only in this function, which calls nothing here.
-    let s = unsafe { sched() };
-    // SAFETY: tcb is live (caller's guarantee); one field.
-    let p = unsafe { (*tcb).priority } as usize;
-    let q = &mut s.queues[p];
-
-    // SAFETY: tcb is live; its two links.
-    unsafe {
-        (*tcb).queue_next = ptr::null_mut();
-        (*tcb).queue_prev = q.tail;
-    }
-    if q.tail.is_null() {
-        q.head = tcb;
-    } else {
-        // SAFETY: the tail of a ready queue is a live TCB, and not `tcb`,
-        // which is in no queue.
-        unsafe { (*q.tail).queue_next = tcb };
-    }
-    q.tail = tcb;
-    s.bitmap[p / 64] |= 1 << (p % 64);
+#[derive(Clone, Copy)]
+struct Queue {
+    head: *mut Tcb,
+    tail: *mut Tcb,
 }
 
-/// Take `tcb` out of the ready queue of its priority.
-///
-/// # Safety
-/// `tcb` must point at a live TCB in the ready queue of its priority.
-unsafe fn dequeue(tcb: *mut Tcb) {
-    // SAFETY: used only in this function, which calls nothing here.
-    let s = unsafe { sched() };
-    // SAFETY: tcb is live (caller's guarantee); one field each.
-    let p = unsafe { (*tcb).priority } as usize;
-    // SAFETY: as above.
-    let prev = unsafe { (*tcb).queue_prev };
-    // SAFETY: as above.
-    let next = unsafe { (*tcb).queue_next };
-    let q = &mut s.queues[p];
+const EMPTY: Queue = Queue {
+    head: ptr::null_mut(),
+    tail: ptr::null_mut(),
+};
 
-    if prev.is_null() {
-        q.head = next;
-    } else {
-        // SAFETY: neighbours in a ready queue are live TCBs other than tcb.
-        unsafe { (*prev).queue_next = next };
+// SAFETY: threads belong to no CPU's memory; what is done with those in the queues is
+// done with their lock.
+unsafe impl Send for ReadyQueues {}
+
+impl ReadyQueues {
+    /// The head of the highest non-empty queue, or null.
+    fn highest(&self) -> *mut Tcb {
+        let mut words = self.bitmap.iter().enumerate().rev();
+        let Some((word, bits)) = words.find(|(_, bits)| **bits != 0) else {
+            return ptr::null_mut();
+        };
+        let priority = word * 64 + (63 - bits.leading_zeros() as usize);
+        self.queues[priority].head
     }
-    if next.is_null() {
-        q.tail = prev;
-    } else {
+
+    /// Append `tcb` to the queue of its priority.
+    ///
+    /// # Safety
+    /// `tcb` must point at a live TCB in no ready queue.
+    unsafe fn enqueue(&mut self, tcb: *mut Tcb) {
+        // SAFETY: tcb is live (caller's guarantee); one field.
+        let p = unsafe { (*tcb).priority } as usize;
+        let q = &mut self.queues[p];
+
+        // SAFETY: tcb is live; its two links.
+        unsafe {
+            (*tcb).queue_next = ptr::null_mut();
+            (*tcb).queue_prev = q.tail;
+        }
+        if q.tail.is_null() {
+            q.head = tcb;
+        } else {
+            // SAFETY: the tail of a ready queue is a live TCB, and not `tcb`,
+            // which is in no queue.
+            unsafe { (*q.tail).queue_next = tcb };
+        }
+        q.tail = tcb;
+        self.bitmap[p / 64] |= 1 << (p % 64);
+    }
+
+    /// Take `tcb` out of the queue of its priority.
+    ///
+    /// # Safety
+    /// `tcb` must point at a live TCB in the queue of its priority.
+    unsafe fn dequeue(&mut self, tcb: *mut Tcb) {
+        // SAFETY: tcb is live (caller's guarantee); one field each.
+        let p = unsafe { (*tcb).priority } as usize;
         // SAFETY: as above.
-        unsafe { (*next).queue_prev = prev };
-    }
+        let prev = unsafe { (*tcb).queue_prev };
+        // SAFETY: as above.
+        let next = unsafe { (*tcb).queue_next };
+        let q = &mut self.queues[p];
 
-    // SAFETY: tcb is live; its two links.
-    unsafe {
-        (*tcb).queue_next = ptr::null_mut();
-        (*tcb).queue_prev = ptr::null_mut();
-    }
-    if q.head.is_null() {
-        s.bitmap[p / 64] &= !(1 << (p % 64));
+        if prev.is_null() {
+            q.head = next;
+        } else {
+            // SAFETY: neighbours in a ready queue are live TCBs other than tcb.
+            unsafe { (*prev).queue_next = next };
+        }
+        if next.is_null() {
+            q.tail = prev;
+        } else {
+            // SAFETY: as above.
+            unsafe { (*next).queue_prev = prev };
+        }
+
+        // SAFETY: tcb is live; its two links.
+        unsafe {
+            (*tcb).queue_next = ptr::null_mut();
+            (*tcb).queue_prev = ptr::null_mut();
+        }
+        if q.head.is_null() {
+            self.bitmap[p / 64] &= !(1 << (p % 64));
+        }
     }
 }
 
@@ -325,7 +345,7 @@ pub(crate) mod audit {
 
     use sap_abi::object;
 
-    use super::{PRIORITIES, ThreadState, sched};
+    use super::{PRIORITIES, ThreadState, own};
     use crate::audit::ledger::{Identity, Ledger};
 
     /// The longest queue walked before calling it a cycle.
@@ -335,11 +355,10 @@ pub(crate) mod audit {
     /// threads, each a live thread, runnable, at the queue's priority and
     /// linked both ways, ending at the tail. Counts each thread's queues.
     pub fn queues(ledger: &mut Ledger) {
-        // SAFETY: used only in this function, which calls nothing in sched.
-        let s = unsafe { sched() };
+        let ready = own().ready.lock();
         for priority in 0..PRIORITIES {
-            let queue = s.queues[priority];
-            let marked = s.bitmap[priority / 64] & (1 << (priority % 64)) != 0;
+            let queue = ready.queues[priority];
+            let marked = ready.bitmap[priority / 64] & (1 << (priority % 64)) != 0;
             let occupied = !queue.head.is_null();
             assert!(
                 marked == occupied,
@@ -359,7 +378,7 @@ pub(crate) mod audit {
 
                 // SAFETY: a live thread (the ledger says so). Fields, one at a
                 // time, so no reference covers the thread's registers.
-                let state = unsafe { (*thread).state };
+                let state = unsafe { (*thread).activity.state() };
                 // SAFETY: as above.
                 let thread_priority = unsafe { (*thread).priority } as usize;
                 // SAFETY: as above.

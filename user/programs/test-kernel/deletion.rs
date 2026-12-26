@@ -34,6 +34,9 @@ use crate::support::{
 /// a time slice (about 80 ms on QEMU at 2^18).
 const BIG_RADIX: usize = if AUDIT { 9 } else { 18 };
 
+/// log2 of an endpoint's size.
+const ENDPOINT_BITS: usize = 5;
+
 /// The CNode found inside the big one, in its last slot.
 const INNER_RADIX: usize = if AUDIT { 5 } else { 12 };
 
@@ -92,7 +95,7 @@ impl Setup {
     fn carve(&self) {
         let regions = [
             (self.tables, BIG_RADIX + 6),
-            (self.objects, BIG_RADIX + 4),
+            (self.objects, BIG_RADIX + ENDPOINT_BITS),
             (self.inner_memory, INNER_RADIX + 6 + 1),
             (self.thread_memory, 16),
         ];
@@ -151,7 +154,7 @@ impl Setup {
     fn nothing_left(&self, what: &str) {
         let regions = [
             (self.tables, BIG_RADIX + 6),
-            (self.objects, BIG_RADIX + 4),
+            (self.objects, BIG_RADIX + ENDPOINT_BITS),
             (self.inner_memory, INNER_RADIX + 6 + 1),
         ];
         for (region, bits) in regions {

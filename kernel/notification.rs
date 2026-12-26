@@ -10,35 +10,69 @@
 //! The waiter queue is threaded through the waiting threads' TCBs, so a
 //! notification is a fixed 32 bytes however many threads wait on it.
 //!
+//! A notification's lock protects its state, its queue, the registers of the
+//! threads in it, and both ends of the link to the thread bound to it. The lock
+//! comes before an endpoint's (`crate::lock`), as a signal may take the bound
+//! thread from one.
+//!
 //! The state is read and written as a whole `State` value through the raw
 //! pointer, and no reference to a notification or a waiting thread is kept
 //! across a call.
 
 use core::ptr;
+use core::sync::atomic::Ordering;
 
 use sap_abi::syscall::register::notification::{BITS, ERROR};
 
-use crate::sched;
-use crate::thread::{Tcb, ThreadState};
+use crate::lock::{Held, Lock, rank};
+use crate::thread::{self, Tcb, ThreadState};
+use crate::{endpoint, sched};
 
 /// log2 of a notification's size in memory.
 pub const NOTIFICATION_BITS: usize = 5;
 
 #[repr(C)]
 pub struct Notification {
-    state: State,
+    lock: Lock<{ rank::NOTIFICATION }>,
+    /// Which `State` it is in.
+    kind: Kind,
+    /// Whether its last capability is being deleted, or is gone: nobody begins to
+    /// wait here any more. Who comes with a capability that they looked up before
+    /// starts the system call again, and won't find it.
+    is_dead: bool,
+    /// What `kind` says is there.
+    content: Content,
+    /// While threads wait: the last of them.
+    tail: *mut Tcb,
     /// The thread bound to this notification: a signal wakes it from RECV
     /// on any endpoint.
-    pub bound: *mut Tcb,
+    bound: *mut Tcb,
 }
 
-/// Waiters and pending signals never coexist: a signal that finds a thread
-/// waiting goes straight to it. `Idle` is zero, so a zeroed notification is
-/// idle.
-#[repr(usize)]
+const _: () = assert!(core::mem::size_of::<Notification>() <= 1 << NOTIFICATION_BITS);
+
+/// The kind of `State` a notification stores. Idle is zero, so a zeroed
+/// notification is idle.
+#[repr(u8)]
+#[derive(Clone, Copy)]
+enum Kind {
+    Idle = 0,
+    Waiting,
+    Active,
+}
+
+/// The first waiting thread, or the signals' bits.
+#[derive(Clone, Copy)]
+union Content {
+    head: *mut Tcb,
+    bits: u64,
+}
+
+/// What a notification is doing. Waiters and pending signals never coexist: a
+/// signal that finds a thread waiting goes straight to it.
 #[derive(Clone, Copy)]
 enum State {
-    Idle = 0,
+    Idle,
 
     /// Threads blocked in `Wait`, first to last.
     Waiting {
@@ -52,7 +86,55 @@ enum State {
     },
 }
 
-const _: () = assert!(core::mem::size_of::<Notification>() <= 1 << NOTIFICATION_BITS);
+/// Take the lock of `ntfn`, until the result is dropped.
+///
+/// # Safety
+/// `ntfn` must be a live notification, and stay one while the lock is held.
+unsafe fn hold(ntfn: *mut Notification) -> Held<'static> {
+    // SAFETY: `ntfn` is live (caller's guarantee); a reference to the lock alone,
+    // which is only ever used by shared ones.
+    let lock = unsafe { &(*ntfn).lock };
+    lock.hold()
+}
+
+/// The state of `ntfn`.
+///
+/// # Safety
+/// `ntfn` must be a live notification whose lock is held.
+unsafe fn state(ntfn: *mut Notification) -> State {
+    // SAFETY: per the caller's guarantee; fields read by value. The content is
+    // what the kind says, as `set_state` writes them together.
+    unsafe {
+        match (*ntfn).kind {
+            Kind::Idle => State::Idle,
+            Kind::Waiting => State::Waiting {
+                head: (*ntfn).content.head,
+                tail: (*ntfn).tail,
+            },
+            Kind::Active => State::Active {
+                bits: (*ntfn).content.bits,
+            },
+        }
+    }
+}
+
+/// Put `ntfn` in `state`.
+///
+/// # Safety
+/// As for `state`.
+unsafe fn set_state(ntfn: *mut Notification, state: State) {
+    let (kind, content, tail) = match state {
+        State::Idle => (Kind::Idle, Content { bits: 0 }, ptr::null_mut()),
+        State::Waiting { head, tail } => (Kind::Waiting, Content { head }, tail),
+        State::Active { bits } => (Kind::Active, Content { bits }, ptr::null_mut()),
+    };
+    // SAFETY: per the caller's guarantee; three fields.
+    unsafe {
+        (*ntfn).kind = kind;
+        (*ntfn).content = content;
+        (*ntfn).tail = tail;
+    }
+}
 
 /// Signal `ntfn` with `badge`: wake the first waiter with it, or add it to
 /// the pending bits.
@@ -60,14 +142,15 @@ const _: () = assert!(core::mem::size_of::<Notification>() <= 1 << NOTIFICATION_
 /// # Safety
 /// `ntfn` must be a live notification.
 pub unsafe fn signal(ntfn: *mut Notification, badge: u64) {
-    // SAFETY: per the caller's guarantee; one field, read by value.
-    let state = unsafe { (*ntfn).state };
-    let pending = match state {
+    // SAFETY: per the caller's guarantee.
+    let _held = unsafe { hold(ntfn) };
+    // SAFETY: live and locked.
+    let pending = match unsafe { state(ntfn) } {
         State::Idle => badge,
         State::Active { bits } => bits | badge,
 
         State::Waiting { head, .. } => {
-            // SAFETY: `head` is in the queue of the live `ntfn`.
+            // SAFETY: `head` is in the queue of `ntfn`, which is locked.
             unsafe { dequeue(ntfn, head) };
             // A waiting thread is blocked, so nothing refers to its
             // registers.
@@ -83,20 +166,16 @@ pub unsafe fn signal(ntfn: *mut Notification, badge: u64) {
     };
 
     // A bound thread waiting in RECV on an endpoint takes the signal.
-    // SAFETY: `ntfn` is live; one field.
+    // SAFETY: `ntfn` is live and locked; one field.
     let bound = unsafe { (*ntfn).bound };
-    // SAFETY: a bound thread is live; one field.
-    let receiving = !bound.is_null() && unsafe { (*bound).state } == ThreadState::BlockedOnReceive;
-    if receiving {
-        // SAFETY: `ntfn` is live; one field.
-        unsafe { (*ntfn).state = State::Idle };
-        // SAFETY: the bound thread is live and blocked on receive, so
-        // nothing refers to its registers.
-        unsafe { crate::endpoint::wake_bound(bound, pending) };
-    } else {
-        // SAFETY: `ntfn` is live; one field.
-        unsafe { (*ntfn).state = State::Active { bits: pending } };
-    }
+    // SAFETY: a bound thread is live, and the lock is held.
+    let taken = !bound.is_null() && unsafe { endpoint::wake_bound(bound, pending) };
+    let state = match taken {
+        true => State::Idle,
+        false => State::Active { bits: pending },
+    };
+    // SAFETY: live and locked.
+    unsafe { set_state(ntfn, state) };
 }
 
 /// Take the pending bits for `tcb`'s `Wait`. Returns them if a signal is
@@ -104,18 +183,29 @@ pub unsafe fn signal(ntfn: *mut Notification, badge: u64) {
 /// and the bits arrive in its registers when it is woken.
 ///
 /// # Safety
-/// `ntfn` must be a live notification and `tcb` the live, running thread.
+/// `ntfn` must be a live notification and `tcb` the live, running thread, with
+/// no reference to its registers live.
 pub unsafe fn wait(ntfn: *mut Notification, tcb: *mut Tcb) -> Option<u64> {
     // SAFETY: `ntfn` is live (caller's guarantee).
-    if let Some(bits) = unsafe { poll(ntfn) } {
+    let _held = unsafe { hold(ntfn) };
+    // SAFETY: live and locked.
+    if let Some(bits) = unsafe { take_signals(ntfn) } {
         return Some(bits);
     }
 
+    // SAFETY: as above; one field.
+    if unsafe { (*ntfn).is_dead } {
+        // SAFETY: `tcb` is live, its registers referred to by nothing else.
+        unsafe { thread::start_over(tcb) };
+        return None;
+    }
+
     // SAFETY: `tcb` is the live, running thread.
-    unsafe { sched::block(tcb, ThreadState::BlockedOnNotification, ntfn as usize) };
-    // SAFETY: `ntfn` is live with no signal pending (polled above); `tcb`,
-    // just blocked, is on no queue.
-    unsafe { enqueue(ntfn, tcb) };
+    if unsafe { sched::block(tcb, ThreadState::BlockedOnNotification, ntfn as usize) } {
+        // SAFETY: `ntfn` is locked, with no signal pending; `tcb`, just blocked,
+        // is on no queue.
+        unsafe { enqueue(ntfn, tcb) };
+    }
     None
 }
 
@@ -124,48 +214,155 @@ pub unsafe fn wait(ntfn: *mut Notification, tcb: *mut Tcb) -> Option<u64> {
 /// # Safety
 /// `ntfn` must be a live notification.
 pub unsafe fn poll(ntfn: *mut Notification) -> Option<u64> {
-    // SAFETY: per the caller's guarantee; one field, read by value.
-    let State::Active { bits } = (unsafe { (*ntfn).state }) else {
+    // SAFETY: per the caller's guarantee.
+    let _held = unsafe { hold(ntfn) };
+    // SAFETY: live and locked.
+    unsafe { take_signals(ntfn) }
+}
+
+/// Take the pending bits, if a signal is pending.
+///
+/// # Safety
+/// `ntfn` must be a live notification whose lock is held.
+unsafe fn take_signals(ntfn: *mut Notification) -> Option<u64> {
+    // SAFETY: per the caller's guarantee.
+    let State::Active { bits } = (unsafe { state(ntfn) }) else {
         return None;
     };
-    // SAFETY: as above; one field.
-    unsafe { (*ntfn).state = State::Idle };
+    // SAFETY: as above.
+    unsafe { set_state(ntfn, State::Idle) };
     Some(bits)
 }
 
-/// Take `tcb` off the waiter queue of the notification it is blocked on.
+/// The notification bound to a thread, and its lock, held until this is dropped.
+pub struct Bound {
+    ntfn: *mut Notification,
+    _held: Held<'static>,
+}
+
+impl Bound {
+    /// Take the pending bits, if a signal is pending.
+    pub fn take_signals(&self) -> Option<u64> {
+        // SAFETY: a bound notification is live, and this has the lock.
+        unsafe { take_signals(self.ntfn) }
+    }
+}
+
+/// Take the lock of the notification bound to `tcb`, if there is one. While it is
+/// held, no signal comes, and the two stay bound.
 ///
 /// # Safety
-/// `tcb` must be live and blocked on a live notification.
-pub unsafe fn cancel(tcb: *mut Tcb) {
-    // SAFETY: per the caller's guarantee; one field.
-    let ntfn = unsafe { (*tcb).blocked_on } as *mut Notification;
+/// `tcb` must be a live TCB.
+pub unsafe fn hold_bound(tcb: *mut Tcb) -> Option<Bound> {
+    loop {
+        // SAFETY: per the caller's guarantee; one field.
+        let ntfn = unsafe { (*tcb).bound_notification.load(Ordering::Relaxed) };
+        if ntfn.is_null() {
+            return None;
+        }
+
+        // SAFETY: it was bound a moment ago, so live, and what this CPU found isn't
+        // reused while it is in the kernel.
+        let held = unsafe { hold(ntfn) };
+        // Unless another CPU unbound them before the lock was taken.
+        // SAFETY: as above, and locked; one field.
+        if unsafe { (*ntfn).bound } == tcb {
+            return Some(Bound { ntfn, _held: held });
+        }
+    }
+}
+
+/// Bind `ntfn` and `tcb` to each other. Returns false, with nothing done, if
+/// either is bound already.
+///
+/// TODO: a thread that begins to receive on another CPU meanwhile may not see
+/// this, and miss a signal that is pending: have it start over (design/multicore.md
+/// in sap-docs, step 6).
+///
+/// # Safety
+/// `ntfn` must be a live notification and `tcb` a live TCB.
+pub unsafe fn bind(ntfn: *mut Notification, tcb: *mut Tcb) -> bool {
+    // SAFETY: per the caller's guarantee.
+    let _held = unsafe { hold(ntfn) };
+    // SAFETY: `tcb` is live; one field.
+    let of_thread = unsafe { &(*tcb).bound_notification };
+    // SAFETY: `ntfn` is live and locked; one field.
+    let is_bound = unsafe { !(*ntfn).bound.is_null() };
+    if is_bound || !of_thread.load(Ordering::Relaxed).is_null() {
+        return false;
+    }
+
+    of_thread.store(ntfn, Ordering::Relaxed);
+    // SAFETY: as above.
+    unsafe { (*ntfn).bound = tcb };
+    true
+}
+
+/// Have `tcb` and the notification bound to it, if any, let go of each other.
+///
+/// # Safety
+/// `tcb` must be a live TCB.
+pub unsafe fn unbind(tcb: *mut Tcb) {
+    // SAFETY: per the caller's guarantee.
+    if let Some(bound) = unsafe { hold_bound(tcb) } {
+        // SAFETY: both are live, and the lock is held; one field each.
+        unsafe {
+            (*bound.ntfn).bound = ptr::null_mut();
+            (*tcb)
+                .bound_notification
+                .store(ptr::null_mut(), Ordering::Relaxed);
+        }
+    }
+}
+
+/// Stop `tcb` waiting on `ntfn`, as when it is suspended or deleted, and leave it
+/// inactive. Returns false, with nothing done, if it doesn't wait there any more.
+///
+/// # Safety
+/// `tcb` must be a live TCB that was found blocked on `ntfn`, and `ntfn` a live
+/// notification.
+pub unsafe fn cancel(tcb: *mut Tcb, ntfn: *mut Notification) -> bool {
+    // SAFETY: `ntfn` is live (caller's guarantee).
+    let _held = unsafe { hold(ntfn) };
+    // SAFETY: `tcb` is live; one field.
+    let activity = unsafe { &(*tcb).activity };
+    if activity.get() != (ThreadState::BlockedOnNotification, ntfn as usize) {
+        return false;
+    }
+
     // SAFETY: a thread blocked on a notification is in its queue.
     unsafe { dequeue(ntfn, tcb) };
+    activity.set(ThreadState::Inactive, 0);
+    true
 }
 
 /// One step of deleting the last capability to `ntfn` (`slots::close`):
 /// the first waiter's `Wait` is restarted, so it runs again, finds the
-/// capability gone and fails. Returns whether threads still wait.
+/// capability gone and fails. From the first step on nobody can begin to wait.
+/// Returns whether threads still wait.
 ///
 /// # Safety
 /// `ntfn` must be a live notification.
 pub unsafe fn wake_first(ntfn: *mut Notification) -> bool {
-    // SAFETY: per the caller's guarantee; one field, read by value.
-    let State::Waiting { head, .. } = (unsafe { (*ntfn).state }) else {
+    // SAFETY: per the caller's guarantee.
+    let _held = unsafe { hold(ntfn) };
+    // SAFETY: live and locked; one field.
+    unsafe { (*ntfn).is_dead = true };
+    // SAFETY: as above.
+    let State::Waiting { head, .. } = (unsafe { state(ntfn) }) else {
         return false;
     };
 
-    // SAFETY: `head` is in the queue of the live `ntfn`.
+    // SAFETY: `head` is in the queue of `ntfn`, which is locked.
     unsafe { dequeue(ntfn, head) };
-    // A waiting thread is blocked, so nothing refers to its registers.
-    // SAFETY: a queued thread is live; one write of its registers.
-    unsafe { (*head).context.restart_syscall() };
+    // SAFETY: a queued thread is live, and blocked, so nothing refers to its
+    // registers.
+    unsafe { thread::start_over(head) };
     // SAFETY: live and, dequeued, on no queue.
     unsafe { sched::make_runnable(head) };
 
-    // SAFETY: `ntfn` is live; one field.
-    matches!(unsafe { (*ntfn).state }, State::Waiting { .. })
+    // SAFETY: `ntfn` is live and locked.
+    matches!(unsafe { state(ntfn) }, State::Waiting { .. })
 }
 
 /// The last capability to `ntfn` is gone, and nothing waits on it
@@ -174,19 +371,21 @@ pub unsafe fn wake_first(ntfn: *mut Notification) -> bool {
 /// # Safety
 /// `ntfn` must be a live notification.
 pub unsafe fn finalise(ntfn: *mut Notification) {
-    // SAFETY: per the caller's guarantee; one field.
-    let state = unsafe { (*ntfn).state };
-    debug_assert!(!matches!(state, State::Waiting { .. }));
-    // SAFETY: as above.
-    unsafe { (*ntfn).state = State::Idle };
+    let bound = {
+        // SAFETY: per the caller's guarantee.
+        let _held = unsafe { hold(ntfn) };
+        // SAFETY: live and locked.
+        let state = unsafe { state(ntfn) };
+        debug_assert!(!matches!(state, State::Waiting { .. }));
+        // SAFETY: as above.
+        unsafe { set_state(ntfn, State::Idle) };
+        // SAFETY: as above; one field.
+        unsafe { (*ntfn).bound }
+    };
 
-    // SAFETY: as above.
-    let bound = unsafe { (*ntfn).bound };
     if !bound.is_null() {
-        // SAFETY: a bound thread is live; one field.
-        unsafe { (*bound).bound_notification = ptr::null_mut() };
-        // SAFETY: `ntfn` is live; one field.
-        unsafe { (*ntfn).bound = ptr::null_mut() };
+        // SAFETY: a bound thread is live.
+        unsafe { unbind(bound) };
     }
 }
 
@@ -195,14 +394,25 @@ pub(crate) mod audit {
     //! The audit's checks of notifications (`crate::audit`).
 
     use core::ptr;
+    use core::sync::atomic::Ordering;
 
     use sap_abi::object;
 
-    use super::{Notification, State, ThreadState};
+    use super::{Notification, State, ThreadState, state};
     use crate::audit::ledger::{Identity, Ledger};
+    use crate::thread::Tcb;
 
     /// The longest queue walked before calling it a cycle.
     const MAX_QUEUE: usize = 1 << 16;
+
+    /// The thread bound to `ntfn`.
+    ///
+    /// # Safety
+    /// `ntfn` must be a live notification.
+    pub unsafe fn bound(ntfn: *mut Notification) -> *mut Tcb {
+        // SAFETY: per the caller's guarantee.
+        unsafe { (*ntfn).bound }
+    }
 
     /// Check `ntfn`: its bound thread live and bound to it, and its waiters
     /// live threads, each blocked on it and linked both ways, ending at the
@@ -211,8 +421,8 @@ pub(crate) mod audit {
     /// # Safety
     /// `ntfn` must be a live notification.
     pub unsafe fn notification(ntfn: *mut Notification, ledger: &mut Ledger) {
-        // SAFETY: per the caller's guarantee; two fields, read by value.
-        let (state, bound) = unsafe { ((*ntfn).state, (*ntfn).bound) };
+        // SAFETY: per the caller's guarantee, and nothing else runs.
+        let (state, bound) = unsafe { (state(ntfn), bound(ntfn)) };
         let at = "audit: notification";
 
         if !bound.is_null() {
@@ -224,7 +434,7 @@ pub(crate) mod audit {
                 "{at} {ntfn:p} is bound to {bound:p}, which isn't a live thread"
             );
             // SAFETY: a live thread.
-            let back = unsafe { (*bound).bound_notification };
+            let back = unsafe { (*bound).bound_notification.load(Ordering::Relaxed) };
             assert!(
                 back == ntfn,
                 "{at} {ntfn:p}'s bound thread isn't bound to it"
@@ -246,10 +456,9 @@ pub(crate) mod audit {
             ledger.entries()[index].waits += 1;
 
             // SAFETY: a live thread (checked above); fields read by value.
-            let (t_state, blocked_on, prev, next) = unsafe {
+            let ((t_state, blocked_on), prev, next) = unsafe {
                 (
-                    (*thread).state,
-                    (*thread).blocked_on,
+                    (*thread).activity.get(),
                     (*thread).ipc_prev,
                     (*thread).ipc_next,
                 )
@@ -283,15 +492,14 @@ pub(crate) mod audit {
 /// Put `tcb` last in `ntfn`'s waiter queue.
 ///
 /// # Safety
-/// `ntfn` must be a live notification with no signals pending, and `tcb` a
-/// live TCB on no queue; the threads in the queue are live.
+/// `ntfn` must be a live notification with no signals pending, whose lock is
+/// held, and `tcb` a live TCB on no queue; the threads in the queue are live.
 unsafe fn enqueue(ntfn: *mut Notification, tcb: *mut Tcb) {
     // SAFETY: `tcb` is live (caller's guarantee); one field.
     unsafe { (*tcb).ipc_next = ptr::null_mut() };
 
-    // SAFETY: `ntfn` is live; one field, read by value.
-    let state = unsafe { (*ntfn).state };
-    let state = match state {
+    // SAFETY: `ntfn` is live and locked.
+    let state = match unsafe { state(ntfn) } {
         State::Waiting { head, tail } => {
             // SAFETY: `tcb` and the queued `tail` are live; one field each.
             unsafe {
@@ -310,18 +518,18 @@ unsafe fn enqueue(ntfn: *mut Notification, tcb: *mut Tcb) {
             }
         }
     };
-    // SAFETY: `ntfn` is live; one field.
-    unsafe { (*ntfn).state = state };
+    // SAFETY: `ntfn` is live and locked.
+    unsafe { set_state(ntfn, state) };
 }
 
 /// Take `tcb` out of `ntfn`'s waiter queue.
 ///
 /// # Safety
-/// `ntfn` must be a live notification and `tcb` in its queue; the threads
-/// in the queue are live.
+/// `ntfn` must be a live notification whose lock is held, and `tcb` in its
+/// queue; the threads in the queue are live.
 unsafe fn dequeue(ntfn: *mut Notification, tcb: *mut Tcb) {
-    // SAFETY: `ntfn` is live (caller's guarantee); one field, by value.
-    let State::Waiting { mut head, mut tail } = (unsafe { (*ntfn).state }) else {
+    // SAFETY: `ntfn` is live and locked (caller's guarantee).
+    let State::Waiting { mut head, mut tail } = (unsafe { state(ntfn) }) else {
         unreachable!("dequeue from a notification nobody waits on");
     };
     // SAFETY: `tcb` is live; two fields, read by value.
@@ -340,17 +548,16 @@ unsafe fn dequeue(ntfn: *mut Notification, tcb: *mut Tcb) {
         unsafe { (*next).ipc_prev = prev };
     }
 
-    // SAFETY: `tcb` is live; three fields.
+    // SAFETY: `tcb` is live; two fields.
     unsafe {
         (*tcb).ipc_next = ptr::null_mut();
         (*tcb).ipc_prev = ptr::null_mut();
-        (*tcb).blocked_on = 0;
     }
 
     let state = match head.is_null() {
         true => State::Idle,
         false => State::Waiting { head, tail },
     };
-    // SAFETY: `ntfn` is live; one field.
-    unsafe { (*ntfn).state = state };
+    // SAFETY: `ntfn` is live and locked.
+    unsafe { set_state(ntfn, state) };
 }

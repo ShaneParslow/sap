@@ -10,7 +10,7 @@ use sap_abi::{error, label, reg, rights};
 
 use super::{Message, Result};
 use crate::cap::Cap;
-use crate::notification::Notification;
+use crate::notification::{self, Notification};
 use crate::slots;
 use crate::thread::{self, Tcb};
 
@@ -54,7 +54,8 @@ pub fn invoke(target: *mut Tcb, m: &mut Message) -> Result {
         label::TCB_SET_FAULT_HANDLER => set_fault_handler(target, m),
 
         label::TCB_UNBIND_NOTIFICATION => {
-            unbind_notification(target);
+            // SAFETY: as above.
+            unsafe { notification::unbind(target) };
             Ok(0)
         }
 
@@ -172,36 +173,11 @@ fn bind_notification(target: *mut Tcb, m: &mut Message) -> Result {
     }
 
     let ntfn = ptr as *mut Notification;
-    // SAFETY: a thread capability names a live TCB; one field.
-    let thread_bound = unsafe { !(*target).bound_notification.is_null() };
-    // SAFETY: a notification capability names a live notification; one
-    // field.
-    let notification_bound = unsafe { !(*ntfn).bound.is_null() };
-    if thread_bound || notification_bound {
-        return Err(error::ILLEGAL_OPERATION);
+    // SAFETY: the capabilities name a live notification and a live TCB.
+    match unsafe { notification::bind(ntfn, target) } {
+        true => Ok(0),
+        false => Err(error::ILLEGAL_OPERATION),
     }
-
-    // SAFETY: as above, one field each.
-    unsafe { (*target).bound_notification = ntfn };
-    // SAFETY: as above.
-    unsafe { (*ntfn).bound = target };
-    Ok(0)
-}
-
-/// TCB_UNBIND_NOTIFICATION: `target` and its bound notification, if any,
-/// let go of each other.
-fn unbind_notification(target: *mut Tcb) {
-    // SAFETY: a thread capability names a live TCB; one field.
-    let ntfn = unsafe { (*target).bound_notification };
-    if ntfn.is_null() {
-        return;
-    }
-
-    // SAFETY: as above.
-    unsafe { (*target).bound_notification = core::ptr::null_mut() };
-    // SAFETY: a bound notification is live: deleting it unbinds it first
-    // (`notification::finalise`).
-    unsafe { (*ntfn).bound = core::ptr::null_mut() };
 }
 
 /// TCB_SET_FAULT_HANDLER: give `target` a copy of the endpoint capability

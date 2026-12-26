@@ -143,7 +143,8 @@ pub fn preemption(info: &BootInfo) {
     // another, so revoking the second deletes them one by one.
     let carve = try_retype(parent, object::UNTYPED, BIG_BITS, tables, 1);
     ok("carve the table's region", carve);
-    let carve = try_retype(parent, object::UNTYPED, BIG_BITS - 2, objects, 1);
+    // Endpoints, of 32 bytes each: half as large as the slots.
+    let carve = try_retype(parent, object::UNTYPED, BIG_BITS - 1, objects, 1);
     ok("carve the objects' region", carve);
     let carve = try_retype(parent, object::UNTYPED, 16, spinner_memory, 1);
     ok("carve the spinner's region", carve);

@@ -2,6 +2,8 @@
 //! the threads' own TCBs (`ipc_prev`, `ipc_next`), so waiting needs no
 //! memory of the kernel's. The endpoint holds the first and last; the first
 //! one's state says whether the queue is of senders or receivers.
+//!
+//! All of it is protected by the endpoint's lock, which the callers hold.
 
 use core::ptr;
 
@@ -17,7 +19,7 @@ pub(super) unsafe fn first_in(ep: *mut Endpoint, state: ThreadState) -> *mut Tcb
     // SAFETY: per the caller's guarantee; one field.
     let head = unsafe { (*ep).head };
     // SAFETY: a queued thread is live; one field.
-    let matches = !head.is_null() && unsafe { (*head).state } == state;
+    let matches = !head.is_null() && unsafe { (*head).activity.state() } == state;
     if matches { head } else { ptr::null_mut() }
 }
 
@@ -70,10 +72,9 @@ pub(super) unsafe fn dequeue(ep: *mut Endpoint, tcb: *mut Tcb) {
         unsafe { (*next).ipc_prev = prev };
     }
 
-    // SAFETY: `tcb` is live; three fields.
+    // SAFETY: `tcb` is live; two fields.
     unsafe {
         (*tcb).ipc_next = ptr::null_mut();
         (*tcb).ipc_prev = ptr::null_mut();
-        (*tcb).blocked_on = 0;
     }
 }
