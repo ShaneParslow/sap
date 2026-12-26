@@ -18,8 +18,8 @@ use sap_abi::error;
 use sap_abi::rights::{GRANT, GRANT_REPLY, READ, WRITE};
 use sap_abi::syscall::register::{ipc, notification as ntfn_reg, simple};
 use sap_abi::syscall::{
-    CALL, DEBUG_HALT, DEBUG_PUTCHAR, NB_RECV, NB_SEND, POLL, RECV, REPLY, REPLY_RECV, SEND, SIGNAL,
-    WAIT, YIELD,
+    CALL, DEBUG_HALT, DEBUG_PUTCHAR, DRAIN_WRITES, NB_RECV, NB_SEND, POLL, RECV, REPLY, REPLY_RECV,
+    SEND, SIGNAL, WAIT, YIELD,
 };
 use sap_abi::syscall::{halt, recv_source};
 
@@ -112,6 +112,7 @@ pub unsafe fn handle(tcb: *mut Tcb) {
         }
 
         YIELD => sched::yield_current(),
+        DRAIN_WRITES => crate::arch::drain_writes(),
         CALL if is_endpoint(caller, caller.arg(ipc::CAPABILITY)) => ipc(CALL, caller),
 
         CALL => {

@@ -28,7 +28,7 @@ pub fn ipc_buffer() -> &'static mut IpcBuffer {
 pub fn syscall1(number: usize, arg: usize) -> usize {
     let mut regs = Registers::default();
     regs[simple::ARGUMENT] = arg;
-    // SAFETY: the calls made this way (YIELD, the debug calls) touch no
+    // SAFETY: the calls made this way (YIELD, DRAIN_WRITES, the debug calls) touch no
     // memory of this program.
     unsafe { crate::arch::syscall(number, &mut regs) };
     regs[simple::RESULT]
@@ -47,6 +47,13 @@ pub fn time() -> u64 {
 /// to memory it shares with the device, and accesses to the device's registers.
 pub fn device_fence() {
     crate::arch::device_fence();
+}
+
+/// `device_fence`, and wait until what was written is in memory: for devices on a machine
+/// that keeps writes in a buffer where the CPU's instructions don't reach.
+pub fn drain_writes() {
+    device_fence();
+    syscall1(syscall::DRAIN_WRITES, 0);
 }
 
 /// The 64-bit word in a system call's registers from `first` on: a message word, or a

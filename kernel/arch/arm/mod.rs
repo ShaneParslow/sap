@@ -11,11 +11,13 @@ mod psci;
 mod reboot_register;
 pub mod timer;
 pub mod trap;
+mod write_buffer;
 
 pub use cache::{empty_caches, sync_code};
 pub use console::write as console_write;
 pub use paging::{DEVICES_END, PHYSMAP_SIZE, USER_END, phys_to_virt, virt_to_phys};
 pub use trap::UserContext;
+pub use write_buffer::drain_writes;
 
 use core::arch::asm;
 
@@ -52,8 +54,9 @@ extern "C" fn arm_start(dtb: usize, image_pa: usize) -> ! {
     let controller = interrupts::find(&tree).into_iter().flatten();
     let others = interrupts::sigmastar::find(&tree).into_iter().flatten();
     let reboot = reboot_register::find(&tree);
+    let write_buffer = write_buffer::find(&tree);
     let devices = console.into_iter().chain(controller).chain(others);
-    for registers in devices.chain(reboot) {
+    for registers in devices.chain(reboot).chain(write_buffer) {
         boot.keep_device(registers);
     }
 

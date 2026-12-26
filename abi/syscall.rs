@@ -53,6 +53,11 @@ pub const WAIT: usize = 9;
 /// leave no bits, so the bits alone can't tell.
 pub const POLL: usize = 10;
 
+/// Wait until everything the program has written is in memory, where a device reads it. For
+/// the drivers of machines on which no instruction does that; on others it does no more than
+/// such an instruction.
+pub const DRAIN_WRITES: usize = 11;
+
 /// Print one byte, the first argument, on the kernel console.
 ///
 /// TODO: debug-only calls, like seL4's; compile them out of release kernels
@@ -82,7 +87,7 @@ pub mod register {
     /// How many registers a 64-bit word takes.
     pub const WORD_REGISTERS: usize = size_of::<u64>() / size_of::<usize>();
 
-    /// YIELD, the debug calls and unknown calls: at most one argument and
+    /// YIELD, DRAIN_WRITES, the debug calls and unknown calls: at most one argument and
     /// one result.
     pub mod simple {
         pub const ARGUMENT: usize = 0;

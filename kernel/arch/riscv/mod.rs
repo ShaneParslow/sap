@@ -76,6 +76,12 @@ pub fn sync_code(_pa: usize, _size: usize) {
 /// board whose devices don't see the caches. QEMU's do.
 pub fn empty_caches(_pa: usize, _size: usize) {}
 
+/// Wait until everything this hart has written is where devices read it.
+pub fn drain_writes() {
+    // SAFETY: only orders accesses.
+    unsafe { core::arch::asm!("fence iorw, iorw", options(nostack)) };
+}
+
 /// Resume a thread in user mode with the registers in `context`.
 pub fn return_to_user(context: &mut UserContext) -> ! {
     trap::resume_user(context)

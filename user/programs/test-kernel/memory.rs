@@ -281,6 +281,7 @@ pub fn uncached(info: &BootInfo) {
             let changed = unsafe { word.read_volatile() };
             assert_eq!(changed, !found, "word {index}, written past the caches");
         }
+        sap_rt::sys::drain_writes();
         ok("unmap", vspace::unmap_frame(frame));
     }
 
