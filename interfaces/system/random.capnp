@@ -3,7 +3,7 @@
 # has to differ from everybody else's.
 #
 # Two kinds of servers have this interface. A device's driver
-# (`user/programs/virtio-random`) gives what its device does, as fast as that is. The
+# (`user/programs/virtio-random` and others) gives what its device does, as fast as that is. The
 # program `random` (`user/programs/random`) is what everybody else uses: it takes a little
 # from a device, and makes any number of bytes of it.
 #

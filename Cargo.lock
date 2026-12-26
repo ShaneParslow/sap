@@ -840,6 +840,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sigmastar-random"
+version = "0.1.0"
+dependencies = [
+ "capnp 0.27.2",
+ "sap-bindings",
+ "sap-interfaces",
+ "sap-process",
+ "sap-rpc",
+ "sap-rt",
+]
+
+[[package]]
 name = "smoltcp"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

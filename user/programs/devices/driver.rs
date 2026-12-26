@@ -27,6 +27,7 @@ use sap_rt::slots::{self, slot};
 use sap_virtio::device;
 
 use crate::components::sigmastar_ethernet_capnp::sigmastar_ethernet_bootstrap;
+use crate::components::sigmastar_random_capnp::sigmastar_random_bootstrap;
 use crate::components::virtio_block_capnp::virtio_block_bootstrap;
 use crate::components::virtio_ethernet_capnp::virtio_ethernet_bootstrap;
 use crate::components::virtio_random_capnp::virtio_random_bootstrap;
@@ -151,6 +152,23 @@ pub fn sigmastar_ethernet(image_hash: &[u8]) -> Driver<'_> {
     }
 }
 
+/// The driver of the random number generator in SigmaStar's SSD202D, whose image has
+/// `image_hash`.
+pub fn sigmastar_random(image_hash: &[u8]) -> Driver<'_> {
+    Driver {
+        kind: Kind::Named("mstar,msc313-rng"),
+        name: "random",
+        image_hash,
+        registers: 1,
+        has_interrupt: false,
+        pages: 0,
+        interface: random_capnp::random::TYPE_ID,
+        takes_channels: false,
+        bootstrap: sigmastar_random_bootstrap,
+        stop: None,
+    }
+}
+
 /// Have the Ethernet device in SigmaStar's SSD202D neither receive nor send: its control
 /// register, the first in the second place, is 0.
 ///
@@ -235,6 +253,15 @@ fn sigmastar_ethernet_bootstrap(device: &Found) -> Vec<u8> {
         root.set_log(11);
         root.set_dma_offset(device.dma_offset as u32);
         root.set_address(device.ethernet_address.as_ref().map_or(&[], |own| &own[..]));
+    })
+}
+
+fn sigmastar_random_bootstrap(device: &Found) -> Vec<u8> {
+    message::<sigmastar_random_bootstrap::Owned>(|mut root| {
+        root.set_endpoint(0);
+        root.set_registers(1);
+        root.set_registers_offset(offset(device, 0));
+        root.set_log(2);
     })
 }
 

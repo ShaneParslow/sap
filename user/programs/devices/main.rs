@@ -46,6 +46,13 @@ mod components {
         ));
     }
     #[allow(clippy::all, dead_code)]
+    pub mod sigmastar_random_capnp {
+        include!(concat!(
+            env!("OUT_DIR"),
+            "/sigmastar-random/sigmastar_random_capnp.rs"
+        ));
+    }
+    #[allow(clippy::all, dead_code)]
     pub mod virtio_block_capnp {
         include!(concat!(
             env!("OUT_DIR"),
@@ -118,6 +125,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let random = bootstrap.get_virtio_random();
     let watchdog = bootstrap.get_watchdog();
     let sigmastar_ethernet = bootstrap.get_sigmastar_ethernet();
+    let sigmastar_random = bootstrap.get_sigmastar_random();
     // Whoever starts this may leave some out, and those devices are left alone.
     let drivers = [
         driver::block(block.expect("devices: a driver's hash")),
@@ -125,6 +133,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
         driver::serial(serial.expect("devices: a driver's hash")),
         driver::random(random.expect("devices: a driver's hash")),
         driver::sigmastar_ethernet(sigmastar_ethernet.expect("devices: a driver's hash")),
+        driver::sigmastar_random(sigmastar_random.expect("devices: a driver's hash")),
     ];
     let watchdogs = driver::watchdogs(watchdog.expect("devices: a driver's hash"));
     let drivers = drivers.into_iter().chain(watchdogs);

@@ -35,4 +35,6 @@ struct DevicesBootstrap $Component.program("devices")
   watchdog @8 :Data $Component.imageHash("watchdog");
   # The driver of the Ethernet device in SigmaStar's SSD202D.
   sigmastarEthernet @9 :Data $Component.imageHash("sigmastar-ethernet");
+  # And of its random number generator.
+  sigmastarRandom @10 :Data $Component.imageHash("sigmastar-random");
 }

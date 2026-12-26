@@ -51,6 +51,7 @@ impl Manager {
             root.set_virtio_random(&info.virtio_random_hash);
             root.set_virtio_ethernet(&info.virtio_ethernet_hash);
             root.set_sigmastar_ethernet(&info.sigmastar_ethernet_hash);
+            root.set_sigmastar_random(&info.sigmastar_random_hash);
         }
         root.set_watchdog(&info.watchdog_hash);
 

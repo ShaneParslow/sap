@@ -148,6 +148,7 @@ struct Env {
     network_hash: [u8; 32],
     watchdog_hash: [u8; 32],
     sigmastar_ethernet_hash: [u8; 32],
+    sigmastar_random_hash: [u8; 32],
     random_hash: [u8; 32],
     resolver: usize,
     /// Whether user mode may use CHERI capabilities.
@@ -234,6 +235,7 @@ fn env(startup: &'static Startup) -> Result<Env, capnp::Error> {
         network_hash: hash(imports.get_network_hash()?),
         watchdog_hash: hash(imports.get_watchdog_hash()?),
         sigmastar_ethernet_hash: hash(imports.get_sigmastar_ethernet_hash()?),
+        sigmastar_random_hash: hash(imports.get_sigmastar_random_hash()?),
         random_hash: hash(imports.get_random_hash()?),
         resolver: import(imports.get_resolver()),
         #[cfg(target_arch = "riscv64")]

@@ -113,6 +113,11 @@
 		};
 	};
 
+	rng@1f224400 {
+		compatible = "mstar,msc313-rng";
+		reg = <0x1f224400 0x10>;
+	};
+
 	rtc@1f002400 {
 		compatible = "mstar,msc313-rtc";
 		reg = <0x1f002400 0x40>;

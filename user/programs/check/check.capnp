@@ -56,6 +56,8 @@ struct CheckBootstrap $Component.program("check")
   watchdogHash @19 :Data $Component.imageHash("watchdog");
   # And of the driver of the Ethernet device in SigmaStar's SSD202D.
   sigmastarEthernetHash @20 :Data $Component.imageHash("sigmastar-ethernet");
+  # And of its random number generator.
+  sigmastarRandomHash @21 :Data $Component.imageHash("sigmastar-random");
 }
 
 enum Part {
