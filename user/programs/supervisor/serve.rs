@@ -15,10 +15,9 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 
 use sap_interfaces::rpc;
-use sap_rpc::{Answer, Answered, Exception, Message, Request, Serve};
-use sap_rt::endpoint::{self, Give};
+use sap_rpc::{Answer, Answered, Exception, Message, PlainAnswer, PlainAnswered, Request, Serve};
+use sap_rt::endpoint::Give;
 use sap_rt::println;
-use sap_rt::slots::slot;
 
 use crate::api::{Handle, StartsFor};
 use crate::channels::OwnEnds;
@@ -97,12 +96,10 @@ impl Serve for Service {
         self.0.borrow_mut().start_paused();
     }
 
-    /// Handle what an instance says to its parent, or its fault. Whatever it is, it is
-    /// answered: the sender may be there for a while yet, and as long as it waits for an
-    /// answer, the supervisor can't use the reply object to receive anything else.
-    fn message(&mut self, message: &Message<'_>, reply: usize) -> bool {
+    /// Handle what an instance says to its parent, or its fault.
+    fn message(&mut self, message: &Message<'_>, answer: PlainAnswer) -> PlainAnswered {
         if message.badge & !BADGE_INDEX != INSTANCE_BADGE {
-            return false;
+            return answer.is_call();
         }
 
         let supervisor = &mut *self.0.borrow_mut();
@@ -112,14 +109,11 @@ impl Serve for Service {
                 "supervisor: ignored a message with label {} from an instance that is gone",
                 message.label
             );
-            Reply::label(REFUSED).send(reply);
-            return true;
+            return Reply::label(REFUSED).send(answer);
         }
-        let answer =
+        let reply =
             supervisor.serve_parent(index, message.label, message.words, message.capabilities);
-        let answer = answer.unwrap_or_else(|| Reply::label(REFUSED));
-        answer.send(reply);
-        true
+        reply.send(answer)
     }
 
     fn next_reply(&mut self) -> usize {
@@ -129,7 +123,7 @@ impl Serve for Service {
 
 /// The label of a refusal: any but 0, which programs take for one whatever they asked, and
 /// the kernel for the answer to a fault that stops the thread.
-const REFUSED: usize = 1;
+pub const REFUSED: usize = 1;
 
 /// A plain message that answers an instance.
 pub struct Reply {
@@ -148,12 +142,8 @@ impl Reply {
         }
     }
 
-    /// Reply with it on the reply object in slot `reply`.
-    fn send(&self, reply: usize) {
-        let _ = endpoint::reply(reply, self.label, &self.words, &self.gives);
-        // Those the caller had no room for go.
-        for give in self.gives.iter().filter(|give| give.moved) {
-            let _ = slot(give.cptr).delete();
-        }
+    /// Have it be the `answer` to a message.
+    fn send(&self, answer: PlainAnswer) -> PlainAnswered {
+        answer.reply(self.label, &self.words, &self.gives)
     }
 }

@@ -25,7 +25,7 @@ use crate::launch::routes;
 use crate::memory::Memory;
 use crate::message::{Kept, text};
 use crate::objects::{drop_original, drop_slot, free_place, new_badged, slot};
-use crate::serve::Reply;
+use crate::serve::{REFUSED, Reply};
 use crate::supervisor::{API_BADGE, CLIENT_RIGHTS, INSTANCE_BADGE, StartError, Supervisor};
 
 /// How many times in a row an instance may fail within a second of
@@ -230,27 +230,27 @@ impl Supervisor {
     /// `caps` capabilities in the receive window: a question about a client of
     /// its exports or about a capability, a request about a channel or for its
     /// notification, its exit, or a fault. The last two end the instance, or
-    /// restart it if it failed and its component says so; for them, and for what it doesn't
-    /// know, there is no answer.
+    /// restart it if it failed and its component says so. They are refused, as what it
+    /// doesn't know: the sender is gone, or a thread that faulted stays stopped.
     pub fn serve_parent(
         &mut self,
         index: usize,
         label: usize,
         words: &[u64],
         caps: usize,
-    ) -> Option<Reply> {
+    ) -> Reply {
         let first = words.first().copied().unwrap_or(0);
         let name = &self.instance(index).name;
         let end = match label {
-            parent::CLIENT => return Some(self.name_client(index, first)),
-            parent::OPEN_CHANNEL => return Some(self.open_channel(index, first, caps)),
-            parent::TAKE_END => return Some(self.take_end(index, first)),
-            parent::NEXT_CHANNEL => return Some(self.next_channel(index)),
-            parent::ACCEPT_CHANNEL => return Some(self.accept_channel(index, first)),
-            parent::TAKE_BUFFER => return Some(self.take_buffer(index, first)),
-            parent::CLOSE_CHANNEL => return Some(self.close_channel(index, first)),
-            parent::INTERFACE => return Some(self.own_interface(caps)),
-            parent::NOTIFICATION => return Some(self.give_notification(index)),
+            parent::CLIENT => return self.name_client(index, first),
+            parent::OPEN_CHANNEL => return self.open_channel(index, first, caps),
+            parent::TAKE_END => return self.take_end(index, first),
+            parent::NEXT_CHANNEL => return self.next_channel(index),
+            parent::ACCEPT_CHANNEL => return self.accept_channel(index, first),
+            parent::TAKE_BUFFER => return self.take_buffer(index, first),
+            parent::CLOSE_CHANNEL => return self.close_channel(index, first),
+            parent::INTERFACE => return self.own_interface(caps),
+            parent::NOTIFICATION => return self.give_notification(index),
 
             parent::EXIT => {
                 if first == 0 {
@@ -273,7 +273,7 @@ impl Supervisor {
 
             _ => {
                 println!("supervisor: ignored a message from an instance with label {label}");
-                return None;
+                return Reply::label(REFUSED);
             }
         };
 
@@ -284,7 +284,7 @@ impl Supervisor {
         } else {
             self.end_instance(index, end);
         }
-        None
+        Reply::label(REFUSED)
     }
 
     /// Instance `index` has ended for good, as `end`. With one that ends the supervisor's

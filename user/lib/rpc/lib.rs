@@ -61,7 +61,8 @@ pub use asker::{Arrival, Asker, OnAsker};
 pub use capabilities::{Capabilities, Field, Gives, Sent, Window};
 pub use connection::{Connection, Import, OPEN_CALLS, OnConnection, Question, Stash};
 pub use direct::{Object, label};
-pub use listener::{Channels, ClientChannel, Listener, Message, NoChannels, OneChannel, Serve};
+pub use listener::{Channels, ClientChannel, Listener, Message, NoChannels, OneChannel};
+pub use listener::{PlainAnswer, PlainAnswered, Serve};
 pub use message::{
     Answer, Answered, CALL_WORDS, CAPABILITY_WORDS, Postponed, RETURN_WORDS, Reply, Request,
 };

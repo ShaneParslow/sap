@@ -15,7 +15,7 @@
 //! notification, with `signal::OWN`, and hears of it between calls (`Serve`). A driver
 //! has its device's interrupts do that.
 
-use sap_channel::{Channel, Received, signal};
+use sap_channel::{Channel, Give, Received, signal};
 use sap_message::as_bytes;
 use sap_process::parent;
 use sap_sys::abi::message::MAX_MESSAGE_LENGTH;
@@ -143,12 +143,11 @@ pub trait Serve {
     /// one that says it can finish (`Component.finishes`) hears this.
     fn finish(&mut self) {}
 
-    /// Take a message that arrived through the kernel, if it isn't meant as a call:
-    /// whether that is so. The server replies to it itself, on the reply object in
-    /// slot `reply`, or not at all. The capabilities that came with it are in the
+    /// Take a message that arrived through the kernel, if it isn't meant as a call, and
+    /// say with `answer` what becomes of it. The capabilities that came with it are in the
     /// listener's window, and what is left there is deleted.
-    fn message(&mut self, _message: &Message<'_>, _reply: usize) -> bool {
-        false
+    fn message(&mut self, _message: &Message<'_>, answer: PlainAnswer) -> PlainAnswered {
+        answer.is_call()
     }
 
     /// The client with the channel that `Request::client` told by `badge` is gone.
@@ -164,8 +163,8 @@ pub trait Serve {
     /// some, and again as long as there are.
     fn answer_waiting(&mut self, _answers: &mut Answers<'_, '_, '_>) {}
 
-    /// A reply object for the calls to come, after the answer to one by the kernel was
-    /// postponed, which keeps the last one.
+    /// A reply object for what is to come, after the answer to a call by the kernel, or to a
+    /// plain message, was postponed, which keeps the last one.
     fn next_reply(&mut self) -> usize {
         unreachable!("a server that postpones answers has more reply objects")
     }
@@ -179,6 +178,51 @@ pub struct Message<'m> {
     pub words: &'m [u64],
     /// How many capabilities came with it.
     pub capabilities: usize,
+}
+
+/// The answer to a plain message (`Serve::message`), to be given in one of these ways: a
+/// sender that is left waiting has the reply object, and the server could receive nothing
+/// more with it.
+#[must_use]
+pub struct PlainAnswer {
+    reply: usize,
+    /// `Listener::space`, where what it gives is.
+    space: usize,
+}
+
+/// What became of a plain message.
+#[must_use]
+pub struct PlainAnswered(Outcome);
+
+enum Outcome {
+    IsCall,
+    Sent,
+    Later,
+}
+
+impl PlainAnswer {
+    /// Not at all: the message is meant as a call.
+    pub fn is_call(self) -> PlainAnswered {
+        PlainAnswered(Outcome::IsCall)
+    }
+
+    /// Reply with `label`, `words` and the capabilities `gives`. Of those that are moved,
+    /// what the sender has no room for is deleted. Nothing happens if nobody waits for it.
+    ///
+    /// To a fault, the label says whether the thread goes on (`sap_abi::fault`).
+    pub fn reply(self, label: usize, words: &[u64], gives: &[Give]) -> PlainAnswered {
+        let _ = endpoint::reply(self.reply, label, words, gives);
+        for give in gives.iter().filter(|give| give.moved) {
+            let _ = SlotRef::new(self.space, give.cptr).delete();
+        }
+        PlainAnswered(Outcome::Sent)
+    }
+
+    /// Later: the server replies itself, on the reply object in the slot that is returned,
+    /// which it has from now on. It needs another for what comes next (`Serve::next_reply`).
+    pub fn later(self) -> (usize, PlainAnswered) {
+        (self.reply, PlainAnswered(Outcome::Later))
+    }
 }
 
 /// For a server that only answers calls: what does.
@@ -299,8 +343,17 @@ impl Listener {
                         words: &words[..message.info.length()],
                         capabilities: arrived.received().len(),
                     };
-                    if serve.message(&received, reply_object) {
-                        continue;
+                    let plain = PlainAnswer {
+                        reply: reply_object,
+                        space: self.space,
+                    };
+                    match serve.message(&received, plain).0 {
+                        Outcome::IsCall => {}
+                        Outcome::Sent => continue,
+                        Outcome::Later => {
+                            reply_object = serve.next_reply();
+                            continue;
+                        }
                     }
 
                     let call = Call {
