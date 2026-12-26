@@ -48,31 +48,7 @@ pub fn check_network(info: &Env) {
     }
     let (random_handle, random) = start_random(info, &manager);
 
-    let mut scratch = [0u64; 32];
-    let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
-    let mut message = Builder::new(&mut allocator);
-    let mut root = message.init_root::<network_bootstrap::Builder>();
-    root.set_endpoint(0);
-    root.set_devices(1);
-    root.set_random(2);
-    root.set_log(3);
-    let bootstrap = message.get_segments_for_output()[0].to_vec();
-    let component = Component {
-        routes: &[
-            To::Serve,
-            To::Passed(0),
-            To::Passed(1),
-            To::Client("log", "log"),
-        ],
-        exports: &["network"],
-        takes_channels: true,
-        // Less than all of the connections made here would take together.
-        reservation: 3 << 20,
-        limit: 3 << 20,
-        ..Component::new("network", &info.network_hash, &bootstrap)
-    };
-    let started = start(info, &component, &[manager.devices, random]);
-    let (handle, network) = started.expect("start network");
+    let (handle, network) = start_network(info, "", &[manager.devices, random]);
 
     let mut place = Place::new();
     if has_device {
@@ -102,6 +78,9 @@ pub fn check_network(info: &Env) {
     place.end();
 
     assert_eq!(wait(handle), Ok(Ended::Stopped));
+    if has_device {
+        check_given_address(info, &[manager.devices, random]);
+    }
     stop(random_handle);
     assert_eq!(wait(random_handle), Ok(Ended::Stopped));
     for (handle, served) in [(handle, network), (random_handle, random)] {
@@ -112,6 +91,60 @@ pub fn check_network(info: &Env) {
     if !has_device {
         println!("missing device: an Ethernet device, to check the network on");
     }
+}
+
+/// Start `network` with the capabilities `passed`: to the devices, and to random bytes. It has
+/// the address `address`, or asks for one if that is empty. Its handle, and its export.
+fn start_network(info: &Env, address: &str, passed: &[usize]) -> (usize, usize) {
+    let mut scratch = [0u64; 32];
+    let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
+    let mut message = Builder::new(&mut allocator);
+    let mut root = message.init_root::<network_bootstrap::Builder>();
+    root.set_endpoint(0);
+    root.set_devices(1);
+    root.set_random(2);
+    root.set_log(3);
+    root.set_address(address);
+    let bootstrap = message.get_segments_for_output()[0].to_vec();
+    let component = Component {
+        routes: &[
+            To::Serve,
+            To::Passed(0),
+            To::Passed(1),
+            To::Client("log", "log"),
+        ],
+        exports: &["network"],
+        takes_channels: true,
+        // Less than all of the connections made here would take together.
+        reservation: 3 << 20,
+        limit: 3 << 20,
+        ..Component::new("network", &info.network_hash, &bootstrap)
+    };
+    let started = start(info, &component, passed);
+    started.expect("start network")
+}
+
+/// A machine that is told its address has that at once, and reaches others on its network.
+fn check_given_address(info: &Env, passed: &[usize]) {
+    let (handle, network) = start_network(info, "10.0.2.77/24", passed);
+    let mut place = Place::new();
+    let (mut channel, object, words) = place.connect(network);
+
+    let addresses = Network(channel.object(&object)).addresses(words, |_, _| ());
+    let addresses = addresses.expect("its addresses");
+    let addresses = addresses.get().expect("its addresses").get_addresses();
+    let addresses = addresses.expect("its addresses").iter();
+    let own: Vec<&[u8]> = addresses.map(|own| own.expect("an address")).collect();
+    assert_eq!(own, [[10, 0, 2, 77]], "only the one it was given");
+    let connection = connect(&mut channel, &object, words, &ECHO, ECHO_PORT);
+    connection.expect("connect from the address it was given");
+
+    drop(channel);
+    place.end();
+    stop(handle);
+    assert_eq!(wait(handle), Ok(Ended::Stopped));
+    let _ = slots::slot(network).delete();
+    slots::free_range(handle, 2);
 }
 
 /// Connect to `port` of the machine with `address`.

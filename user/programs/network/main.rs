@@ -94,6 +94,9 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let room = Room::new(place, 1).expect("network: room for a channel");
     let (mut buffer, mut words) = (vec![0; MAX_ANSWER + 32], vec![0; MAX_ANSWER + 32]);
     let clock = Clock::new(startup.timer_hz);
+    let own = bootstrap.get_address().expect("network: its address");
+    let own = own.to_str().expect("network: its address");
+    let own = (!own.is_empty()).then(|| own.parse().expect("network: its address"));
     let online = match &device {
         Some(device) => {
             let asker = room.open_asker(0, device.number(), Window::NONE, &mut buffer);
@@ -104,7 +107,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
 
             let mut link = Link::new(asker, adopted, longest);
             let random = random(import(bootstrap.get_random())).expect("network: a random key");
-            let stack = Stack::new(&mut link, address, random, clock.now());
+            let stack = Stack::new(&mut link, address, own, random, clock.now());
             Some(Online {
                 link,
                 stack,

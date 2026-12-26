@@ -1,5 +1,6 @@
 //! TCP/IP over a link, by the library `smoltcp`: its interface to the network, all of its
-//! sockets, and the machine's own address, which the network gives it (DHCP). What the
+//! sockets, and the machine's own address, which the network gives it (DHCP) unless it has
+//! one already. What the
 //! sockets are for is in `tcp` and `names`.
 
 use sap_random::Generator;
@@ -44,7 +45,8 @@ impl Clock {
 pub struct Stack {
     pub interface: Interface,
     pub sockets: SocketSet<'static>,
-    dhcp: SocketHandle,
+    /// The one that asks for the machine's address, unless that was given.
+    dhcp: Option<SocketHandle>,
     /// For what others aren't to guess.
     pub random: Generator,
     /// The one that asks for the addresses of names.
@@ -52,23 +54,35 @@ pub struct Stack {
 }
 
 impl Stack {
-    /// A machine on `link` whose Ethernet address is `address`.
-    pub fn new(link: &mut Link<'_>, address: [u8; 6], mut random: Generator, now: Instant) -> Self {
-        let address = HardwareAddress::Ethernet(EthernetAddress(address));
+    /// A machine on `link` whose Ethernet address is `ethernet`. It has the address `own`, or
+    /// asks for one.
+    pub fn new(
+        link: &mut Link<'_>,
+        ethernet: [u8; 6],
+        own: Option<Ipv4Cidr>,
+        mut random: Generator,
+        now: Instant,
+    ) -> Self {
+        let address = HardwareAddress::Ethernet(EthernetAddress(ethernet));
         let mut config = Config::new(address);
         config.random_seed = u64::from_le_bytes(random.next());
         let interface = Interface::new(config, link, now);
 
         let mut sockets = SocketSet::new(alloc::vec![]);
-        let dhcp = sockets.add(dhcpv4::Socket::new());
+        let asks = own.is_none();
+        let dhcp = asks.then(|| sockets.add(dhcpv4::Socket::new()));
         let names = sockets.add(dns::Socket::new(&[], alloc::vec![]));
-        Stack {
+        let mut stack = Stack {
             interface,
             sockets,
             dhcp,
             random,
             names,
+        };
+        if own.is_some() {
+            stack.set_address(own);
         }
+        stack
     }
 
     /// Take the frames that arrived on `link`. After each, `taken` may change the sockets,
@@ -101,7 +115,10 @@ impl Stack {
 
     /// Have the addresses that the network gave the machine, if it said something new.
     fn configure(&mut self) {
-        let dhcp = self.sockets.get_mut::<dhcpv4::Socket>(self.dhcp);
+        let Some(dhcp) = self.dhcp else {
+            return;
+        };
+        let dhcp = self.sockets.get_mut::<dhcpv4::Socket>(dhcp);
         let (address, router, servers) = match dhcp.poll() {
             None => return,
             Some(dhcpv4::Event::Deconfigured) => (None, None, Default::default()),
