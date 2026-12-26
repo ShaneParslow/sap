@@ -115,7 +115,7 @@ pub fn on_interrupt() {
         crate::sched::tick();
     }
 
-    let mut next = crate::timer::fire_due(start).unwrap_or(u64::MAX);
+    let mut next = crate::timer::fire_due(start);
     if next <= start {
         // More are due than fire at once. Threads get as long as this took
         // before the rest, so many timers due together, which can be any

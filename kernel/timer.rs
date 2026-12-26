@@ -25,7 +25,9 @@
 //! other programs have armed.
 //!
 //! That tree, and what is in the timers but their slots, has one lock (`ARMED`),
-//! which comes after that on capabilities, and before a notification's.
+//! which comes after that on capabilities, and before a notification's. The deadline of the
+//! first is also outside of it (`FIRST_DEADLINE`), so that a CPU takes the lock at its
+//! ticks only if a timer is due.
 //!
 //! `crate::clock` shares the machine's one hardware timer between the
 //! scheduler's ticks and these: it is told of deadlines earlier
@@ -33,6 +35,7 @@
 //! passed.
 
 use core::ptr;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use sap_abi::{error, rights};
 
@@ -72,6 +75,11 @@ const _: () = assert!(size_of::<Timer>() <= 1 << TIMER_BITS);
 static ARMED: Locked<Tree, { rank::TIMERS }> = Locked::new(Tree {
     first: ptr::null_mut(),
 });
+
+/// When the first armed timer is due; never, `u64::MAX`, if there is none. Written with the
+/// lock (`Tree::put`), read without: a CPU that reads an earlier value may miss a timer
+/// armed just now, but the CPU that armed it expects that one itself (`clock::expect`).
+static FIRST_DEADLINE: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// The tree of armed timers: its root, the one due first, or null.
 struct Tree {
@@ -165,8 +173,13 @@ pub unsafe fn finalise(timer: *mut Timer) {
 
 /// Fire the timers whose deadline has passed by `now`, at most
 /// `FIRED_AT_ONCE` of them, the earliest first. Returns the deadline of the
-/// first one still armed, which has passed if there were more.
-pub fn fire_due(now: u64) -> Option<u64> {
+/// first one still armed, which has passed if there were more, or `u64::MAX`.
+pub fn fire_due(now: u64) -> u64 {
+    let first = FIRST_DEADLINE.load(Ordering::Relaxed);
+    if first > now {
+        return first;
+    }
+
     let mut tree = ARMED.lock();
     for _ in 0..FIRED_AT_ONCE {
         let timer = tree.first;
@@ -181,9 +194,7 @@ pub fn fire_due(now: u64) -> Option<u64> {
         }
     }
 
-    let next = tree.first;
-    // SAFETY: as above; one field.
-    (!next.is_null()).then(|| unsafe { (*next).deadline })
+    FIRST_DEADLINE.load(Ordering::Relaxed)
 }
 
 /// Signal the notification of `timer`, if it still has one.
@@ -238,6 +249,12 @@ impl Tree {
     unsafe fn put(&mut self, parent: *mut Timer, side: usize, timer: *mut Timer) {
         if parent.is_null() {
             self.first = timer;
+            let deadline = match timer.is_null() {
+                true => u64::MAX,
+                // SAFETY: `timer` is live (caller's guarantee); one field.
+                false => unsafe { (*timer).deadline },
+            };
+            FIRST_DEADLINE.store(deadline, Ordering::Relaxed);
         } else {
             // SAFETY: `parent` is live (caller's guarantee); one field.
             unsafe { (*parent).children[side] = timer };
