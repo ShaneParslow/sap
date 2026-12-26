@@ -6,7 +6,6 @@ use alloc::rc::Rc;
 use alloc::vec::Vec;
 
 use fdt::Fdt;
-use fdt::node::FdtNode;
 use sap_rt::println;
 use sap_virtio::Registers;
 
@@ -39,25 +38,10 @@ fn places(tree: &[u8]) -> Vec<(usize, usize)> {
         println!("no device tree, so no devices");
         return Vec::new();
     }
-    let tree = Fdt::new(tree).expect("devices: the device tree");
-    let places = tree::nodes(&tree, COMPATIBLE)
-        .filter_map(|node| Some((tree::address(&node)?, interrupt_line(&node)?)));
+    let tree = &Fdt::new(tree).expect("devices: the device tree");
+    let places = tree::nodes(tree, COMPATIBLE)
+        .filter_map(|node| Some((tree::address(&node)?, tree::interrupt_line(tree, &node)?)));
     places.collect()
-}
-
-/// The interrupt line of `node`, as the machine's interrupt controller numbers them. How
-/// the device tree says that is up to the controller.
-fn interrupt_line(node: &FdtNode) -> Option<usize> {
-    let words = node.property("interrupts")?.value.chunks_exact(4);
-    let mut words = words.map(|word| u32::from_be_bytes([word[0], word[1], word[2], word[3]]));
-    match (words.next()?, words.next(), words.next()) {
-        // RISC-V's PLIC: the line.
-        (line, None, None) => Some(line as usize),
-        // Arm's GIC: shared by all CPUs, the number among those, after the 32 of each
-        // CPU, and how the line signals.
-        (0, Some(number), Some(_)) => Some(32 + number as usize),
-        _ => None,
-    }
 }
 
 /// The devices of `kinds` at `places`, the address and the interrupt line of each, which
