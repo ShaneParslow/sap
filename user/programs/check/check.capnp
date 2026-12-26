@@ -54,6 +54,8 @@ struct CheckBootstrap $Component.program("check")
   networkHash @18 :Data $Component.imageHash("network");
   # And of the driver of the D1's watchdog.
   watchdogHash @19 :Data $Component.imageHash("watchdog");
+  # And of the driver of the Ethernet device in SigmaStar's SSD202D.
+  sigmastarEthernetHash @20 :Data $Component.imageHash("sigmastar-ethernet");
 }
 
 enum Part {

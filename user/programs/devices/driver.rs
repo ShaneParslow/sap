@@ -5,8 +5,8 @@
 //! TODO: take a driver's limits and its struct from its manifest, through the
 //! resolver, once a composition's exports can be had by who made it.
 
+use alloc::format;
 use alloc::vec::Vec;
-use alloc::{format, vec};
 
 use capnp::message::{Builder, SingleSegmentAllocator};
 use capnp::traits::Owned;
@@ -21,16 +21,18 @@ use sap_process::process_slot;
 use sap_ring::as_bytes_mut;
 use sap_rpc::{Object, Window};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
+use sap_rt::address::mapped;
 use sap_rt::endpoint::Give;
 use sap_rt::slots::{self, slot};
 use sap_virtio::device;
 
+use crate::components::sigmastar_ethernet_capnp::sigmastar_ethernet_bootstrap;
 use crate::components::virtio_block_capnp::virtio_block_bootstrap;
 use crate::components::virtio_ethernet_capnp::virtio_ethernet_bootstrap;
 use crate::components::virtio_random_capnp::virtio_random_bootstrap;
 use crate::components::virtio_serial_capnp::virtio_serial_bootstrap;
 use crate::components::watchdog_capnp::{Maker, watchdog_bootstrap};
-use crate::machine::{self, DmaMemory, Machine, PAGE};
+use crate::machine::{self, DmaMemory, Machine};
 use crate::tree::Found;
 
 /// The memory of a driver, in bytes.
@@ -45,21 +47,28 @@ pub enum Kind {
     Named(&'static str),
 }
 
-/// A program that drives one kind of devices. It is passed, in this order, the device's
-/// registers, its interrupt if it has one for the driver, and `pages` pages of memory for
-/// DMA; imports the log; and serves the device as its one export.
+/// A program that drives one kind of devices. It is passed, in this order, the pages of the
+/// device's registers, its interrupt if it wants that, and `pages` pages of memory for DMA;
+/// imports the log; and serves the device as its one export.
 pub struct Driver<'a> {
     /// The kind, and what it is called.
     pub kind: Kind,
     pub name: &'static str,
     /// The hash of its image.
     image_hash: &'a [u8],
+    /// In how many places its devices have registers.
+    registers: usize,
+    has_interrupt: bool,
     pages: usize,
     /// The id of the interface it serves the device with, and whether on channels too.
-    interface: u64,
+    pub interface: u64,
     takes_channels: bool,
-    /// Its bootstrap message, for a device whose registers are at an offset in their page.
-    bootstrap: fn(u32) -> Vec<u8>,
+    /// Its bootstrap message for a device.
+    bootstrap: fn(&Found) -> Vec<u8>,
+    /// Stop a device that an earlier driver may have started, so that it doesn't write to
+    /// memory any more, if it does and wasn't reset when it was found. Its registers are
+    /// mapped where the device says.
+    stop: Option<unsafe fn(&Found)>,
 }
 
 /// The driver of virtio block devices, whose image has `image_hash`.
@@ -68,10 +77,13 @@ pub fn block(image_hash: &[u8]) -> Driver<'_> {
         kind: Kind::Virtio(device::BLOCK),
         name: "disk",
         image_hash,
+        registers: 1,
+        has_interrupt: true,
         pages: 2,
         interface: block_capnp::block_device::TYPE_ID,
         takes_channels: true,
         bootstrap: block_bootstrap,
+        stop: None,
     }
 }
 
@@ -81,10 +93,13 @@ pub fn ethernet(image_hash: &[u8]) -> Driver<'_> {
         kind: Kind::Virtio(device::NETWORK),
         name: "ethernet",
         image_hash,
+        registers: 1,
+        has_interrupt: true,
         pages: 7,
         interface: ethernet_capnp::ethernet_device::TYPE_ID,
         takes_channels: true,
         bootstrap: ethernet_bootstrap,
+        stop: None,
     }
 }
 
@@ -94,10 +109,13 @@ pub fn serial(image_hash: &[u8]) -> Driver<'_> {
         kind: Kind::Virtio(device::CONSOLE),
         name: "serial",
         image_hash,
+        registers: 1,
+        has_interrupt: true,
         pages: 4,
         interface: serial_capnp::serial_port::TYPE_ID,
         takes_channels: true,
         bootstrap: serial_bootstrap,
+        stop: None,
     }
 }
 
@@ -107,11 +125,41 @@ pub fn random(image_hash: &[u8]) -> Driver<'_> {
         kind: Kind::Virtio(device::ENTROPY),
         name: "random",
         image_hash,
+        registers: 1,
+        has_interrupt: true,
         pages: 1,
         interface: random_capnp::random::TYPE_ID,
         takes_channels: false,
         bootstrap: random_bootstrap,
+        stop: None,
     }
+}
+
+/// The driver of the Ethernet device in SigmaStar's SSD202D, whose image has `image_hash`.
+pub fn sigmastar_ethernet(image_hash: &[u8]) -> Driver<'_> {
+    Driver {
+        kind: Kind::Named("mstar,msc313-emac"),
+        name: "ethernet",
+        image_hash,
+        registers: 2,
+        has_interrupt: true,
+        pages: 7,
+        interface: ethernet_capnp::ethernet_device::TYPE_ID,
+        takes_channels: true,
+        bootstrap: sigmastar_ethernet_bootstrap,
+        stop: Some(stop_sigmastar_ethernet),
+    }
+}
+
+/// Have the Ethernet device in SigmaStar's SSD202D neither receive nor send: its control
+/// register, the first in the second place, is 0.
+///
+/// # Safety
+/// `device` must be one, with its registers mapped.
+unsafe fn stop_sigmastar_ethernet(device: &Found) {
+    let control = mapped::<u32>(device.registers[1].mapped());
+    // SAFETY: this function's own guarantee.
+    unsafe { control.write_volatile(0) };
 }
 
 /// The drivers of the boards' watchdogs, which are one program, whose image has `image_hash`:
@@ -121,27 +169,30 @@ pub fn watchdogs(image_hash: &[u8]) -> [Driver<'_>; 2] {
         kind: Kind::Named(compatible),
         name: "watchdog",
         image_hash,
+        registers: 1,
+        has_interrupt: false,
         pages: 0,
         interface: watchdog_capnp::watchdog::TYPE_ID,
         takes_channels: true,
         bootstrap,
+        stop: None,
     };
     [
         // The D1's that resets all of it: it has two more, for one of its processors each.
-        of("allwinner,sun20i-d1-wdt-reset", |registers_offset| {
-            watchdog_bootstrap(registers_offset, Maker::Allwinner)
+        of("allwinner,sun20i-d1-wdt-reset", |device| {
+            watchdog_bootstrap(device, Maker::Allwinner)
         }),
-        of("mstar,msc313e-wdt", |registers_offset| {
-            watchdog_bootstrap(registers_offset, Maker::SigmaStar)
+        of("mstar,msc313e-wdt", |device| {
+            watchdog_bootstrap(device, Maker::SigmaStar)
         }),
     ]
 }
 
-fn block_bootstrap(registers_offset: u32) -> Vec<u8> {
+fn block_bootstrap(device: &Found) -> Vec<u8> {
     message::<virtio_block_bootstrap::Owned>(|mut root| {
         root.set_endpoint(0);
         root.set_registers(1);
-        root.set_registers_offset(registers_offset);
+        root.set_registers_offset(offset(device, 0));
         root.set_interrupt(2);
         root.set_queue(3);
         root.set_buffer(4);
@@ -149,11 +200,11 @@ fn block_bootstrap(registers_offset: u32) -> Vec<u8> {
     })
 }
 
-fn ethernet_bootstrap(registers_offset: u32) -> Vec<u8> {
+fn ethernet_bootstrap(device: &Found) -> Vec<u8> {
     message::<virtio_ethernet_bootstrap::Owned>(|mut root| {
         root.set_endpoint(0);
         root.set_registers(1);
-        root.set_registers_offset(registers_offset);
+        root.set_registers_offset(offset(device, 0));
         root.set_interrupt(2);
         root.set_queues(3);
         root.set_received0(4);
@@ -166,11 +217,32 @@ fn ethernet_bootstrap(registers_offset: u32) -> Vec<u8> {
     })
 }
 
-fn serial_bootstrap(registers_offset: u32) -> Vec<u8> {
+fn sigmastar_ethernet_bootstrap(device: &Found) -> Vec<u8> {
+    message::<sigmastar_ethernet_bootstrap::Owned>(|mut root| {
+        root.set_endpoint(0);
+        root.set_setup(1);
+        root.set_setup_offset(offset(device, 0));
+        root.set_registers(2);
+        root.set_registers_offset(offset(device, 1));
+        root.set_interrupt(3);
+        root.set_ring(4);
+        root.set_received0(5);
+        root.set_received1(6);
+        root.set_received2(7);
+        root.set_received3(8);
+        root.set_sent0(9);
+        root.set_sent1(10);
+        root.set_log(11);
+        root.set_dma_offset(device.dma_offset as u32);
+        root.set_address(device.ethernet_address.as_ref().map_or(&[], |own| &own[..]));
+    })
+}
+
+fn serial_bootstrap(device: &Found) -> Vec<u8> {
     message::<virtio_serial_bootstrap::Owned>(|mut root| {
         root.set_endpoint(0);
         root.set_registers(1);
-        root.set_registers_offset(registers_offset);
+        root.set_registers_offset(offset(device, 0));
         root.set_interrupt(2);
         root.set_events(3);
         root.set_requests(4);
@@ -180,25 +252,30 @@ fn serial_bootstrap(registers_offset: u32) -> Vec<u8> {
     })
 }
 
-fn random_bootstrap(registers_offset: u32) -> Vec<u8> {
+fn random_bootstrap(device: &Found) -> Vec<u8> {
     message::<virtio_random_bootstrap::Owned>(|mut root| {
         root.set_endpoint(0);
         root.set_registers(1);
-        root.set_registers_offset(registers_offset);
+        root.set_registers_offset(offset(device, 0));
         root.set_interrupt(2);
         root.set_queue(3);
         root.set_log(4);
     })
 }
 
-fn watchdog_bootstrap(registers_offset: u32, maker: Maker) -> Vec<u8> {
+fn watchdog_bootstrap(device: &Found, maker: Maker) -> Vec<u8> {
     message::<watchdog_bootstrap::Owned>(|mut root| {
         root.set_endpoint(0);
         root.set_registers(1);
-        root.set_registers_offset(registers_offset);
+        root.set_registers_offset(offset(device, 0));
         root.set_log(2);
         root.set_maker(maker);
     })
+}
+
+/// Where registers number `number` of `device` start in their page.
+fn offset(device: &Found, number: usize) -> u32 {
+    device.registers[number].offset() as u32
 }
 
 /// The message whose root `build` writes.
@@ -234,8 +311,23 @@ impl Driver<'_> {
         !self.image_hash.is_empty()
     }
 
-    /// Start it with the supervisor at `supervisor`, for `device`, number `number` of its
-    /// kind: the capability to the device.
+    /// Whether it can drive `device`, which is of its kind: whether the device tree has all
+    /// that it needs to know.
+    pub fn fits(&self, device: &Found) -> bool {
+        device.registers.len() == self.registers && (device.line.is_some() || !self.has_interrupt)
+    }
+
+    /// Stop `device`, which fits, if it may still write to memory for an earlier driver.
+    pub fn stop(&self, device: &Found) {
+        if let Some(stop) = self.stop {
+            // SAFETY: the registers were mapped when it was found, and stay so while it is
+            // there.
+            unsafe { stop(device) };
+        }
+    }
+
+    /// Start it with the supervisor at `supervisor`, for `device`, which fits, number `number`
+    /// of its kind: the capability to the device.
     pub fn start(
         &self,
         supervisor: usize,
@@ -244,8 +336,9 @@ impl Driver<'_> {
         device: &Found,
         number: usize,
     ) -> Result<usize, Error> {
-        let mut passed = vec![device.page.frame];
-        if let Some(line) = device.line {
+        let registers = device.registers.iter();
+        let mut passed: Vec<usize> = registers.map(|registers| registers.page.frame).collect();
+        if let Some(line) = device.line.filter(|_| self.has_interrupt) {
             passed.push(machine.interrupt(line)?);
         }
         for _ in 0..self.pages {
@@ -305,8 +398,7 @@ impl Driver<'_> {
         set_limits(component.reborrow().init_limits());
         // With the parameters that a native program has unless it says otherwise.
         component.set_format(native_capnp::FORMAT);
-        let registers_offset = (device.address % PAGE) as u32;
-        component.set_bootstrap(&(self.bootstrap)(registers_offset));
+        component.set_bootstrap(&(self.bootstrap)(device));
 
         let mut export = component.reborrow().init_exports(1).get(0);
         export.set_name("device");

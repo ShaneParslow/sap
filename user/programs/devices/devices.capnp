@@ -33,4 +33,6 @@ struct DevicesBootstrap $Component.program("devices")
   virtioEthernet @7 :Data $Component.imageHash("virtio-ethernet");
   # The driver of the boards' watchdogs.
   watchdog @8 :Data $Component.imageHash("watchdog");
+  # The driver of the Ethernet device in SigmaStar's SSD202D.
+  sigmastarEthernet @9 :Data $Component.imageHash("sigmastar-ethernet");
 }

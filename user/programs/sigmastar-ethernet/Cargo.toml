@@ -1,0 +1,19 @@
+[package]
+name = "sigmastar-ethernet"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "sigmastar-ethernet"
+path = "main.rs"
+test = false
+bench = false
+
+[dependencies]
+capnp = { version = "0.27.2", default-features = false }
+sap-ethernet = { path = "../../lib/ethernet" }
+sap-interfaces = { path = "../../lib/interfaces" }
+sap-rt = { path = "../../lib/rt" }
+
+[build-dependencies]
+sap-bindings = { path = "../../../tools/bindings" }

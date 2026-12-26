@@ -17,6 +17,9 @@ that a program has asked the watchdog's driver for (user/programs/watchdog), as 
 This script holds Enter all the while, so the board is at U-Boot's prompt again, for the next
 run.
 
+With the board's Ethernet port connected to this computer, check tries that as well, if this
+end has the address 10.77.0.1/24; the board takes 10.77.0.2.
+
 SERIAL is the port, /dev/ttyACM0 by default. Exits with 0 if the kernel says that the run
 was a success.
 """

@@ -25,7 +25,8 @@ use sap_rt::abi::{object, rights};
 use sap_rt::channels::{Acceptor, MAX_ANSWER};
 use sap_rt::objects::Pool;
 use sap_rt::println;
-use sap_rt::slots::{self, slot};
+use sap_rt::slots::{self, OwnedSlot, slot};
+use sap_rt::timers::Timer;
 
 /// The longest frame, with its own header of 14 bytes.
 pub const LONGEST: usize = 1514;
@@ -70,6 +71,8 @@ pub trait Card {
 /// which wakes the driver as they do.
 pub struct Signals {
     channels: Acceptor,
+    /// The program's notification.
+    own: OwnedSlot,
     pub interrupted: usize,
 }
 
@@ -85,8 +88,17 @@ impl Signals {
             .expect("ethernet: a signal for interrupts");
         Signals {
             channels,
+            own,
             interrupted,
         }
+    }
+
+    /// A timer that wakes the driver too, which then looks at its device (`Card::look`).
+    ///
+    /// Panics if there is no memory for it.
+    pub fn timer(&self) -> Timer {
+        let timer = Timer::new(self.own.number(), signal::OWN);
+        timer.expect("ethernet: a timer")
     }
 }
 

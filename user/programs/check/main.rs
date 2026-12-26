@@ -147,6 +147,7 @@ struct Env {
     virtio_ethernet_hash: [u8; 32],
     network_hash: [u8; 32],
     watchdog_hash: [u8; 32],
+    sigmastar_ethernet_hash: [u8; 32],
     random_hash: [u8; 32],
     resolver: usize,
     /// Whether user mode may use CHERI capabilities.
@@ -232,6 +233,7 @@ fn env(startup: &'static Startup) -> Result<Env, capnp::Error> {
         virtio_ethernet_hash: hash(imports.get_virtio_ethernet_hash()?),
         network_hash: hash(imports.get_network_hash()?),
         watchdog_hash: hash(imports.get_watchdog_hash()?),
+        sigmastar_ethernet_hash: hash(imports.get_sigmastar_ethernet_hash()?),
         random_hash: hash(imports.get_random_hash()?),
         resolver: import(imports.get_resolver()),
         #[cfg(target_arch = "riscv64")]
@@ -336,8 +338,8 @@ fn check_services(mut env: Env) {
     check_watchdog(&env);
     check_disk(&env);
     check_random(&env);
-    check_ethernet(&env);
-    check_network(&env);
+    let network = check_ethernet(&env);
+    check_network(&env, network);
     check_saved(&env);
 
     Manager::with(&env, || {

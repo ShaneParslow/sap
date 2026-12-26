@@ -38,7 +38,7 @@ impl Manager {
     }
 
     fn start_with(info: &Env, drivers: Drivers) -> Self {
-        let mut scratch = [0u64; 32];
+        let mut scratch = [0u64; 64];
         let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
         let mut message = Builder::new(&mut allocator);
         let mut root = message.init_root::<devices_bootstrap::Builder>();
@@ -50,6 +50,7 @@ impl Manager {
             root.set_virtio_block(&info.virtio_block_hash);
             root.set_virtio_random(&info.virtio_random_hash);
             root.set_virtio_ethernet(&info.virtio_ethernet_hash);
+            root.set_sigmastar_ethernet(&info.sigmastar_ethernet_hash);
         }
         root.set_watchdog(&info.watchdog_hash);
 

@@ -3,15 +3,16 @@
 //! there is one and which kind it is, its registers say (`sap_virtio`).
 
 use alloc::rc::Rc;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use fdt::Fdt;
 use sap_rt::println;
-use sap_virtio::Registers;
+use sap_virtio::Registers as VirtioRegisters;
 
 use crate::driver::Kind;
 use crate::machine::{Error, Machine, PAGE};
-use crate::tree::{self, Found};
+use crate::tree::{self, Found, Registers};
 
 /// What the device tree calls such a place.
 const COMPATIBLE: &str = "virtio,mmio";
@@ -56,7 +57,7 @@ fn devices_in_page(
     for &(address, line) in places {
         // SAFETY: the page is mapped until it is put back, below, after the last use
         // of this; and a virtio device's registers are there, as the device tree says.
-        let registers = unsafe { Registers::new(page.addresses.start() + address % PAGE) };
+        let registers = unsafe { VirtioRegisters::new(page.addresses.start() + address % PAGE) };
         let kind = registers.device().map(Kind::Virtio);
         let kind = kind.filter(|kind| kinds.contains(kind));
         if let Some(kind) = kind {
@@ -72,9 +73,15 @@ fn devices_in_page(
     let page = Rc::new(page);
     let found = devices.into_iter().map(|(kind, address, line)| Found {
         kind,
-        address,
-        page: page.clone(),
+        registers: vec![Registers {
+            address,
+            page: page.clone(),
+        }],
         line: Some(line),
+        // They have the same addresses as the CPU.
+        dma_offset: 0,
+        // They have one of their own.
+        ethernet_address: None,
     });
     Ok(found.collect())
 }

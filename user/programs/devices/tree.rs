@@ -10,7 +10,7 @@ use fdt::node::FdtNode;
 use sap_rt::println;
 
 use crate::driver::Kind;
-use crate::machine::{Machine, PAGE, Page};
+use crate::machine::{Error, Machine, PAGE, Page};
 
 /// SigmaStar's interrupt controllers, which are between devices and the GIC.
 const SIGMASTAR: &str = "mstar,mst-intc";
@@ -20,15 +20,47 @@ const FIRST_SHARED: usize = 32;
 /// A device found.
 pub struct Found {
     pub kind: Kind,
-    /// The physical address of its registers, and the page they are in, which other
-    /// devices found may have theirs in too.
+    /// Its registers, in as many places as the device tree says: at least one.
+    pub registers: Vec<Registers>,
+    /// Its interrupt line, if it has one.
+    pub line: Option<usize>,
+    /// What to add to a physical address, wrapping around, for the address by which the
+    /// device reads and writes that memory.
+    pub dma_offset: usize,
+    /// The Ethernet address it is to have, if the device tree has one for it.
+    pub ethernet_address: Option<[u8; 6]>,
+}
+
+/// Registers of a device's that are in one page.
+///
+/// TODO: more than a page, for a device that needs them.
+pub struct Registers {
+    /// Their physical address, and the page they are in, which other devices found may have
+    /// theirs in too.
     ///
     /// TODO: a driver of one can use the others then (QEMU's Arm machine has eight virtio
     /// devices to a page). Have one driver for all of a page, before drivers aren't trusted.
     pub address: usize,
     pub page: Rc<Page>,
-    /// Its interrupt line, if its driver wants to hear of it.
-    pub line: Option<usize>,
+}
+
+impl Registers {
+    /// Where they start in their page, in bytes.
+    pub fn offset(&self) -> usize {
+        self.address % PAGE
+    }
+
+    /// Where they are mapped for this program.
+    pub fn mapped(&self) -> usize {
+        self.page.addresses.start() + self.offset()
+    }
+}
+
+impl Found {
+    /// The physical address of its first registers, which tells it from others.
+    pub fn address(&self) -> usize {
+        self.registers[0].address
+    }
 }
 
 /// The nodes of the device tree `tree` that are compatible with `name`.
@@ -75,6 +107,23 @@ pub fn interrupt_line(tree: &Fdt, node: &FdtNode) -> Option<usize> {
     }
 }
 
+/// What to add to a physical address, wrapping around, for the address by which the device of
+/// `node` has that memory: the bus that it is on says so, if they differ.
+fn dma_offset(tree: &Fdt, node: &FdtNode) -> usize {
+    let is_bus = |bus: &FdtNode| bus.children().any(|child| child.name == node.name);
+    let bus = tree.all_nodes().find(is_bus);
+    let Some(ranges) = bus.and_then(|bus| bus.property("dma-ranges")) else {
+        return 0;
+    };
+
+    // TODO: several ranges, and addresses of 64 bits, as on a Raspberry Pi 4.
+    let is_one = ranges.value.len() == 3 * size_of::<u32>();
+    assert!(is_one, "devices: only one range of memory for devices");
+    let mut numbers = words(ranges.value);
+    let (device, memory) = (numbers.next(), numbers.next());
+    device.unwrap_or(0).wrapping_sub(memory.unwrap_or(0))
+}
+
 /// The numbers in a property's `value`.
 fn words(value: &[u8]) -> impl Iterator<Item = usize> {
     let words = value.chunks_exact(4);
@@ -87,39 +136,54 @@ pub fn devices(machine: &mut Machine, kinds: &[Kind]) -> Vec<Found> {
     if tree.is_empty() {
         return Vec::new();
     }
-    let tree = Fdt::new(tree).expect("devices: the device tree");
+    let tree = &Fdt::new(tree).expect("devices: the device tree");
 
-    // Several devices may have their registers in one page.
-    let mut pages: Vec<(usize, Rc<Page>)> = Vec::new();
+    let mut pages = Pages(Vec::new());
     let mut found = Vec::new();
     for &kind in kinds {
         let Kind::Named(name) = kind else {
             continue;
         };
-        for address in nodes(&tree, name).filter_map(|node| address(&node)) {
-            let start = address / PAGE * PAGE;
-            let taken = pages.iter().find(|&&(other, _)| other == start);
-            let page = match taken {
-                Some((_, page)) => page.clone(),
-                None => match machine.page(start) {
-                    Ok(page) => {
-                        let page = Rc::new(page);
-                        pages.push((start, page.clone()));
-                        page
-                    }
-                    Err(error) => {
-                        println!("the device at {address:#x}: {error:?}");
-                        continue;
-                    }
-                },
+        for node in nodes(tree, name) {
+            let addresses = node.reg().into_iter().flatten();
+            let addresses = addresses.map(|registers| registers.starting_address.addr());
+            let registers = addresses.map(|address| {
+                let page = pages.page(machine, address / PAGE * PAGE)?;
+                Ok(Registers { address, page })
+            });
+            let registers = match registers.collect::<Result<Vec<_>, Error>>() {
+                Ok(registers) if !registers.is_empty() => registers,
+                other => {
+                    println!("the device {}: {:?}", node.name, other.err());
+                    continue;
+                }
             };
+
+            let address = node.property("local-mac-address");
             found.push(Found {
                 kind,
-                address,
-                page,
-                line: None,
+                registers,
+                line: interrupt_line(tree, &node),
+                dma_offset: dma_offset(tree, &node),
+                ethernet_address: address.and_then(|address| address.value.try_into().ok()),
             });
         }
     }
     found
+}
+
+/// The pages taken from the machine, by their addresses: several devices may have their
+/// registers in one.
+struct Pages(Vec<(usize, Rc<Page>)>);
+
+impl Pages {
+    /// The page at `address`, from `machine` unless it was taken before.
+    fn page(&mut self, machine: &mut Machine, address: usize) -> Result<Rc<Page>, Error> {
+        if let Some((_, page)) = self.0.iter().find(|&&(taken, _)| taken == address) {
+            return Ok(page.clone());
+        }
+        let page = Rc::new(machine.page(address)?);
+        self.0.push((address, page.clone()));
+        Ok(page)
+    }
 }

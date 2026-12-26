@@ -82,11 +82,13 @@ impl Place {
     /// A channel to `server`, its object on that, and memory for a call.
     pub fn connect(&mut self, server: usize) -> (Connection<'_>, Import, &mut [u64]) {
         let opened = self.room.open(0, server, &mut self.buffer);
+        // Every one may have a deadline.
+        let opened = opened.expect("a channel").timed();
         let stash = Stash {
             words: &mut self.stash,
             window: Window::NONE,
         };
-        let mut connection = opened.expect("a channel").connect(Window::NONE, stash);
+        let mut connection = opened.expect("a timer").connect(Window::NONE, stash);
         let object = connection.adopt(Give::copy(server), &mut self.words);
         (connection, object.expect("adopt"), &mut self.words)
     }
