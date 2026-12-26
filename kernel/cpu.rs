@@ -1,0 +1,61 @@
+//! What each CPU has for itself: the stack the kernel runs on there, its scheduler and
+//! its clock. Everything else in the kernel is one for the whole machine.
+//!
+//! A CPU finds its own `Cpu` in a register that the kernel keeps for this
+//! (`crate::arch::this_cpu`). The entry code uses it too, to get to the stack.
+//!
+//! TODO: more than the CPU that booted: a `Cpu` for each, from boot memory, before they
+//! are started (design/multicore.md in sap-docs, step 5).
+
+use core::mem::offset_of;
+use core::sync::atomic::AtomicUsize;
+
+use crate::clock::Clock;
+use crate::global::Global;
+use crate::sched::Scheduler;
+
+/// One CPU's own. The other CPUs may look at it, so all of it is atomic or a `Global`,
+/// which only its own CPU gets at.
+#[repr(C)]
+pub struct Cpu {
+    /// The end of its kernel stack, from where it grows down. The stack holds nothing
+    /// between two entries into the kernel, so each starts there. First, as the entry code
+    /// can only reach a little way into this.
+    stack_top: *const u8,
+    /// Which thread it runs, and which are waiting to.
+    pub scheduler: Global<Scheduler>,
+    /// When its timer interrupts next, and why.
+    pub clock: Clock,
+    /// How often long operations have looked whether to stop (`crate::preempt`).
+    pub preemption_checks: AtomicUsize,
+}
+
+/// Where the entry code finds the stack.
+pub const STACK_TOP: usize = offset_of!(Cpu, stack_top);
+
+// SAFETY: the stack's address is only a number to other CPUs, and the rest is `Sync`.
+unsafe impl Sync for Cpu {}
+
+unsafe extern "C" {
+    /// The end of the stack that the linker script has room for.
+    static __boot_stack_top: u8;
+}
+
+/// The one that the machine starts with.
+static BOOT: Cpu = Cpu {
+    stack_top: &raw const __boot_stack_top,
+    scheduler: Global::new(Scheduler::new()),
+    clock: Clock::new(),
+    preemption_checks: AtomicUsize::new(0),
+};
+
+/// Have the CPU that boots know its `Cpu`. Call before anything else: most of the kernel
+/// uses it.
+pub fn init() {
+    crate::arch::set_this_cpu(&BOOT);
+}
+
+/// The CPU that this runs on.
+pub fn this() -> &'static Cpu {
+    crate::arch::this_cpu()
+}

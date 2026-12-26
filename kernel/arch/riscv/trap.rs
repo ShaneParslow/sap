@@ -5,9 +5,9 @@
 //! `UserContext` at the start of its TCB); while the kernel runs it is 0.
 //!
 //! - **From user mode**, the entry code saves the user registers straight
-//!   into the thread's TCB, as seL4 does, switches to the kernel stack and
+//!   into the thread's TCB, as seL4 does, switches to this CPU's kernel stack and
 //!   calls `user_trap`. The kernel stack holds nothing between entries, so
-//!   one stack serves every thread.
+//!   one stack serves every thread that runs on the CPU.
 //! - **From the kernel** (the idle loop, boot checks, or a kernel bug), it
 //!   saves the registers on the current stack and calls `kernel_trap`,
 //!   which returns to the interrupted code.
@@ -74,10 +74,15 @@ pub struct UserContext {
     /// then gets the user root (`USER_ROOT`).
     #[cfg(feature = "cheri")]
     pub ddc: Reg,
+    /// The address of the `Cpu` that the thread runs on, for the next entry into the
+    /// kernel.
+    cpu: Reg,
 }
 
 const CONTEXT_SIZE: usize = core::mem::size_of::<UserContext>();
-const _: () = assert!(CONTEXT_SIZE == if cfg!(feature = "cheri") { 35 } else { 34 } * SLOT);
+/// Where the parts that the assembly doesn't count itself are.
+const CPU_OFFSET: usize = core::mem::offset_of!(UserContext, cpu);
+const _: () = assert!(CONTEXT_SIZE == if cfg!(feature = "cheri") { 36 } else { 35 } * SLOT);
 
 /// `sstatus.SPP`: the privilege the trap came from (set = supervisor).
 const SSTATUS_SPP: usize = 1 << 8;
@@ -304,10 +309,13 @@ trap_entry:
     sd      t0, 33*{slot}(sp)
 .endif
 
-    # user_trap(*mut UserContext) on a fresh kernel stack. It never returns;
-    # it ends in return_to_user.
+    # The kernel's tp is this CPU's `Cpu`, which has the stack.
+    #
+    # user_trap(*mut UserContext) on that stack, from its top. It never
+    # returns; it ends in return_to_user.
     mv      a0, sp
-    lla     sp, __boot_stack_top
+    ld      tp, {cpu}(sp)
+    ld      sp, {stack_top}(tp)
     call    user_trap
 1:  j       1b
 
@@ -377,6 +385,8 @@ return_to_user:
 "#,
     size = const CONTEXT_SIZE,
     slot = const SLOT,
+    cpu = const CPU_OFFSET,
+    stack_top = const crate::cpu::STACK_TOP,
     cheri = const cfg!(feature = "cheri") as usize,
 );
 
@@ -485,6 +495,9 @@ pub fn enable_cheri() {
 /// `return_to_user` restores every register from it and `sret`s, and never
 /// comes back.
 pub fn resume_user(context: &mut UserContext) -> ! {
+    let cpu = &raw const *crate::cpu::this();
+    context.cpu = Reg::new(cpu.addr());
+
     // SAFETY: `context` is the running thread's saved registers, in its
     // TCB, which outlives the switch to user mode; `return_to_user` reads
     // only them.

@@ -15,6 +15,7 @@ pub use trap::UserContext;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use crate::boot::Region;
+use crate::cpu::{self, Cpu};
 use crate::devicetree;
 use crate::mm::{self, BootAllocator, PAGE_SIZE};
 
@@ -25,6 +26,7 @@ use crate::mm::{self, BootAllocator, PAGE_SIZE};
 /// generic kernel.
 #[unsafe(no_mangle)]
 extern "C" fn riscv_start(hart_id: usize, dtb: usize, image_pa: usize) -> ! {
+    cpu::init();
     paging::set_kernel_pbase(image_pa);
     trap::init();
 
@@ -80,6 +82,24 @@ pub fn empty_caches(_pa: usize, _size: usize) {}
 pub fn drain_writes() {
     // SAFETY: only orders accesses.
     unsafe { core::arch::asm!("fence iorw, iorw", options(nostack)) };
+}
+
+/// Have the kernel find `cpu` as the one it runs on: in `tp`, which compiled code leaves
+/// alone. While a thread runs, which has its own there, it is in the thread's
+/// `UserContext`.
+pub fn set_this_cpu(cpu: &'static Cpu) {
+    // SAFETY: nothing else uses the kernel's `tp`.
+    unsafe { core::arch::asm!("mv tp, {}", in(reg) cpu, options(nomem, nostack)) };
+}
+
+/// The CPU that this runs on.
+pub fn this_cpu() -> &'static Cpu {
+    let cpu: *const Cpu;
+    // SAFETY: only reads `tp`.
+    unsafe { core::arch::asm!("mv {}, tp", out(reg) cpu, options(nomem, nostack)) };
+    // SAFETY: `set_this_cpu`, first thing at boot, put a reference there that is good for
+    // ever, and the entry code does again whenever the kernel is entered.
+    unsafe { &*cpu }
 }
 
 /// Resume a thread in user mode with the registers in `context`.

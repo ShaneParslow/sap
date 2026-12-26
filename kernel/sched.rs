@@ -1,5 +1,5 @@
-//! The scheduler: fixed priorities, round robin within a priority, as in
-//! seL4 without MCS. Every runnable thread is in the ready queue of its
+//! The scheduler, one for each CPU (`crate::cpu`): fixed priorities, round
+//! robin within a priority, as in seL4 without MCS. Every runnable thread is in the ready queue of its
 //! priority, including the one on the CPU; the thread that runs is the head
 //! of the highest non-empty queue. Preemption and yielding move the current
 //! thread to the tail of its queue.
@@ -14,7 +14,7 @@
 
 use core::ptr;
 
-use crate::global::Global;
+use crate::cpu;
 use crate::thread::{Tcb, ThreadState, VSPACE_ROOT_SLOT};
 
 const PRIORITIES: usize = 256;
@@ -28,7 +28,8 @@ struct Queue {
     tail: *mut Tcb,
 }
 
-struct Scheduler {
+/// One CPU's threads: those that are ready to run there, and the one that does.
+pub struct Scheduler {
     queues: [Queue; PRIORITIES],
     /// Bit `p` is set when queue `p` is non-empty.
     bitmap: [u64; PRIORITIES / 64],
@@ -42,14 +43,19 @@ const EMPTY: Queue = Queue {
     tail: ptr::null_mut(),
 };
 
-static SCHED: Global<Scheduler> = Global::new(Scheduler {
-    queues: [EMPTY; PRIORITIES],
-    bitmap: [0; PRIORITIES / 64],
-    current: ptr::null_mut(),
-    slice_left: TIME_SLICE,
-});
+impl Scheduler {
+    /// With no threads.
+    pub const fn new() -> Self {
+        Scheduler {
+            queues: [EMPTY; PRIORITIES],
+            bitmap: [0; PRIORITIES / 64],
+            current: ptr::null_mut(),
+            slice_left: TIME_SLICE,
+        }
+    }
+}
 
-/// The scheduler's state.
+/// The state of this CPU's scheduler.
 ///
 /// # Safety
 /// The reference must not be used after the next call to `sched`, including
@@ -59,7 +65,7 @@ static SCHED: Global<Scheduler> = Global::new(Scheduler {
 unsafe fn sched() -> &'static mut Scheduler {
     // SAFETY: the caller uses no earlier reference from here again, so this
     // is the only one in use (global.rs: one hart, no re-entry).
-    unsafe { SCHED.get() }
+    unsafe { cpu::this().scheduler.get() }
 }
 
 /// Make `tcb` runnable and append it to its ready queue.

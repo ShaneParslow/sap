@@ -8,6 +8,7 @@ mod boot;
 mod cap;
 mod clock;
 mod console;
+mod cpu;
 mod cspace;
 mod devicetree;
 mod endpoint;

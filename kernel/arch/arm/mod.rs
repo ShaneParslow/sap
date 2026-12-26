@@ -21,6 +21,7 @@ pub use write_buffer::drain_writes;
 
 use core::arch::asm;
 
+use crate::cpu::{self, Cpu};
 use crate::devicetree;
 use crate::mm::{self, BootAllocator};
 
@@ -30,6 +31,7 @@ use crate::mm::{self, BootAllocator};
 /// interrupt controller and the timer, and enters the generic kernel.
 #[unsafe(no_mangle)]
 extern "C" fn arm_start(dtb: usize, image_pa: usize) -> ! {
+    cpu::init();
     paging::set_kernel_pbase(image_pa);
     trap::init();
 
@@ -65,6 +67,23 @@ extern "C" fn arm_start(dtb: usize, image_pa: usize) -> ! {
     interrupts::init();
 
     crate::kmain(boot, alloc)
+}
+
+/// Have the kernel find `cpu` as the one it runs on: in the thread pointer register that
+/// only the kernel can use (`TPIDRPRW`).
+pub fn set_this_cpu(cpu: &'static Cpu) {
+    // SAFETY: nothing else uses the register.
+    unsafe { asm!("mcr p15, 0, {}, c13, c0, 4", in(reg) cpu, options(nomem, nostack)) };
+}
+
+/// The CPU that this runs on.
+pub fn this_cpu() -> &'static Cpu {
+    let cpu: *const Cpu;
+    // SAFETY: only reads the register.
+    unsafe { asm!("mrc p15, 0, {}, c13, c0, 4", out(reg) cpu, options(nomem, nostack)) };
+    // SAFETY: `set_this_cpu`, first thing at boot, put a reference there that is good for
+    // ever.
+    unsafe { &*cpu }
 }
 
 /// This CPU's number, as the device tree has it: its affinity (MPIDR).

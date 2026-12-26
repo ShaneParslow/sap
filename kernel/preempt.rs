@@ -14,7 +14,9 @@
 //! default; 1 stops at every check, which still makes progress: every call
 //! takes at least one step).
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::Ordering;
+
+use crate::cpu;
 
 /// A long operation stopped at a preemption point. Its progress is in the
 /// objects; restarting the call goes on.
@@ -24,12 +26,11 @@ pub struct Preempted;
 /// How many checks share one look at the interrupt-pending register.
 const LOOK_EVERY: usize = 8;
 
-/// Checks made, for `LOOK_EVERY` and `INJECT_EVERY`.
-static CHECKS: AtomicUsize = AtomicUsize::new(0);
-
 /// Whether a long operation should stop here.
 pub fn wanted() -> bool {
-    let checks = CHECKS.fetch_add(1, Ordering::Relaxed) + 1;
+    // Counted for `LOOK_EVERY` and `INJECT_EVERY`.
+    let counter = &cpu::this().preemption_checks;
+    let checks = counter.fetch_add(1, Ordering::Relaxed) + 1;
 
     #[cfg(feature = "audit")]
     if checks.is_multiple_of(INJECT_EVERY) {

@@ -7,9 +7,9 @@
 //!
 //! - **From user mode**, that stack pointer is `CONTEXT_FRAME_END` bytes into the
 //!   `UserContext` of the thread that ran, at the start of its TCB: so its registers are
-//!   saved straight into the TCB, as seL4 does. Then the code switches to the kernel
-//!   stack and calls `user_trap`. The kernel stack holds nothing between entries, so one
-//!   stack serves every thread.
+//!   saved straight into the TCB, as seL4 does. Then the code switches to this CPU's
+//!   kernel stack and calls `user_trap`. The kernel stack holds nothing between entries,
+//!   so one stack serves every thread that runs on the CPU.
 //! - **From the kernel** (the idle loop, boot checks, or a kernel bug), it is the kernel
 //!   stack: the registers go there, and `kernel_trap` returns to the interrupted code.
 //!
@@ -220,9 +220,10 @@ trap_entry:
     mrc     p15, 0, r2, c13, c0, 2  @ TPIDRURW
     str     r2, [r0, #{thread_pointer}]
 
-    @ user_trap(*mut UserContext, kind) on a fresh kernel stack. It never returns; it
-    @ ends in return_to_user.
-    ldr     sp, =__boot_stack_top
+    @ user_trap(*mut UserContext, kind) on this CPU's kernel stack, from its top, which
+    @ its `Cpu` has (TPIDRPRW). It never returns; it ends in return_to_user.
+    mrc     p15, 0, r2, c13, c0, 4
+    ldr     sp, [r2, #{stack_top}]
     bl      user_trap
 1:  b       1b
 
@@ -278,6 +279,7 @@ exception_vectors:
     other = const exception::OTHER,
     pc = const PC_OFFSET,
     thread_pointer = const CONTEXT_FRAME_END,
+    stack_top = const crate::cpu::STACK_TOP,
 );
 
 unsafe extern "C" {
