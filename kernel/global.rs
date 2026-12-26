@@ -5,8 +5,8 @@
 //! re-entered while it holds a reference to a global, and `Global` can hand
 //! out `&mut` without locking.
 //!
-//! TODO: with more harts (SMP), take a big kernel lock on every kernel
-//! entry, as seL4 does, and keep these unlocked inside it.
+//! TODO: with more harts (SMP), each of these needs a lock of its own or one
+//! value for each hart. There won't be one lock around the whole kernel.
 
 use core::cell::UnsafeCell;
 
