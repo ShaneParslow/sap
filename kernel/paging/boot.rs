@@ -7,7 +7,7 @@
 use core::sync::atomic::Ordering;
 
 use super::table::{LEVELS, clear_table, entry, index, level_size, set_entry};
-use super::{KERNEL_ROOT, make_root};
+use super::{KERNEL_ROOT, kernel_root, make_root};
 use crate::arch::paging::{self, Entry, KERNEL_VBASE, device_to_virt, is_in_reach};
 use crate::arch::{USER_END, phys_to_virt, virt_to_phys};
 use crate::boot::{BootInfo, Region};
@@ -68,7 +68,7 @@ pub fn init(boot: &BootInfo, alloc: &mut BootAllocator) {
 #[cfg_attr(target_arch = "arm", expect(dead_code))] // TODO: the same on Arm (step 8).
 pub fn activate_kernel() {
     // SAFETY: `init` made it with everything mapped that the kernel uses.
-    unsafe { paging::activate_kernel(KERNEL_ROOT.load(Ordering::Relaxed)) };
+    unsafe { paging::activate_kernel(kernel_root()) };
 }
 
 /// Map the kernel image where it is linked, each section with only the

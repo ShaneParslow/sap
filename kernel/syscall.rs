@@ -214,7 +214,13 @@ fn ipc(number: usize, caller: Caller) {
     let only_receives = matches!(number, RECV | NB_RECV);
     let info = MessageInfo::from_register(caller.arg(ipc::INFO));
     let gives = !only_receives && info.extra_caps() > 0;
-    let mut writer = gives.then(Writer::begin);
+    let mut writer = None;
+    if gives {
+        writer = Writer::begin();
+        if writer.is_none() {
+            return;
+        }
+    }
 
     let done = match number {
         CALL | SEND | NB_SEND => send(number, caller),
@@ -228,8 +234,14 @@ fn ipc(number: usize, caller: Caller) {
     while receives {
         match receive(number, caller, writer.is_some()) {
             Ok(Received::Done) => return,
-            // Once more, with the lock.
-            Ok(Received::NeedsWriter) => writer = Some(Writer::begin()),
+            Ok(Received::NeedsWriter) => {
+                // Once more, with the lock. If the thread is stopped meanwhile and starts
+                // over, a reply isn't sent twice: nobody waits for one any more.
+                writer = Writer::begin();
+                if writer.is_none() {
+                    return;
+                }
+            }
             Err(code) => return ipc_fail(caller, code),
         }
     }

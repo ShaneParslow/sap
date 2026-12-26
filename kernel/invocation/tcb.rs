@@ -1,14 +1,15 @@
 //! Invoking a thread capability: configure a thread (the spaces it runs
 //! in, its IPC buffer, its fault handler, its bound notification), read and
-//! write its registers, start and stop it, and set its priority.
+//! write its registers, start and stop it, and set its priority and its CPU.
 
 use sap_abi::args::{
-    tcb_bind_notification, tcb_configure, tcb_read_registers, tcb_set_fault_handler,
+    tcb_bind_notification, tcb_configure, tcb_read_registers, tcb_set_cpu, tcb_set_fault_handler,
     tcb_set_priority, tcb_write_registers,
 };
 use sap_abi::{error, label, reg, rights};
 
 use super::{Message, Result};
+use crate::arch::UserContext;
 use crate::cap::Cap;
 use crate::notification::{self, Notification};
 use crate::slots;
@@ -60,6 +61,14 @@ pub fn invoke(target: *mut Tcb, m: &mut Message) -> Result {
         }
 
         op @ (label::TCB_SET_PRIORITY | label::TCB_SET_MC_PRIORITY) => set_priority(op, target, m),
+
+        label::TCB_SET_CPU => {
+            // Its registers get this call's answer.
+            if is_caller {
+                return Err(error::ILLEGAL_OPERATION);
+            }
+            set_cpu(target, m)
+        }
 
         _ => Err(error::ILLEGAL_OPERATION),
     }
@@ -127,15 +136,18 @@ fn write_registers(target: *mut Tcb, m: &mut Message) -> Result {
         *v = m.word(FIRST_REGISTER + i)?;
     }
 
-    // The target is a live TCB other than the caller (checked in `invoke`),
-    // so its registers are nobody else's to touch during this call.
-    let registers = values.iter().enumerate().take(count);
-    for (i, value) in registers {
-        // SAFETY: as above, for one write.
-        unsafe { (*target).context.set_user_reg(i, *value) };
-    }
-    // SAFETY: as above.
-    unsafe { (*target).context.reset_status() };
+    let write = |context: *mut UserContext| {
+        for (i, value) in values.iter().enumerate().take(count) {
+            // SAFETY: the registers of a live TCB, which are this call's to use
+            // (`with_registers`); one write.
+            unsafe { (*context).set_user_reg(i, *value) };
+        }
+        // SAFETY: as above.
+        unsafe { (*context).reset_status() };
+    };
+    // SAFETY: a live TCB other than the caller (checked in `invoke`), and the lock on
+    // capabilities is held for an invocation of a thread.
+    unsafe { thread::with_registers(target, write) };
 
     if flags & RESUME != 0 {
         // SAFETY: a thread capability names a live TCB.
@@ -152,10 +164,17 @@ fn read_registers(target: *mut Tcb, m: &mut Message) -> Result {
         return Err(error::RANGE_ERROR);
     }
 
-    for i in 0..count {
-        // SAFETY: a live TCB other than the caller (checked in `invoke`);
-        // one read of its registers.
-        let value = unsafe { (*target).context.user_reg(i) };
+    let mut values = [0; reg::COUNT];
+    let read = |context: *mut UserContext| {
+        for (i, value) in values.iter_mut().enumerate().take(count) {
+            // SAFETY: as in `write_registers`, for one read.
+            *value = unsafe { (*context).user_reg(i) };
+        }
+    };
+    // SAFETY: as in `write_registers`.
+    unsafe { thread::with_registers(target, read) };
+
+    for (i, value) in values.into_iter().enumerate().take(count) {
         m.set_result(i, value)?;
     }
     Ok(count)
@@ -204,6 +223,20 @@ fn set_fault_handler(target: *mut Tcb, m: &mut Message) -> Result {
         // SAFETY: both are live slots; `dest` was just emptied.
         unsafe { slots::insert_derived(copy, src, dest) };
     }
+    Ok(0)
+}
+
+/// TCB_SET_CPU: have `target`, another thread than the caller, run on the CPU with the
+/// number given (`sap_abi::args::tcb_set_cpu`).
+///
+/// TODO: an authority over the time of that CPU, with scheduling contexts: now whoever has a
+/// thread may put it anywhere (design/kernel.md in sap-docs, on scheduling).
+fn set_cpu(target: *mut Tcb, m: &mut Message) -> Result {
+    let number = m.word(tcb_set_cpu::CPU)?;
+    let cpu = crate::cpu::numbered(number).ok_or(error::RANGE_ERROR)?;
+    // SAFETY: a thread capability names a live TCB, not the caller's (checked in `invoke`),
+    // and the lock on capabilities is held for an invocation of a thread.
+    unsafe { crate::sched::set_cpu(target, cpu) };
     Ok(0)
 }
 

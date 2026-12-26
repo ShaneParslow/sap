@@ -46,6 +46,8 @@ pub struct Cpu {
     next: AtomicPtr<Cpu>,
     /// Which thread it runs, and which are waiting to.
     pub scheduler: Scheduler,
+    /// The address space that is active on it (`crate::vspace`).
+    pub active_space: AtomicUsize,
     /// When its timer interrupts next, and why.
     pub clock: Clock,
     /// How often long operations have looked whether to stop (`crate::preempt`).
@@ -94,6 +96,7 @@ impl Cpu {
             stage: AtomicU32::new(STARTING),
             next: AtomicPtr::new(ptr::null_mut()),
             scheduler: Scheduler::new(),
+            active_space: AtomicUsize::new(0),
             clock: Clock::new(),
             preemption_checks: AtomicUsize::new(0),
             presence: Presence::new(),
@@ -178,7 +181,7 @@ impl Cpu {
 #[cfg_attr(target_arch = "arm", expect(dead_code))] // TODO: the same on Arm (step 8).
 pub fn run_started() -> ! {
     let cpu = this();
-    cpu.presence.enter();
+    enter();
     clock::start(crate::TICK_HZ);
     if cpu.change_stage(CAME).is_err() {
         // The boot CPU went on without it.
@@ -199,6 +202,11 @@ pub fn all() -> impl Iterator<Item = &'static Cpu> {
         // SAFETY: null, or a `Cpu` that is there for good (`start_others`).
         unsafe { next.as_ref() }
     })
+}
+
+/// The CPU with the number `index`, counted from 0, the boot CPU, as programs do.
+pub fn numbered(index: usize) -> Option<&'static Cpu> {
+    all().nth(index)
 }
 
 /// All CPUs but the one that this runs on.
@@ -238,16 +246,41 @@ pub fn panicked() -> bool {
     }
 }
 
-/// Do `work`, which an interrupt in the kernel is for. It mostly comes while the CPU
-/// sleeps, so outside the kernel (`Cpu::presence`).
-pub fn in_interrupt(work: impl FnOnce()) {
+/// This CPU comes into the kernel (`Cpu::presence`), when no audit is under way.
+pub fn enter() {
     let presence = &this().presence;
-    let was_outside = !presence.is_inside();
-    if was_outside {
+    presence.enter();
+    #[cfg(feature = "audit")]
+    while crate::audit::is_under_way() {
+        presence.leave();
+        while crate::audit::is_under_way() {
+            core::hint::spin_loop();
+        }
         presence.enter();
+    }
+}
+
+/// This CPU leaves the kernel.
+pub fn leave() {
+    this().presence.leave();
+}
+
+/// Wait until every other CPU was outside the kernel at some moment since the call: none
+/// has anything any more that nobody can find now. The caller must have no lock but that on
+/// capabilities, which nobody waits for in the kernel.
+pub fn wait_for_others() {
+    Presence::wait(others().map(|cpu| &cpu.presence));
+}
+
+/// Do `work`, which an interrupt in the kernel is for. It mostly comes while the CPU
+/// sleeps, so outside the kernel.
+pub fn in_interrupt(work: impl FnOnce()) {
+    let was_outside = !this().presence.is_inside();
+    if was_outside {
+        enter();
     }
     work();
     if was_outside {
-        presence.leave();
+        leave();
     }
 }

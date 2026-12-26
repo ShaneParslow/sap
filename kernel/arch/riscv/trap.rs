@@ -521,7 +521,7 @@ pub fn resume_user(context: &mut UserContext) -> ! {
 /// system calls get the thread itself.
 #[unsafe(no_mangle)]
 extern "C" fn user_trap(context: *mut UserContext) -> ! {
-    crate::cpu::this().presence.enter();
+    crate::cpu::enter();
     let cause = scause::read().cause();
     match cause.try_into::<Interrupt, Exception>() {
         Ok(Trap::Interrupt(Interrupt::SupervisorTimer)) => crate::clock::on_interrupt(),

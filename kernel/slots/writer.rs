@@ -13,13 +13,18 @@
 //! every other CPU was outside the kernel once. After that call, then, no message with
 //! a revoked badge arrives any more, and the memory of deleted objects can be used
 //! again.
+//!
+//! **A CPU uses two things without being in the kernel:** the thread it runs, and the
+//! address space that is active. Who has the lock waits for another CPU to stop using
+//! them (`sched::wait_until_off`, `vspace::wait_until_left`). That CPU may itself wait for
+//! the lock, in a system call of that thread: so it gives both up while it waits, if they
+//! are gone, and then has no system call to carry out any more (`Writer::begin`).
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use sap_sync::Presence;
-
 use crate::cpu;
 use crate::lock::{self, Held, Lock, rank};
+use crate::{sched, vspace};
 
 static LOCK: Lock<{ rank::CAPABILITIES }> = Lock::new();
 
@@ -32,17 +37,38 @@ pub struct Writer {
 }
 
 impl Writer {
-    /// Wait for the lock and take it. The caller must hold nothing that it looked up
-    /// before: it may be gone afterwards.
+    /// Wait for the lock and take it, for a system call of the current thread that did
+    /// nothing yet. The caller must hold nothing that it looked up before: it may be gone
+    /// afterwards.
     ///
-    /// TODO: the current thread may be deleted meanwhile, once there are several CPUs
-    /// (design/multicore.md in sap-docs, step 6).
-    pub fn begin() -> Writer {
+    /// None if the thread was stopped meanwhile. It starts its system call over if it is
+    /// resumed. The caller must not touch it any more, as it may be deleted, and leaves
+    /// the kernel.
+    pub fn begin() -> Option<Writer> {
+        Self::wait(true)
+    }
+
+    /// The same after the current thread's system call was carried out, which it doesn't
+    /// start over then.
+    #[cfg(feature = "audit")]
+    pub fn begin_after_call() -> Option<Writer> {
+        Self::wait(false)
+    }
+
+    /// `begin`, where `starts_over` is whether the current thread starts its system call
+    /// over if it was stopped.
+    fn wait(starts_over: bool) -> Option<Writer> {
+        let had_thread = !sched::current().is_null();
         let presence = &cpu::this().presence;
         presence.leave();
-        let held = LOCK.hold();
+        let held = LOCK.hold_meanwhile(|| {
+            sched::give_up_if_stopped(starts_over);
+            vspace::leave_if_dead();
+        });
         presence.enter();
-        Writer { _held: held }
+
+        let has_lost_thread = had_thread && sched::current().is_null();
+        (!has_lost_thread).then_some(Writer { _held: held })
     }
 }
 
@@ -51,7 +77,9 @@ impl Drop for Writer {
         if HAS_REMOVED.swap(false, Ordering::Relaxed) {
             // They may wait for any lock but this one.
             lock::assert_none_above(rank::CAPABILITIES);
-            Presence::wait(cpu::others().map(|cpu| &cpu.presence));
+            vspace::leave_if_dead();
+            cpu::wait_for_others();
+            vspace::wait_until_left();
         }
     }
 }

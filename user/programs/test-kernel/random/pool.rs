@@ -6,7 +6,7 @@ use sap_rt::abi::object;
 use sap_rt::abi::root_task::BootInfo;
 
 use super::rng::Rng;
-use super::workers::{self, WORKERS};
+use super::workers::{self, MAX_GIVES, WORKERS};
 use crate::support::{SPAWN_SLOTS, ok, slot, try_retype, untyped_at_least};
 
 /// Slots the operations use.
@@ -31,6 +31,11 @@ pub struct Pool {
     pub workers: usize,
     pub turns: usize,
     pub worker_slots: usize,
+    /// Where workers on other CPUs receive capabilities (`MAX_GIVES` slots
+    /// each): the pool's own slots only this thread fills then.
+    pub arrivals: usize,
+    /// How many CPUs there are.
+    pub cpus: usize,
 }
 
 impl Pool {
@@ -44,7 +49,9 @@ impl Pool {
         let turns = workers + 1;
         let worker_slots = turns + WORKERS;
 
-        let end = worker_slots + WORKERS * SPAWN_SLOTS;
+        let arrivals = worker_slots + WORKERS * SPAWN_SLOTS;
+
+        let end = arrivals + WORKERS * MAX_GIVES;
         assert!(end <= info.empty.end, "random: too few empty slots");
 
         Pool {
@@ -55,6 +62,8 @@ impl Pool {
             workers,
             turns,
             worker_slots,
+            arrivals,
+            cpus: info.cpus,
         }
     }
 
@@ -74,7 +83,9 @@ impl Pool {
     /// refuses if anything made from it still lives; then revoke the frames.
     pub fn reuse(&self) {
         ok("revoke the region", slot(self.region).revoke());
-        for index in self.first..self.first + POOL {
+        let pool = self.first..self.first + POOL;
+        let arrivals = self.arrivals..self.arrivals + WORKERS * MAX_GIVES;
+        for index in pool.chain(arrivals) {
             let left = kind(index);
             check!(
                 left.is_none(),

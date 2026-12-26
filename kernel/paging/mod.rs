@@ -23,7 +23,7 @@ pub use user::points_at;
 pub use user::walk_user;
 pub use user::{MapError, UserMapping, clear_entry, install_table, make_root, map_user_page};
 
-use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::arch::PHYSMAP_SIZE;
 
@@ -35,3 +35,8 @@ pub const MAX_UNTYPED_BITS: usize = PHYSMAP_SIZE.next_power_of_two().ilog2() as 
 
 /// Physical address of the root table of the kernel's address space.
 static KERNEL_ROOT: AtomicUsize = AtomicUsize::new(0);
+
+/// Physical address of the root table of the kernel's address space.
+pub fn kernel_root() -> usize {
+    KERNEL_ROOT.load(Ordering::Relaxed)
+}

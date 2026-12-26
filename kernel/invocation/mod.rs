@@ -183,7 +183,13 @@ pub unsafe fn call(tcb: *mut Tcb) {
     let info = MessageInfo::from_register(unsafe { (*context).arg(INFO) });
 
     // Before anything is looked up.
-    let _writer = needs_writer(info.label()).then(Writer::begin);
+    let mut _writer = None;
+    if needs_writer(info.label()) {
+        _writer = Writer::begin();
+        if _writer.is_none() {
+            return;
+        }
+    }
     // SAFETY: the TCB is live; one field.
     let root = unsafe { thread::cspace(tcb) };
 

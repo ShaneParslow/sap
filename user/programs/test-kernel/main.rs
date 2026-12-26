@@ -16,6 +16,7 @@
 mod caps;
 #[cfg(target_arch = "riscv64")]
 mod cheri;
+mod cpus;
 mod cycles;
 mod deletion;
 mod devices;
@@ -66,6 +67,7 @@ fn sap_main(boot_info: usize, _: usize, _: usize) -> ! {
     faults::delivery(info);
     #[cfg(target_arch = "riscv64")]
     cheri::registers(info);
+    cpus::several(info);
     hostile::arguments(info);
     teardown::every_state(info);
     random::operations(info);

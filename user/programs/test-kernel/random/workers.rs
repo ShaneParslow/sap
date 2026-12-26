@@ -7,6 +7,14 @@
 //! again. A step may block until another worker, or the main thread, which
 //! never blocks (`without_blocking`), completes it, or until what it waits
 //! on is deleted.
+//!
+//! Or they run on other CPUs, at the same time as the main thread
+//! (`are_beside`). Then nothing says when they are done with a step, and what
+//! they do to the pool can happen at any time. So that the main thread can
+//! still tell what it invokes, they only take capabilities out of the pool:
+//! what they receive goes to slots of their own, from where the main thread
+//! puts it in the pool (`disturb`). They take many steps a turn, most of them
+//! such that don't block, so that they are busy while the main thread is.
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -31,9 +39,16 @@ const WORKER_BITS: usize = 17;
 /// (more than fit in registers) and capabilities.
 const LABELS: [usize; 4] = [0, 1, 2, 7];
 const MAX_WORDS: usize = 6;
-const MAX_GIVES: usize = 3;
+pub const MAX_GIVES: usize = 3;
 
-/// The names of a worker's steps, by the number `take_turn` picks.
+/// How long to wait for a worker on another CPU to end a step that nothing keeps
+/// it from ending, in the machine's time: seconds, on every machine there is.
+const LONGEST_STEP: u64 = 100_000_000;
+
+/// How many steps a worker on another CPU takes a turn.
+const STEPS_BESIDE: usize = 32;
+
+/// The names of a worker's steps, by the number `take_step` picks.
 const STEP_NAMES: [&str; 8] = [
     "send",
     "receive",
@@ -67,14 +82,32 @@ static ACTIVITY: [Activity; WORKERS] = [const {
 /// can tell whether a worker ran during one of its operations.
 static RUNS: AtomicUsize = AtomicUsize::new(0);
 
-/// The first pool slot, for the workers.
+/// The first pool slot, and the first of those for what they receive on other
+/// CPUs, for the workers.
 static FIRST: AtomicUsize = AtomicUsize::new(0);
+static ARRIVALS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether they run on other CPUs.
+static ARE_BESIDE: AtomicBool = AtomicBool::new(false);
 
 /// For a seed's report: steps that used an object, how many of them
 /// completed, and the capabilities they received.
 pub static STEPS_TAKEN: Counter = Counter::new();
 pub static COMPLETED: Counter = Counter::new();
 pub static RECEIVED: Counter = Counter::new();
+
+/// The same, of steps on other CPUs that couldn't block.
+pub static WITHOUT_BLOCKING: Counter = Counter::new();
+
+/// From the next `start` on, have the workers run on other CPUs.
+pub fn put_beside() {
+    ARE_BESIDE.store(true, Ordering::Relaxed);
+}
+
+/// Whether the workers run on other CPUs than the main thread, at any time.
+pub fn are_beside() -> bool {
+    ARE_BESIDE.load(Ordering::Relaxed)
+}
 
 /// How often workers have run so far, for `undisturbed`.
 pub fn runs() -> usize {
@@ -93,10 +126,21 @@ fn idle(index: usize) -> bool {
     ACTIVITY[index].idle.load(Ordering::Relaxed)
 }
 
+/// Whether worker `index` is waiting for its turn, or, on another CPU, soon will
+/// be.
+fn becomes_idle(index: usize) -> bool {
+    let end = sys::time() + LONGEST_STEP;
+    while are_beside() && !idle(index) && sys::time() < end {
+        core::hint::spin_loop();
+    }
+    idle(index)
+}
+
 /// Make the workers, from memory outside the pool's region, each with its
 /// own generator seeded from `seed`, and let each reach its first wait.
 pub fn start(pool: &Pool, seed: u64) {
     FIRST.store(pool.first, Ordering::Relaxed);
+    ARRIVALS.store(pool.arrivals, Ordering::Relaxed);
     let carve = try_retype(pool.parent, object::UNTYPED, WORKER_BITS, pool.workers, 1);
     ok("carve the workers' memory", carve);
 
@@ -110,9 +154,14 @@ pub fn start(pool: &Pool, seed: u64) {
 
         let priority = tcb::set_priority(thread, TCB, WORKER_PRIORITY + index);
         ok("worker priority", priority);
+        if are_beside() {
+            let cpu = 1 + index % (pool.cpus - 1);
+            ok("place a worker", tcb::set_cpu(thread, cpu));
+        }
         activity.idle.store(false, Ordering::Relaxed);
         ok("start a worker", tcb::resume(thread));
-        check!(idle(index), "worker {index} didn't reach its first wait");
+        let has_started = becomes_idle(index);
+        check!(has_started, "worker {index} didn't reach its first wait");
     }
 }
 
@@ -122,11 +171,24 @@ pub fn start(pool: &Pool, seed: u64) {
 pub fn check_idle() {
     for (index, activity) in ACTIVITY.iter().enumerate() {
         check!(
-            idle(index),
+            becomes_idle(index),
             "worker {index} is still blocked after revoking the region, in {} on slot {}",
             STEP_NAMES[activity.step.load(Ordering::Relaxed)],
             activity.using.load(Ordering::Relaxed)
         );
+    }
+}
+
+/// While the workers run on other CPUs: move one of them to any CPU, whatever it
+/// is doing, or something that one received to `dest` in the pool.
+pub fn disturb(rng: &mut Rng, pool: &Pool, dest: usize) {
+    if rng.chance(2) {
+        let thread = pool.worker_slots + SPAWN_SLOTS * rng.below(WORKERS);
+        let moved = tcb::set_cpu(thread, rng.below(pool.cpus));
+        ok("move a worker", moved);
+    } else {
+        let arrival = pool.arrivals + rng.below(WORKERS * MAX_GIVES);
+        let _ = slot(dest).move_from(slot(arrival));
     }
 }
 
@@ -145,20 +207,31 @@ extern "C" fn worker(index: usize, seed: usize, turn: usize) -> ! {
         idle.store(false, Ordering::Relaxed);
         RUNS.fetch_add(1, Ordering::Relaxed);
 
-        take_turn(&mut rng, first, index);
+        if !are_beside() {
+            take_step(&mut rng, first, index);
+            continue;
+        }
+        for _ in 0..STEPS_BESIDE {
+            if rng.chance(8) {
+                take_step(&mut rng, first, index);
+            } else {
+                without_blocking(&mut rng, &Kinds::scan(first), Some(index));
+                WITHOUT_BLOCKING.add(1);
+            }
+        }
     }
 }
 
 /// One step of worker `index`, on the pool from slot `first`: an endpoint
 /// operation only on an endpoint (sending to another kind of capability is
 /// a kernel invocation), and a wait only on a notification.
-fn take_turn(rng: &mut Rng, first: usize, index: usize) {
+fn take_step(rng: &mut Rng, first: usize, index: usize) {
     let kinds = Kinds::scan(first);
     let ep = kinds.of_type(rng, object::ENDPOINT);
     let reply = kinds.of_type(rng, object::REPLY);
     let ntfn = kinds.of_type(rng, object::NOTIFICATION);
 
-    open_window(rng, &kinds);
+    open_window(rng, &kinds, Some(index));
     let message = Message::random(rng, &kinds);
     let (label, words, gives) = message.parts();
     let mut out = [0; MAX_WORDS];
@@ -206,17 +279,17 @@ fn take_turn(rng: &mut Rng, first: usize, index: usize) {
     }
 }
 
-/// IPC by the main thread that never blocks it, so it can complete the
-/// workers' steps: send to a waiting receiver, receive from a waiting sender
+/// IPC that never blocks, by worker `worker` or, if none, the main thread, so
+/// that it can complete the workers' steps: send to a waiting receiver, receive from a waiting sender
 /// or caller (holding its reply object), or answer a caller.
-pub fn without_blocking(rng: &mut Rng, kinds: &Kinds) {
+pub fn without_blocking(rng: &mut Rng, kinds: &Kinds, worker: Option<usize>) {
     let ep = kinds.of_type(rng, object::ENDPOINT);
     let reply = kinds.of_type(rng, object::REPLY);
     if kind(ep) != Some(object::ENDPOINT) {
         return;
     }
 
-    open_window(rng, kinds);
+    open_window(rng, kinds, worker);
     let message = Message::random(rng, kinds);
     let (label, words, gives) = message.parts();
 
@@ -227,9 +300,18 @@ pub fn without_blocking(rng: &mut Rng, kinds: &Kinds) {
     };
 }
 
-/// Let this thread's next receives put capabilities in up to three pool
-/// slots, from one that is probably empty.
-fn open_window(rng: &mut Rng, kinds: &Kinds) {
+/// Let the next receives of this thread, worker `worker` or, if none, the main
+/// one, put capabilities in up to three pool slots, from one that is probably
+/// empty; or in the worker's own slots, if it is on another CPU.
+fn open_window(rng: &mut Rng, kinds: &Kinds, worker: Option<usize>) {
+    if let Some(index) = worker
+        && are_beside()
+    {
+        let own = ARRIVALS.load(Ordering::Relaxed) + index * MAX_GIVES;
+        endpoint::set_receive_window(slot(own), MAX_GIVES);
+        return;
+    }
+
     let start = kinds.empty(rng);
     let room = kinds.first + POOL - start;
     let count = (1 + rng.below(3)).min(room);

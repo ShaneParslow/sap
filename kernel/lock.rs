@@ -57,6 +57,11 @@ impl<const RANK: u32> Lock<RANK> {
 
     /// Take the lock, waiting for the CPUs that came before.
     pub fn hold(&self) -> Held<'_> {
+        self.hold_meanwhile(|| {})
+    }
+
+    /// The same, calling `meanwhile` again and again while it waits.
+    pub fn hold_meanwhile(&self, meanwhile: impl FnMut()) -> Held<'_> {
         if cpu::this().has_panicked.load(Ordering::Relaxed) {
             return Held {
                 lock: None,
@@ -74,7 +79,7 @@ impl<const RANK: u32> Lock<RANK> {
             cpu::this().locks_held.store(held, Ordering::Relaxed);
         }
 
-        self.0.lock(|| {});
+        self.0.lock(meanwhile);
         Held {
             lock: Some(&self.0),
             rank: RANK,

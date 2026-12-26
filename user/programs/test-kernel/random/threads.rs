@@ -9,6 +9,7 @@ use super::Counter;
 use super::caps::INNER_RADIX;
 use super::pool::{Kinds, Pool, invocable};
 use super::rng::Rng;
+use super::workers;
 use crate::support::{TCB, ok, try_retype};
 
 /// A pool thread's priority when it should run: above the main thread's, so
@@ -23,13 +24,13 @@ pub static RESUMED: Counter = Counter::new();
 /// `RUNNING_PRIORITY` and resumed runs before this one, from address 0
 /// since nothing sets its registers, and faults (or is suspended, if it has
 /// no valid address space).
-pub fn change(rng: &mut Rng, kinds: &Kinds) {
+pub fn change(rng: &mut Rng, pool: &Pool, kinds: &Kinds) {
     let thread = kinds.of_type(rng, object::TCB);
     if !invocable(thread) {
         return;
     }
 
-    let _ = match rng.below(7) {
+    let _ = match rng.below(8) {
         0 => {
             // Only a page table with an ASID is an address space.
             let cspace = kinds.of_type(rng, object::CNODE);
@@ -53,6 +54,8 @@ pub fn change(rng: &mut Rng, kinds: &Kinds) {
             resumed
         }
 
+        6 => tcb::set_cpu(thread, rng.below(pool.cpus)),
+
         _ => tcb::suspend(thread),
     };
 }
@@ -61,7 +64,8 @@ pub fn change(rng: &mut Rng, kinds: &Kinds) {
 /// from the region into empty pool slots, configured, usually given a pool
 /// endpoint as its fault handler, and resumed at `RUNNING_PRIORITY`. It
 /// runs at once from address 0 and faults: to its handler, where a worker
-/// may receive the fault and answer it, or, with none, it is suspended.
+/// may receive the fault and answer it, or, with none, it is suspended. A
+/// worker on another CPU may move one of the three away before that.
 pub fn launch(rng: &mut Rng, pool: &Pool, kinds: &Kinds) {
     let mut slots = kinds.all_empty();
     let (Some(thread), Some(cspace), Some(vspace)) = (slots.next(), slots.next(), slots.next())
@@ -80,17 +84,22 @@ pub fn launch(rng: &mut Rng, pool: &Pool, kinds: &Kinds) {
         }
     }
 
-    let asid = vspace::assign_asid(root_task::slot::ASID_POOL, vspace);
-    ok("launch: ASID", asid);
-    let configured = tcb::configure(thread, cspace, vspace, None);
-    ok("launch: configure", configured);
+    let ready = vspace::assign_asid(root_task::slot::ASID_POOL, vspace)
+        .and_then(|()| tcb::configure(thread, cspace, vspace, None));
+    if ready.is_err() && workers::are_beside() {
+        return;
+    }
+    ok("launch: configure", ready);
     if !rng.chance(4) {
         let handler = kinds.of_type(rng, object::ENDPOINT);
         let _ = tcb::set_fault_handler(thread, Some(handler));
     }
 
-    let priority = tcb::set_priority(thread, TCB, RUNNING_PRIORITY);
-    ok("launch: priority", priority);
-    ok("launch: resume", tcb::resume(thread));
+    let started =
+        tcb::set_priority(thread, TCB, RUNNING_PRIORITY).and_then(|()| tcb::resume(thread));
+    if started.is_err() && workers::are_beside() {
+        return;
+    }
+    ok("launch: start", started);
     RESUMED.add(1);
 }

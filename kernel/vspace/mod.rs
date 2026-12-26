@@ -26,6 +26,7 @@ use sap_abi::{attr, error, label, rights};
 use crate::arch::paging::{activate as activate_root, flush_asid, flush_page};
 use crate::arch::{self, USER_END, phys_to_virt};
 use crate::cap::Cap;
+use crate::cpu;
 use crate::invocation::{Message, Result};
 use crate::mm::{PAGE_SIZE, Perms};
 use crate::paging::{self, MapError};
@@ -85,10 +86,53 @@ pub fn is_root(cap: Cap) -> bool {
 pub fn activate(cap: Cap) -> bool {
     match vspace_of(cap) {
         Some((root, asid)) => {
+            // First, for who wants to know whether it can be reused (`wait_until_left`).
+            let space = root | asid as usize;
+            cpu::this().active_space.store(space, Ordering::Release);
             activate_root(root, asid);
             true
         }
         None => false,
+    }
+}
+
+// Every ASID fits below the address of a root, which is a page's.
+const _: () = assert!(MAX_ASIDS <= PAGE_SIZE);
+
+/// Whether `space`, the address space that is active on some CPU (`Cpu::active_space`: its
+/// root and its ASID, 0 for the kernel's own), is one that was deleted.
+fn is_dead(space: usize) -> bool {
+    let root = space & !(PAGE_SIZE - 1);
+    let asid = (space % PAGE_SIZE) as u16;
+    space != 0 && asid_root(asid) != Some(root)
+}
+
+/// If the address space that is active on this CPU was deleted, switch to the kernel's own:
+/// the memory of its page tables may be used for something else soon.
+pub fn leave_if_dead() {
+    let active = &cpu::this().active_space;
+    if is_dead(active.load(Ordering::Relaxed)) {
+        activate_root(paging::kernel_root(), 0);
+        active.store(0, Ordering::Release);
+    }
+}
+
+/// Wait until no other CPU has an address space active that was deleted. This CPU must have
+/// the lock on capabilities, and the others have been outside the kernel since the deletion
+/// (`cpu::wait_for_others`), so that they don't switch to one any more.
+pub fn wait_until_left() {
+    for cpu in cpu::others() {
+        let space = cpu.active_space.load(Ordering::Acquire);
+        if !is_dead(space) {
+            continue;
+        }
+
+        // It chooses anew what to run, or waits for the lock (`slots::Writer`): either way it
+        // leaves it.
+        cpu::nudge(cpu);
+        while cpu.active_space.load(Ordering::Acquire) == space {
+            core::hint::spin_loop();
+        }
     }
 }
 

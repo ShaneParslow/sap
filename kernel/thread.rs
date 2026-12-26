@@ -115,7 +115,8 @@ pub struct Tcb {
     pub slots: [Slot; TCB_SLOTS],
     /// What it does: running, or waiting on what.
     pub(crate) activity: Activity,
-    /// The CPU it runs on, set when it is made: that of the thread that made it.
+    /// The CPU it runs on: at first that of the thread that made it. Changed only with the
+    /// locks on capabilities and on that CPU's ready queues.
     pub(crate) cpu: AtomicPtr<Cpu>,
     /// Changed with the lock of its scheduler.
     pub priority: u8,
@@ -271,17 +272,49 @@ pub unsafe fn start_over(tcb: *mut Tcb) {
 }
 
 /// Stop a thread. One blocked in a system call has the call restarted, so
-/// resuming it repeats the call, as in seL4.
+/// resuming it repeats the call, as in seL4. Afterwards no CPU runs it.
 ///
 /// # Safety
-/// `tcb` must point at a live TCB.
+/// `tcb` must point at a live TCB, and this CPU have the lock on capabilities
+/// (`slots::Writer`) and no other.
 pub unsafe fn suspend(tcb: *mut Tcb) {
-    // SAFETY: tcb is live (caller's guarantee).
-    let was_blocked = unsafe { halt(tcb) };
+    // SAFETY: tcb is live and the lock held (caller's guarantee); halted, it isn't
+    // runnable.
+    let was_blocked = unsafe {
+        let was_blocked = halt(tcb);
+        sched::wait_until_off(tcb);
+        was_blocked
+    };
     if was_blocked {
         // SAFETY: tcb is live. It was blocked, so it isn't the one running, and
         // nothing else is using its registers.
         unsafe { start_over(tcb) };
+    }
+}
+
+/// Do `work` with the registers of `tcb`, which doesn't run meanwhile, but goes on
+/// afterwards if it did.
+///
+/// If it waits for a message or a signal, that may still arrive in its registers
+/// meanwhile, on another CPU: what the two leave there is any mix of both.
+///
+/// # Safety
+/// `tcb` must point at a live TCB, not of the running thread, with no reference to its
+/// registers live. This CPU must have the lock on capabilities and no other.
+pub unsafe fn with_registers(tcb: *mut Tcb, work: impl FnOnce(*mut UserContext)) {
+    // SAFETY: tcb is live and the lock held (caller's guarantee). A thread of this CPU
+    // doesn't run now, as another does.
+    let ran = unsafe {
+        let ran = sched::is_elsewhere(tcb) && sched::pause(tcb);
+        sched::wait_until_off(tcb);
+        ran
+    };
+
+    // SAFETY: as above; this only takes the address of its registers.
+    work(unsafe { &raw mut (*tcb).context });
+    if ran {
+        // SAFETY: as above. It was stopped here, so it waits on nothing.
+        unsafe { sched::make_runnable(tcb) };
     }
 }
 
@@ -301,16 +334,18 @@ pub unsafe fn resume(tcb: *mut Tcb) {
 
 /// Stop a thread whose last capability is being deleted: cancel what it
 /// waits for, take it off the CPU and unbind its notification. Deleting its
-/// capabilities is `cspace::delete`'s part.
+/// capabilities is `slots::delete`'s part. Afterwards no CPU runs it.
 ///
 /// # Safety
-/// `tcb` must point at a live TCB.
+/// As for `suspend`.
 pub unsafe fn stop(tcb: *mut Tcb) {
-    // SAFETY: tcb is live (caller's guarantee).
-    unsafe { halt(tcb) };
-
-    // SAFETY: tcb is live.
-    unsafe { notification::unbind(tcb) };
+    // SAFETY: tcb is live and the lock held (caller's guarantee); halted, it isn't
+    // runnable.
+    unsafe {
+        halt(tcb);
+        sched::wait_until_off(tcb);
+        notification::unbind(tcb);
+    }
 }
 
 #[cfg(feature = "audit")]

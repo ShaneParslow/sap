@@ -152,6 +152,13 @@ pub mod tcb_set_priority {
     pub const AUTHORITY_CAP: usize = 0;
 }
 
+/// TCB_SET_CPU.
+pub mod tcb_set_cpu {
+    /// The number of the CPU, from 0 on: less than `crate::root_task::BootInfo::cpus`.
+    pub const CPU: usize = 0;
+    pub const LENGTH: usize = 1;
+}
+
 /// TCB_BIND_NOTIFICATION.
 pub mod tcb_bind_notification {
     /// A notification capability with the read right.

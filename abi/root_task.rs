@@ -48,8 +48,9 @@ pub const MAX_BOOT_UNTYPED: usize = 230;
 /// whose address arrives in the root task's first argument register.
 #[repr(C)]
 pub struct BootInfo {
-    pub node_id: usize,
-    pub num_nodes: usize,
+    /// How many CPUs there are. They are numbered from 0 on; the root task runs on 0
+    /// (`crate::label::TCB_SET_CPU`).
+    pub cpus: usize,
     /// Ticks per second of the time counter, which user mode reads with
     /// `rdtime` on RISC-V.
     pub timer_hz: u64,

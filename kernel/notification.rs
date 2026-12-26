@@ -26,7 +26,7 @@ use sap_abi::syscall::register::notification::{BITS, ERROR};
 
 use crate::lock::{Held, Lock, rank};
 use crate::thread::{self, Tcb, ThreadState};
-use crate::{endpoint, sched};
+use crate::{cpu, endpoint, sched};
 
 /// log2 of a notification's size in memory.
 pub const NOTIFICATION_BITS: usize = 5;
@@ -165,7 +165,16 @@ pub unsafe fn signal(ntfn: *mut Notification, badge: u64) {
         }
     };
 
-    // A bound thread waiting in RECV on an endpoint takes the signal.
+    // SAFETY: live and locked.
+    unsafe { offer(ntfn, pending) };
+}
+
+/// Give `pending`, the bits of all signals on `ntfn` that nobody took, to the thread bound
+/// to it, if that waits in RECV on an endpoint; otherwise keep them.
+///
+/// # Safety
+/// `ntfn` must be a live notification that no thread waits on, and its lock held.
+unsafe fn offer(ntfn: *mut Notification, pending: u64) {
     // SAFETY: `ntfn` is live and locked; one field.
     let bound = unsafe { (*ntfn).bound };
     // SAFETY: a bound thread is live, and the lock is held.
@@ -275,13 +284,33 @@ pub unsafe fn hold_bound(tcb: *mut Tcb) -> Option<Bound> {
 /// Bind `ntfn` and `tcb` to each other. Returns false, with nothing done, if
 /// either is bound already.
 ///
-/// TODO: a thread that begins to receive on another CPU meanwhile may not see
-/// this, and miss a signal that is pending: have it start over (design/multicore.md
-/// in sap-docs, step 6).
+/// # Safety
+/// `ntfn` must be a live notification and `tcb` a live TCB. This CPU must have the lock on
+/// capabilities (`slots::Writer`) and no other.
+pub unsafe fn bind(ntfn: *mut Notification, tcb: *mut Tcb) -> bool {
+    // SAFETY: per the caller's guarantee.
+    if !unsafe { link(ntfn, tcb) } {
+        return false;
+    }
+
+    // The thread may have begun to receive on another CPU just before, without looking
+    // for signals here. From now on it does, but there may be one already.
+    cpu::wait_for_others();
+    // SAFETY: as above.
+    let _held = unsafe { hold(ntfn) };
+    // SAFETY: live and locked.
+    if let State::Active { bits } = unsafe { state(ntfn) } {
+        // SAFETY: as above, and nobody waits while signals are pending.
+        unsafe { offer(ntfn, bits) };
+    }
+    true
+}
+
+/// Have `ntfn` and `tcb` name each other (`bind`), unless either is bound.
 ///
 /// # Safety
 /// `ntfn` must be a live notification and `tcb` a live TCB.
-pub unsafe fn bind(ntfn: *mut Notification, tcb: *mut Tcb) -> bool {
+unsafe fn link(ntfn: *mut Notification, tcb: *mut Tcb) -> bool {
     // SAFETY: per the caller's guarantee.
     let _held = unsafe { hold(ntfn) };
     // SAFETY: `tcb` is live; one field.

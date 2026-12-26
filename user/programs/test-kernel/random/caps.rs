@@ -9,7 +9,7 @@ use sap_rt::vspace;
 
 use super::pool::{POOL, Pool, invocable, kind};
 use super::rng::Rng;
-use super::workers::{runs, undisturbed};
+use super::workers::{self, runs, undisturbed};
 use crate::support::{RW, addresses, slot, try_retype};
 
 /// What retyping makes: object types, with size bits. Types listed twice
@@ -51,6 +51,12 @@ const BADGES: [u64; 4] = [1, 2, 3, 0x40];
 const VA: usize = addresses(0);
 const VAS: [usize; 4] = [VA, VA + 0x1000, addresses(1), VA + 0x4000_0000];
 
+/// Whether finding `kind` in a slot of the pool that was just filled only means
+/// that a worker on another CPU has already moved the capability away.
+fn is_taken(kind: Option<usize>) -> bool {
+    kind.is_none() && workers::are_beside()
+}
+
 /// Make up to three objects of a random type in the slots from `dest` on,
 /// from the capability in `source` or, one time in four, from the region.
 pub fn retype(rng: &mut Rng, pool: &Pool, source: usize, dest: usize) {
@@ -69,7 +75,7 @@ pub fn retype(rng: &mut Rng, pool: &Pool, source: usize, dest: usize) {
     for index in dest..dest + count {
         let made = kind(index);
         check!(
-            made == Some(object_type),
+            made == Some(object_type) || is_taken(made),
             "retyped type {object_type} into {index}, found {made:?}"
         );
     }
@@ -96,7 +102,7 @@ fn check_copied(source: usize, dest: usize) {
     let from = kind(source);
     let to = kind(dest);
     check!(
-        from == to,
+        from == to || is_taken(from) || is_taken(to),
         "copied type {from:?} from {source}, found {to:?} in {dest}"
     );
 }
@@ -111,7 +117,7 @@ pub fn relocate(source: usize, dest: usize) {
     let from = kind(source);
     let to = kind(dest);
     check!(
-        to == before,
+        to == before || is_taken(to),
         "moved type {before:?} into {dest}, found {to:?}"
     );
     check!(
@@ -139,7 +145,7 @@ pub fn revoke(index: usize) {
     if slot(index).revoke().is_ok() {
         let after = kind(index);
         check!(
-            after == before || !undisturbed(runs_before),
+            after == before || !undisturbed(runs_before) || is_taken(after),
             "revoking {index} changed it from type {before:?} to {after:?}"
         );
     }

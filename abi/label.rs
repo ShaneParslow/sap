@@ -79,6 +79,10 @@ pub const TCB_UNBIND_NOTIFICATION: usize = 21;
 /// Set the endpoint the thread's faults are delivered to (`crate::fault`),
 /// or clear it (`args::tcb_set_fault_handler`).
 pub const TCB_SET_FAULT_HANDLER: usize = 22;
+/// Have the thread, not the caller itself, run on another CPU from now on
+/// (`args::tcb_set_cpu`). At first it runs on the one that the thread runs on
+/// which made it. The kernel never moves a thread by itself.
+pub const TCB_SET_CPU: usize = 31;
 
 // Interrupts from devices.
 

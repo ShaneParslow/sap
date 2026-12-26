@@ -61,7 +61,8 @@ impl Scheduler {
         let ready = self.ready.lock();
         let next = ready.highest();
         if self.current.load(Ordering::Relaxed) != next {
-            self.current.store(next, Ordering::Relaxed);
+            // Released: another CPU may wait to have the one before (`wait_until_off`).
+            self.current.store(next, Ordering::Release);
             self.slice_left.store(TIME_SLICE, Ordering::Relaxed);
         }
         next
@@ -109,8 +110,8 @@ fn own() -> &'static Scheduler {
 /// # Safety
 /// `tcb` must point at a live TCB.
 unsafe fn cpu_of(tcb: *mut Tcb) -> &'static Cpu {
-    // SAFETY: tcb is live (caller's guarantee); one field. It was set when the thread was
-    // made, to a `Cpu`, which are there for good.
+    // SAFETY: tcb is live (caller's guarantee); one field. It has the address of a `Cpu` from
+    // the start, and those are there for good.
     unsafe { &*(*tcb).cpu.load(Ordering::Relaxed) }
 }
 
@@ -121,9 +122,16 @@ unsafe fn cpu_of(tcb: *mut Tcb) -> &'static Cpu {
 /// `tcb` must point at a live TCB that is in no object's queue. If it was waiting
 /// on an object, that one's lock must be held.
 pub unsafe fn make_runnable(tcb: *mut Tcb) {
-    // SAFETY: tcb is live (caller's guarantee).
-    let cpu = unsafe { cpu_of(tcb) };
-    let mut ready = cpu.scheduler.ready.lock();
+    let (cpu, mut ready) = loop {
+        // SAFETY: tcb is live (caller's guarantee).
+        let cpu = unsafe { cpu_of(tcb) };
+        let ready = cpu.scheduler.ready.lock();
+        // Unless it was moved to another CPU before the lock was taken (`set_cpu`).
+        // SAFETY: as above.
+        if ptr::eq(cpu, unsafe { cpu_of(tcb) }) {
+            break (cpu, ready);
+        }
+    };
     // SAFETY: tcb is live; one field.
     let activity = unsafe { &(*tcb).activity };
     if activity.state() == ThreadState::Running {
@@ -164,8 +172,11 @@ pub unsafe fn block(tcb: *mut Tcb, state: ThreadState, on: usize) -> bool {
 /// Take `tcb` off the CPU and out of its queue, and leave it inactive. Returns false,
 /// with nothing done, if it waits on an object.
 ///
+/// If it runs on another CPU, that one may still be at it afterwards (`wait_until_off`).
+///
 /// # Safety
-/// `tcb` must point at a live TCB.
+/// `tcb` must point at a live TCB, and be the running thread, or this CPU have the lock on
+/// capabilities (`slots::Writer`).
 pub unsafe fn make_inactive(tcb: *mut Tcb) -> bool {
     // SAFETY: tcb is live (caller's guarantee).
     let cpu = unsafe { cpu_of(tcb) };
@@ -189,11 +200,111 @@ pub unsafe fn make_inactive(tcb: *mut Tcb) -> bool {
     true
 }
 
+/// Wait until no other CPU runs `tcb`, or still carries out its last system call. From then
+/// on its registers are this CPU's to use, and it may be deleted.
+///
+/// # Safety
+/// `tcb` must point at a live TCB that isn't runnable. This CPU must have the lock on
+/// capabilities, and no other.
+pub unsafe fn wait_until_off(tcb: *mut Tcb) {
+    lock::assert_held(rank::CAPABILITIES);
+    lock::assert_none_above(rank::CAPABILITIES);
+
+    // SAFETY: tcb is live (caller's guarantee).
+    let cpu = unsafe { cpu_of(tcb) };
+    if ptr::eq(cpu, cpu::this()) {
+        return;
+    }
+    // That CPU was interrupted if it ran the thread (`make_inactive`). If it waits for the
+    // lock that this one has, it gives the thread up (`give_up_if_stopped`).
+    while cpu.scheduler.current.load(Ordering::Acquire) == tcb {
+        core::hint::spin_loop();
+    }
+}
+
+/// This CPU waits for the lock on capabilities, to carry out a system call of the current
+/// thread. If another CPU stopped that meanwhile, and so may wait until this one is done
+/// with it (`wait_until_off`), have no current thread any more. The thread starts its system
+/// call over, if `starts_over`, when it is resumed.
+pub fn give_up_if_stopped(starts_over: bool) {
+    let scheduler = own();
+    let current = scheduler.current.load(Ordering::Relaxed);
+    // SAFETY: the current thread is live while it is set; one field.
+    if current.is_null() || unsafe { (*current).activity.state() } == ThreadState::Running {
+        return;
+    }
+
+    if starts_over {
+        // SAFETY: as above, in a system call; whoever stopped it doesn't use its registers
+        // before it is given up.
+        unsafe { thread::start_over(current) };
+    }
+    scheduler.current.store(ptr::null_mut(), Ordering::Release);
+}
+
+/// Have `tcb` run on `cpu` from now on. If it runs on another, that one stops first.
+///
+/// # Safety
+/// `tcb` must point at a live TCB, not of the running thread. This CPU must have the lock on
+/// capabilities, and no other.
+pub unsafe fn set_cpu(tcb: *mut Tcb, cpu: &'static Cpu) {
+    // SAFETY: tcb is live (caller's guarantee).
+    let old = unsafe { cpu_of(tcb) };
+    if ptr::eq(old, cpu) {
+        return;
+    }
+
+    let mut ran = false;
+    loop {
+        // SAFETY: as above.
+        unsafe {
+            ran |= pause(tcb);
+            wait_until_off(tcb);
+        }
+
+        // It may have waited, and been woken since.
+        let _ready = old.scheduler.ready.lock();
+        // SAFETY: as above; two fields.
+        unsafe {
+            if (*tcb).activity.state() != ThreadState::Running {
+                let cpu = ptr::from_ref(cpu).cast_mut();
+                (*tcb).cpu.store(cpu, Ordering::Relaxed);
+                break;
+            }
+        }
+    }
+
+    if ran {
+        // SAFETY: as above. It was stopped here, so it waits on nothing.
+        unsafe { make_runnable(tcb) };
+    }
+}
+
+/// Make `tcb` inactive if it is runnable, for a moment. Returns whether it was; then the
+/// caller makes it runnable again.
+///
+/// # Safety
+/// `tcb` must point at a live TCB, and this CPU have the lock on capabilities.
+pub unsafe fn pause(tcb: *mut Tcb) -> bool {
+    // SAFETY: tcb is live (caller's guarantee); one field. If it begins to wait in between,
+    // it isn't runnable any more either.
+    unsafe { (*tcb).activity.state() == ThreadState::Running && make_inactive(tcb) }
+}
+
+/// Whether `tcb` belongs to another CPU than this one.
+///
+/// # Safety
+/// `tcb` must point at a live TCB.
+pub unsafe fn is_elsewhere(tcb: *mut Tcb) -> bool {
+    // SAFETY: per the caller's guarantee.
+    !ptr::eq(unsafe { cpu_of(tcb) }, cpu::this())
+}
+
 /// Change a thread's priority, moving it to the new priority's queue if it
 /// is runnable.
 ///
 /// # Safety
-/// `tcb` must point at a live TCB.
+/// `tcb` must point at a live TCB, and this CPU have the lock on capabilities.
 pub unsafe fn set_priority(tcb: *mut Tcb, priority: u8) {
     // SAFETY: tcb is live (caller's guarantee).
     let cpu = unsafe { cpu_of(tcb) };
@@ -245,9 +356,10 @@ pub fn run() -> ! {
         let next = own().choose();
         if next.is_null() {
             // It counts as in the kernel only for the interrupts it takes.
-            cpu::this().presence.leave();
+            vspace::leave_if_dead();
+            cpu::leave();
             arch::idle_once();
-            cpu::this().presence.enter();
+            cpu::enter();
             continue;
         }
 
@@ -259,7 +371,7 @@ pub fn run() -> ! {
             // pointer, and `return_to_user` restores them and leaves the
             // kernel, ending this entry.
             let context = unsafe { &mut (*next).context };
-            cpu::this().presence.leave();
+            cpu::leave();
             arch::return_to_user(context);
         }
 
@@ -373,20 +485,29 @@ pub(crate) mod audit {
     //! The audit's checks of the ready queues (`crate::audit`).
 
     use core::ptr;
+    use core::sync::atomic::Ordering;
 
     use sap_abi::object;
 
-    use super::{PRIORITIES, ThreadState, own};
+    use super::{PRIORITIES, ThreadState};
     use crate::audit::ledger::{Identity, Ledger};
+    use crate::cpu::{self, Cpu};
 
     /// The longest queue walked before calling it a cycle.
     const MAX_QUEUE: usize = 1 << 16;
 
-    /// Check every ready queue: its bitmap bit set exactly when it has
-    /// threads, each a live thread, runnable, at the queue's priority and
-    /// linked both ways, ending at the tail. Counts each thread's queues.
+    /// Check every CPU's ready queues. Counts how many each thread is in.
     pub fn queues(ledger: &mut Ledger) {
-        let ready = own().ready.lock();
+        for cpu in cpu::all() {
+            queues_of(cpu, ledger);
+        }
+    }
+
+    /// Check the ready queues of `cpu`: a queue's bitmap bit set exactly when it has
+    /// threads, each a live thread that belongs to `cpu`, runnable, at the queue's
+    /// priority and linked both ways, ending at the tail.
+    fn queues_of(cpu: &'static Cpu, ledger: &mut Ledger) {
+        let ready = cpu.scheduler.ready.lock();
         for priority in 0..PRIORITIES {
             let queue = ready.queues[priority];
             let marked = ready.bitmap[priority / 64] & (1 << (priority % 64)) != 0;
@@ -413,6 +534,8 @@ pub(crate) mod audit {
                 // SAFETY: as above.
                 let thread_priority = unsafe { (*thread).priority } as usize;
                 // SAFETY: as above.
+                let of_cpu = unsafe { (*thread).cpu.load(Ordering::Relaxed) };
+                // SAFETY: as above.
                 let prev = unsafe { (*thread).queue_prev };
                 // SAFETY: as above.
                 let next = unsafe { (*thread).queue_next };
@@ -423,6 +546,10 @@ pub(crate) mod audit {
                 assert!(
                     thread_priority == priority,
                     "{at} {priority}: {thread:p}'s priority"
+                );
+                assert!(
+                    ptr::eq(of_cpu, cpu),
+                    "{at} {priority}: {thread:p} belongs to another CPU"
                 );
                 assert!(
                     prev == previous,

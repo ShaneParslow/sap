@@ -89,6 +89,12 @@ pub fn set_mc_priority(tcb: usize, authority: usize, mcp: usize) -> Result<(), E
     invoke(tcb, label::TCB_SET_MC_PRIORITY, &[mcp as u64], &[authority]).map(drop)
 }
 
+/// Have the thread, not this one, run on the CPU with the number `cpu`
+/// (`sap_abi::args::tcb_set_cpu`).
+pub fn set_cpu(tcb: usize, cpu: usize) -> Result<(), Error> {
+    invoke(tcb, label::TCB_SET_CPU, &[cpu as u64], &[]).map(drop)
+}
+
 /// Bind the notification at `ntfn` to the thread: its signals also wake the
 /// thread from RECV.
 pub fn bind_notification(tcb: usize, ntfn: usize) -> Result<(), Error> {

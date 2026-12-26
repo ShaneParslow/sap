@@ -332,7 +332,7 @@ pub fn resume_user(context: &mut UserContext) -> ! {
 /// anything else touches them; system calls get the thread itself.
 #[unsafe(no_mangle)]
 extern "C" fn user_trap(context: *mut UserContext, kind: usize) -> ! {
-    crate::cpu::this().presence.enter();
+    crate::cpu::enter();
     match kind {
         exception::INTERRUPT => on_interrupt(),
 

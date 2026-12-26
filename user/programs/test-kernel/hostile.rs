@@ -346,7 +346,7 @@ fn sweep(scratch: &mut Scratch, invocation: Invocation) {
 }
 
 /// Every invocation, with arguments naming scratch objects.
-fn invocations(s: &Scratch) -> [Invocation; 31] {
+fn invocations(s: &Scratch) -> [Invocation; 32] {
     let all = rights::ALL as u64;
     let depth = RADIX as u64;
     let va = VA as u64;
@@ -419,6 +419,7 @@ fn invocations(s: &Scratch) -> [Invocation; 31] {
             &[0],
             &[root_task::slot::TCB],
         ),
+        Invocation::new(s.thread, label::TCB_SET_CPU, &[0], &[]),
         // Address spaces.
         Invocation::new(s.table, label::PAGE_TABLE_MAP, &[va, 0], &[s.space]),
         Invocation::new(s.table, label::PAGE_TABLE_UNMAP, &[], &[]),

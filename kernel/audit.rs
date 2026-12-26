@@ -28,11 +28,12 @@
 
 pub mod ledger;
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use sap_abi::object;
 
 use crate::cap::Cap;
+use crate::cpu;
 use crate::slots::{self, SLOT_BITS, Slot};
 use crate::thread::{TCB_SLOTS, Tcb};
 use ledger::{Entry, Identity, Ledger};
@@ -62,10 +63,7 @@ pub(crate) const fn parse_count(text: &str) -> usize {
 static SINCE_LAST: AtomicUsize = AtomicUsize::new(0);
 
 /// Check every object, every `INTERVAL` calls. Called before every return
-/// to user mode.
-///
-/// TODO: stop the other CPUs meanwhile, which change more than capabilities
-/// (design/multicore.md in sap-docs, step 6).
+/// to user mode. The other CPUs stay outside the kernel meanwhile.
 pub fn run() {
     let since_last = SINCE_LAST.load(Ordering::Relaxed) + 1;
     if since_last < INTERVAL {
@@ -74,7 +72,12 @@ pub fn run() {
     }
     SINCE_LAST.store(0, Ordering::Relaxed);
 
-    let _writer = slots::Writer::begin();
+    let Some(_writer) = slots::Writer::begin_after_call() else {
+        return;
+    };
+    IS_UNDER_WAY.store(true, Ordering::Relaxed);
+    cpu::wait_for_others();
+
     // SAFETY: no hook runs during the audit, so this is the only reference
     // to the ledger until `run` returns.
     let ledger = unsafe { ledger::get() };
@@ -86,6 +89,16 @@ pub fn run() {
     threads(ledger);
     crate::vspace::audit::address_spaces(ledger);
     counts(ledger);
+    IS_UNDER_WAY.store(false, Ordering::Release);
+}
+
+/// Whether a CPU looks at everything. Others wait until it is done before they come into
+/// the kernel (`cpu::enter`).
+static IS_UNDER_WAY: AtomicBool = AtomicBool::new(false);
+
+/// Whether a CPU looks at everything, so that others must stay outside the kernel.
+pub fn is_under_way() -> bool {
+    IS_UNDER_WAY.load(Ordering::Acquire)
 }
 
 /// Record the root task's objects, which the kernel makes at boot: those

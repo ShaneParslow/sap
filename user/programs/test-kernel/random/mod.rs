@@ -5,9 +5,9 @@
 //! This thread retypes, copies, mints, moves, deletes and revokes
 //! capabilities, also inside CNodes the pool holds (`caps`; a CNode may hold
 //! its own capability); maps frames and page tables; signals, and sends and
-//! receives without blocking; arms timers (`timers`); and configures, resumes and suspends threads
-//! (`threads`). Workers, threads at priorities above this one's, do the IPC
-//! that blocks (`workers`).
+//! receives without blocking; arms timers (`timers`); and configures, resumes,
+//! suspends and moves threads between CPUs (`threads`). Workers, threads at
+//! priorities above this one's, do the IPC that blocks (`workers`).
 //!
 //! Each operation's result is checked where it is cheap to know: a slot a
 //! copy or retype filled holds the right type, a move empties its source, a
@@ -19,9 +19,11 @@
 //! left), and the whole region must be reusable: the leak check
 //! (`Pool::reuse`).
 //!
-//! The seeds are fixed, and which thread runs never depends on the timer
-//! (priorities are distinct), so a failure reproduces. `SAP_SEED=<number>`
-//! at build time runs that seed alone, for longer.
+//! The seeds are fixed, and as long as all threads are on one CPU, which one
+//! runs never depends on the timer (priorities are distinct), so a failure
+//! reproduces. `SAP_SEED=<number>` at build time runs that seed alone, for
+//! longer. If there are other CPUs, each seed runs once more with the workers
+//! on those (`workers::are_beside`), and what happens then differs each time.
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -99,6 +101,12 @@ pub fn operations(info: &BootInfo) {
     for &seed in seeds {
         run(&pool, seed, steps);
     }
+    if info.cpus > 1 {
+        workers::put_beside();
+        for &seed in seeds {
+            run(&pool, seed, steps);
+        }
+    }
 
     ok("restore this thread", tcb::set_priority(TCB, TCB, 255));
 }
@@ -123,9 +131,16 @@ fn run(pool: &Pool, seed: u64, steps: usize) {
     let completed = workers::COMPLETED.take();
     let received = workers::RECEIVED.take();
     let resumed = threads::RESUMED.take();
+    let others = workers::WITHOUT_BLOCKING.take();
+    let place = if workers::are_beside() {
+        "on other CPUs, "
+    } else {
+        ""
+    };
     println!(
-        "random: seed {seed:#x}, {steps} operations ({taken} worker steps, {completed} \
-         completed, {received} capabilities received; {resumed} resumes), then nothing left"
+        "random: {place}seed {seed:#x}, {steps} operations ({taken} worker steps, {completed} \
+         completed, {received} capabilities received; {others} steps without blocking; \
+         {resumed} resumes), then nothing left"
     );
 }
 
@@ -136,7 +151,7 @@ fn step(rng: &mut Rng, pool: &Pool) {
     // Copies, moves and retypes need an empty slot to put their result in.
     let empty = kinds.empty(rng);
 
-    match rng.below(23) {
+    match rng.below(24) {
         0 | 1 => caps::retype(rng, pool, any, empty),
         2 | 3 => caps::copy(rng, any, empty),
         4 => caps::mint(rng, any, empty),
@@ -150,10 +165,10 @@ fn step(rng: &mut Rng, pool: &Pool) {
             let _ = notification::poll(kinds.of_type(rng, object::NOTIFICATION));
         }
 
-        11 => workers::without_blocking(rng, &kinds),
+        11 => workers::without_blocking(rng, &kinds, None),
         12 => caps::frame(rng, any, empty),
         13 => caps::page_table(rng, any, empty),
-        14 => threads::change(rng, &kinds),
+        14 => threads::change(rng, pool, &kinds),
 
         15..=18 => {
             let turn = pool.turns + rng.below(WORKERS);
@@ -168,6 +183,12 @@ fn step(rng: &mut Rng, pool: &Pool) {
         }
 
         20 | 21 => timers::change(rng, &kinds),
+
+        22 => {
+            if workers::are_beside() {
+                workers::disturb(rng, pool, empty);
+            }
+        }
 
         _ => {
             if rng.chance(40) {
