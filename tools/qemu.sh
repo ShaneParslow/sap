@@ -18,6 +18,7 @@
 # machine's port 7270, by TCP (boot/session.capnp).
 # SAP_QEMU_MEMORY gives the machine that much memory (QEMU's -m, e.g. 1G);
 # the default is 128 MiB, and 1 GiB for CHERI-QEMU.
+# SAP_QEMU_CPUS gives it that many CPUs; the default is 1.
 set -euo pipefail
 
 root=$(dirname "$(dirname "$(readlink -f "$0")")")
@@ -68,7 +69,7 @@ fi
 #
 # By default QEMU's virtio devices have only the interface from before the
 # standard (force-legacy), which sap's drivers don't use.
-exec "${qemu[@]}" -machine virt -nographic \
+exec "${qemu[@]}" -machine virt -smp "${SAP_QEMU_CPUS:-1}" -nographic \
   -global virtio-mmio.force-legacy=false \
   -drive "if=none,id=disk,format=raw,file=$disk" \
   -device virtio-blk-device,drive=disk \

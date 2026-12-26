@@ -63,6 +63,14 @@ pub fn init(boot: &BootInfo, alloc: &mut BootAllocator) {
     );
 }
 
+/// Switch this CPU, which the boot CPU started, from the entry code's page table to the
+/// kernel's address space.
+#[cfg_attr(target_arch = "arm", expect(dead_code))] // TODO: the same on Arm (step 8).
+pub fn activate_kernel() {
+    // SAFETY: `init` made it with everything mapped that the kernel uses.
+    unsafe { paging::activate_kernel(KERNEL_ROOT.load(Ordering::Relaxed)) };
+}
+
 /// Map the kernel image where it is linked, each section with only the
 /// access it needs.
 fn map_image(space: &mut AddressSpace, alloc: &mut BootAllocator) {

@@ -411,7 +411,7 @@ pub fn init() {
 /// The capability every user thread's DDC and program counter capability
 /// start from, and the most a kernel-changed pc is rebuilt to: the root,
 /// bounded to user addresses (`0..USER_END`) and without the permission to
-/// access system registers. Set once by `enable_cheri`; read by
+/// access system registers. Set once by `init_user_root`; read by
 /// `return_to_user`.
 #[cfg(feature = "cheri")]
 #[repr(C, align(16))]
@@ -463,12 +463,10 @@ unsafe extern "C" {
 #[cfg(feature = "cheri")]
 const SENVCFG_Y: usize = 1 << 9;
 
-/// Let user mode use CHERI, and make the user root. The `senvcfg.Y` bit
+/// Let user mode use CHERI on this hart. The `senvcfg.Y` bit
 /// only sticks if the firmware turned CHERI on for supervisor mode
 /// (`menvcfg.Y`), so it doubles as the check that this kernel, which saves
-/// capabilities, runs on a CHERI hart. Call after `paging::init`: the boot
-/// page table doesn't let pages hold capabilities, so storing the user
-/// root would fault.
+/// capabilities, runs on a CHERI hart.
 #[cfg(feature = "cheri")]
 pub fn enable_cheri() {
     let senvcfg: usize;
@@ -486,6 +484,12 @@ pub fn enable_cheri() {
         "a kernel built with the cheri feature needs CHERI (RVY) hardware and firmware \
          that enables it"
     );
+}
+
+/// Make the user root. Call once, after `paging::init`: the boot page table
+/// doesn't let pages hold capabilities, so storing it would fault.
+#[cfg(feature = "cheri")]
+pub fn init_user_root() {
     // SAFETY: runs once, before any user thread; writes only USER_ROOT.
     unsafe { make_user_root() };
     crate::info!("trap: CHERI on for user mode; user capabilities are saved whole");
@@ -522,6 +526,7 @@ extern "C" fn user_trap(context: *mut UserContext) -> ! {
     match cause.try_into::<Interrupt, Exception>() {
         Ok(Trap::Interrupt(Interrupt::SupervisorTimer)) => crate::clock::on_interrupt(),
         Ok(Trap::Interrupt(Interrupt::SupervisorExternal)) => crate::interrupt::on_interrupt(),
+        Ok(Trap::Interrupt(Interrupt::SupervisorSoft)) => super::interrupts::take_nudge(),
 
         Ok(Trap::Exception(Exception::UserEnvCall)) => {
             // Return past the ecall, which is always 4 bytes.
@@ -587,6 +592,7 @@ extern "C" fn kernel_trap(frame: &mut UserContext) {
         Ok(Trap::Interrupt(Interrupt::SupervisorExternal)) => {
             in_interrupt(crate::interrupt::on_interrupt)
         }
+        Ok(Trap::Interrupt(Interrupt::SupervisorSoft)) => super::interrupts::take_nudge(),
 
         Ok(Trap::Exception(Exception::Breakpoint)) => {
             crate::debug!("breakpoint at {:#x}", frame.sepc.value);

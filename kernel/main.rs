@@ -50,6 +50,7 @@ pub fn kmain(boot: BootInfo, mut alloc: BootAllocator) -> ! {
     boot_checks();
     info!("boot checks passed");
 
+    cpu::start_others(&boot, &mut alloc);
     interrupt::init(&mut alloc);
     #[cfg(feature = "audit")]
     audit::ledger::init(&mut alloc);
@@ -80,7 +81,8 @@ fn boot_checks() {
 /// `-C force-frame-pointers=yes`). Panics abort; there is no unwinding.
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    lock::give_up();
-    error!("panic: {info}");
+    if cpu::panicked() {
+        error!("panic: {info}");
+    }
     power::turn_off(true)
 }

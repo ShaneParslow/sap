@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use fdt::Fdt;
 use fdt::node::FdtNode;
-use riscv::register::sie;
+use riscv::register::{sie, sip};
 
 use crate::boot::Region;
 
@@ -106,6 +106,21 @@ pub fn init() {
     // SAFETY: enables only the external interrupt source, which the trap
     // handler handles.
     unsafe { sie::set_sext() };
+}
+
+/// Let other harts interrupt this one, by a *software interrupt*, which doesn't go through
+/// the controller (`crate::cpu::nudge`).
+pub fn enable_nudges() {
+    // SAFETY: enables only that interrupt source, which the trap handler handles.
+    unsafe { sie::set_ssoft() };
+}
+
+/// Take another hart's software interrupt.
+pub fn take_nudge() {
+    // First, so that one that comes from now on interrupts again.
+    // SAFETY: only says that it was taken.
+    unsafe { sip::clear_ssoft() };
+    crate::cpu::on_nudge();
 }
 
 /// How many lines there are, counting line 0, which is none; 0 without a

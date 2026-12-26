@@ -12,6 +12,7 @@ pub mod trap;
 pub use paging::{DEVICES_END, PHYSMAP_SIZE, USER_END, phys_to_virt, virt_to_phys};
 pub use trap::UserContext;
 
+use core::ptr;
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use crate::boot::Region;
@@ -26,7 +27,7 @@ use crate::mm::{self, BootAllocator, PAGE_SIZE};
 /// generic kernel.
 #[unsafe(no_mangle)]
 extern "C" fn riscv_start(hart_id: usize, dtb: usize, image_pa: usize) -> ! {
-    cpu::init();
+    cpu::init(hart_id);
     paging::set_kernel_pbase(image_pa);
     trap::init();
 
@@ -57,18 +58,57 @@ extern "C" fn riscv_start(hart_id: usize, dtb: usize, image_pa: usize) -> ! {
     let mut alloc = BootAllocator::new(mm::free_regions(&boot.memory, &boot.reserved));
     crate::paging::init(&boot, &mut alloc);
     interrupts::init();
+    interrupts::enable_nudges();
     #[cfg(feature = "cheri")]
-    trap::enable_cheri();
+    {
+        trap::enable_cheri();
+        trap::init_user_root();
+    }
 
     crate::kmain(boot, alloc)
 }
 
-/// Let the CPU execute what was just written to the `size` bytes of RAM at physical
-/// address `pa`: it may have fetched what was there before.
+/// Whether the kernel can run on the hart that `node` describes: some chips have small ones
+/// without address translation besides.
+pub fn is_usable_cpu(node: &fdt::standard_nodes::Cpu) -> bool {
+    node.property("mmu-type").is_some()
+}
+
+/// Start the hart that `cpu` is for, which stopped in the firmware until now. Returns
+/// whether that worked; the hart comes some time later (`riscv_start_other`).
+pub fn start_cpu(cpu: &'static Cpu) -> bool {
+    let entry = virt_to_phys(entry::start_other as *const () as usize);
+    sbi::start_hart(cpu.id(), entry, ptr::from_ref(cpu).addr())
+}
+
+/// The entry code calls this on a hart that `start_cpu` started, with its `Cpu` in `tp`,
+/// running at the kernel's linked address on the boot page table. Sets the hart up as
+/// `riscv_start` does the first.
+#[unsafe(no_mangle)]
+extern "C" fn riscv_start_other() -> ! {
+    crate::paging::activate_kernel();
+    trap::init();
+    timer::init();
+    #[cfg(feature = "cheri")]
+    trap::enable_cheri();
+    interrupts::enable_nudges();
+    cpu::run_started()
+}
+
+/// Interrupt the hart of `cpu` (`cpu::nudge`).
+pub fn interrupt_cpu(cpu: &Cpu) {
+    sbi::interrupt_hart(cpu.id());
+}
+
+/// Let all CPUs execute what was just written to the `size` bytes of RAM at physical
+/// address `pa`: they may have fetched what was there before.
 pub fn sync_code(_pa: usize, _size: usize) {
     // SAFETY: only orders instruction fetches after the writes before it. It is for this
-    // hart, the only one in use, and for all addresses.
+    // hart, and for all addresses.
     unsafe { core::arch::asm!("fence.i", options(nostack)) };
+    if cpu::others().next().is_some() {
+        sbi::fence_code_everywhere();
+    }
 }
 
 /// Have the `size` bytes of RAM at physical address `pa` in memory, and nothing of them in
@@ -175,7 +215,7 @@ pub fn disable_interrupts() {
 /// this between steps, and stops to let it in (a preemption point).
 pub fn interrupt_pending() -> bool {
     let pending = riscv::register::sip::read();
-    pending.stimer() || pending.sext()
+    pending.stimer() || pending.sext() || pending.ssoft()
 }
 
 /// Sleep until an interrupt arrives (or return spuriously).

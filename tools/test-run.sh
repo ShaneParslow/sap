@@ -27,8 +27,8 @@
 #   catches a kernel spinning without progress.
 # - limit: SAP_LIMIT seconds in all (default 7200).
 #
-# The machine is that of tools/qemu.sh, which SAP_QEMU_MEMORY is for, with an
-# empty disk.
+# The machine is that of tools/qemu.sh, which SAP_QEMU_MEMORY and SAP_QEMU_CPUS are for,
+# with an empty disk.
 #
 # A test that can't find the device it is for says `missing device: ...` and goes on, as
 # machines differ. This one has them all, so that counts as a failure here, unless

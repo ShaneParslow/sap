@@ -10,12 +10,12 @@
 //! The kernel runs with interrupts disabled, so a CPU that has a lock isn't interrupted. No
 //! lock is held on leaving the kernel (`assert_none_held`).
 //!
-//! After a panic there are no more locks: the CPU may have the one it needs, to say what
-//! happened (`give_up`).
+//! A CPU that panicked takes no more locks: it may have the one it needs, to say what
+//! happened (`cpu::panicked`).
 
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::Ordering;
 
 use crate::cpu;
 
@@ -40,17 +40,6 @@ pub mod rank {
     pub const CONSOLE: u32 = 7;
 }
 
-/// Whether the kernel panicked.
-static GIVEN_UP: AtomicBool = AtomicBool::new(false);
-
-/// Have locks taken without waiting or checks from now on: the kernel panicked, and only
-/// says so before the machine is turned off.
-///
-/// TODO: stop the other CPUs first (design/multicore.md in sap-docs, step 5).
-pub fn give_up() {
-    GIVEN_UP.store(true, Ordering::Relaxed);
-}
-
 /// A lock with its rank. All zero, it is free, as in a new object.
 #[repr(transparent)]
 pub struct Lock<const RANK: u32>(sap_sync::Lock);
@@ -68,7 +57,7 @@ impl<const RANK: u32> Lock<RANK> {
 
     /// Take the lock, waiting for the CPUs that came before.
     pub fn hold(&self) -> Held<'_> {
-        if GIVEN_UP.load(Ordering::Relaxed) {
+        if cpu::this().has_panicked.load(Ordering::Relaxed) {
             return Held {
                 lock: None,
                 rank: RANK,
@@ -96,7 +85,7 @@ impl<const RANK: u32> Lock<RANK> {
 /// Has a lock, and gives it back when dropped.
 #[must_use]
 pub struct Held<'a> {
-    /// None if it was taken after a panic.
+    /// None if the CPU had panicked.
     lock: Option<&'a sap_sync::Lock>,
     rank: u32,
 }

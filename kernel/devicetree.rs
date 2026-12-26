@@ -4,6 +4,7 @@
 //! userspace, which gets the blob itself (`sap_abi::root_task::BootInfo`).
 
 use fdt::Fdt;
+use fdt::standard_nodes::Cpu;
 
 use crate::boot::{BootInfo, Region, Regions};
 
@@ -77,6 +78,15 @@ pub fn parse(dtb: usize, boot_cpu: usize) -> BootInfo {
         devicetree: Some(blob),
         restarts_instead,
     }
+}
+
+/// The numbers of the CPUs that the kernel can run on.
+pub fn usable_cpus<'a>(tree: &Fdt<'a>) -> impl Iterator<Item = usize> {
+    let is_usable = |cpu: &Cpu| {
+        let status = cpu.property("status").and_then(|status| status.as_str());
+        !matches!(status, Some("disabled" | "fail")) && crate::arch::is_usable_cpu(cpu)
+    };
+    tree.cpus().filter(is_usable).map(|cpu| cpu.ids().first())
 }
 
 /// The blob at physical address `dtb`, read through the direct map. For

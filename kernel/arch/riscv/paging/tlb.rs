@@ -12,6 +12,9 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use riscv::register::satp;
 
+use crate::arch::riscv::sbi;
+use crate::cpu;
+
 /// How many ASID bits the hardware implements (0 to 16), found at boot.
 static ASID_BITS: AtomicUsize = AtomicUsize::new(0);
 
@@ -76,23 +79,34 @@ pub fn activate(root: usize, asid: u16) {
     }
 }
 
-/// Flush the TLB entry for `va` in address space `asid`.
+/// Flush the TLB entry for `va` in address space `asid`, on all harts.
+///
+/// TODO: only on those that the address space was active on: with several, every page that
+/// is mapped or unmapped interrupts them all (design/multicore.md in sap-docs, step 9).
 pub fn flush_page(asid: u16, va: usize) {
-    if hardware_asid(asid) {
-        riscv::asm::sfence_vma(asid as usize, va);
-    } else {
-        riscv::asm::sfence_vma_all();
+    let is_alone = cpu::others().next().is_none();
+    match hardware_asid(asid) {
+        true if is_alone => riscv::asm::sfence_vma(asid as usize, va),
+        true => sbi::flush_page_everywhere(asid as usize, va),
+        false if is_alone => riscv::asm::sfence_vma_all(),
+        false => sbi::flush_all_everywhere(),
     }
 }
 
-/// Flush every TLB entry of address space `asid` (before it is reused).
+/// Flush every TLB entry of address space `asid`, on all harts (before it is reused).
 pub fn flush_asid(asid: u16) {
-    if hardware_asid(asid) {
-        // SAFETY: sfence.vma only invalidates TLB entries; rs1 = zero
-        // means every address.
-        unsafe { core::arch::asm!("sfence.vma zero, {}", in(reg) asid as usize, options(nostack)) };
-    } else {
-        riscv::asm::sfence_vma_all();
+    let is_alone = cpu::others().next().is_none();
+    match hardware_asid(asid) {
+        true if is_alone => {
+            // SAFETY: sfence.vma only invalidates TLB entries; rs1 = zero
+            // means every address.
+            unsafe {
+                core::arch::asm!("sfence.vma zero, {}", in(reg) asid as usize, options(nostack))
+            };
+        }
+        true => sbi::flush_asid_everywhere(asid as usize),
+        false if is_alone => riscv::asm::sfence_vma_all(),
+        false => sbi::flush_all_everywhere(),
     }
 }
 

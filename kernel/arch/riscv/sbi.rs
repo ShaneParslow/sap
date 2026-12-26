@@ -3,7 +3,9 @@
 //! This module only adapts `sbi-rt` to what the kernel needs, so the rest of
 //! the arch code doesn't depend on its types.
 
-use sbi_rt::{ColdReboot, NoReason, Physical, Shutdown, SystemFailure};
+use sbi_rt::{ColdReboot, HartMask, NoReason, Physical, Shutdown, SystemFailure};
+
+use crate::mm::PAGE_SIZE;
 
 pub fn has_debug_console() -> bool {
     sbi_rt::probe_extension(sbi_rt::Console).is_available()
@@ -30,6 +32,54 @@ pub fn debug_console_write(bytes: &[u8]) -> bool {
 pub fn legacy_putchar(byte: u8) {
     #[allow(deprecated)]
     sbi_rt::legacy::console_putchar(byte as usize);
+}
+
+/// Start hart `id` at the physical address `entry`, without address translation, with its
+/// id and `argument` in its first two argument registers. Returns false if the firmware
+/// can't.
+pub fn start_hart(id: usize, entry: usize, argument: usize) -> bool {
+    sbi_rt::hart_start(id, entry, argument).is_ok()
+}
+
+/// Raise a software interrupt on hart `id`, which was started.
+pub fn interrupt_hart(id: usize) {
+    let sent = sbi_rt::send_ipi(HartMask::from_mask_base(1, id));
+    assert!(
+        sent.is_ok(),
+        "sbi: hart {id} can't be interrupted: {sent:?}"
+    );
+}
+
+// These do what they say on all harts that were started, this one too, and wait until it is
+// done.
+
+/// `fence.i`: have what was written to memory executed.
+pub fn fence_code_everywhere() {
+    check(sbi_rt::remote_fence_i(HartMask::all()));
+}
+
+/// Flush the cached translation of `va`, in address space `asid` as the hardware counts
+/// them.
+pub fn flush_page_everywhere(asid: usize, va: usize) {
+    let all = HartMask::all();
+    check(sbi_rt::remote_sfence_vma_asid(all, va, PAGE_SIZE, asid));
+}
+
+/// Flush all cached translations of address space `asid`, as the hardware counts them.
+pub fn flush_asid_everywhere(asid: usize) {
+    let all = HartMask::all();
+    check(sbi_rt::remote_sfence_vma_asid(all, 0, usize::MAX, asid));
+}
+
+/// Flush all cached translations.
+pub fn flush_all_everywhere() {
+    check(sbi_rt::remote_sfence_vma(HartMask::all(), 0, usize::MAX));
+}
+
+/// Panic if a fence failed: the kernel relies on them.
+fn check(result: sbi_rt::SbiRet) {
+    let is_done = result.is_ok();
+    assert!(is_done, "sbi: a fence for all harts failed: {result:?}");
 }
 
 pub fn shutdown(failure: bool) {

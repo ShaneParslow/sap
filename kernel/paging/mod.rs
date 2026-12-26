@@ -14,6 +14,8 @@ mod boot;
 mod table;
 mod user;
 
+#[cfg_attr(target_arch = "arm", expect(unused_imports))] // TODO: the same on Arm (step 8).
+pub use boot::activate_kernel;
 pub use boot::{AddressSpace, init, kernel_image};
 pub use table::clear_table;
 #[cfg(feature = "audit")]

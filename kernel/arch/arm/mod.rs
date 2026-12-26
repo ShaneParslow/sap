@@ -31,7 +31,7 @@ use crate::mm::{self, BootAllocator};
 /// interrupt controller and the timer, and enters the generic kernel.
 #[unsafe(no_mangle)]
 extern "C" fn arm_start(dtb: usize, image_pa: usize) -> ! {
-    cpu::init();
+    cpu::init(cpu_id());
     paging::set_kernel_pbase(image_pa);
     trap::init();
 
@@ -92,6 +92,33 @@ fn cpu_number() -> usize {
     // SAFETY: only reads MPIDR.
     unsafe { asm!("mrc p15, 0, {}, c0, c0, 5", out(reg) affinity, options(nomem, nostack)) };
     affinity & 0xff_ffff
+}
+
+/// The number of the CPU that this runs on, as the device tree has it: its place in the
+/// machine, from MPIDR.
+fn cpu_id() -> usize {
+    let id: usize;
+    // SAFETY: only reads MPIDR.
+    unsafe { asm!("mrc p15, 0, {}, c0, c0, 5", out(reg) id, options(nomem, nostack)) };
+    id & 0xff_ffff
+}
+
+/// Whether the kernel can run on the CPU that `node` describes.
+///
+/// TODO: all of them (design/multicore.md in sap-docs, step 8). None is, but the one that
+/// boots, so `start_cpu` and `interrupt_cpu` aren't called yet.
+pub fn is_usable_cpu(_node: &fdt::standard_nodes::Cpu) -> bool {
+    false
+}
+
+/// Start the CPU that `cpu` is for. Returns whether that worked.
+pub fn start_cpu(_cpu: &'static Cpu) -> bool {
+    false
+}
+
+/// Interrupt the CPU of `cpu` (`cpu::nudge`).
+pub fn interrupt_cpu(_cpu: &Cpu) {
+    unreachable!("only one CPU is started")
 }
 
 /// Resume a thread in user mode with the registers in `context`.

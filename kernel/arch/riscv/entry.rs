@@ -14,6 +14,10 @@
 //!
 //! `paging::init` then replaces this table with one that has per-section
 //! permissions and maps only RAM and known devices.
+//!
+//! The other harts stay in the firmware until the kernel starts them
+//! (`super::start_cpu`), at `start_other`, in the same way: on the boot page table,
+//! which is still there, they go to the linked address, and call `riscv_start_other`.
 
 core::arch::global_asm!(
     r#"
@@ -118,11 +122,41 @@ high_entry:
 5:  wfi
     j       5b
 
+    # A hart that the kernel started: a1 = the address of its `Cpu`.
+    .globl start_other
+start_other:
+    lla     t0, boot_root
+    srli    t0, t0, 12
+    li      t1, 8 << 60
+    or      t0, t0, t1
+    csrw    satp, t0
+    sfence.vma
+    lla     t0, .Lother_high_entry
+    ld      t0, 0(t0)
+    jr      t0
+
+    .balign 8
+.Lother_high_entry:
+    .dword  other_high_entry
+
+other_high_entry:
+    mv      tp, a1
+    ld      sp, {stack_top}(tp)
+    call    riscv_start_other
+6:  wfi
+    j       6b
+
     .section .bss.boot_page_tables, "aw", @nobits
     .balign 4096
 boot_root:
     .space  4096
 boot_image:
     .space  4096
-"#
+"#,
+    stack_top = const crate::cpu::STACK_TOP,
 );
+
+unsafe extern "C" {
+    /// Where a hart starts that isn't the first. Called only by firmware.
+    pub fn start_other();
+}

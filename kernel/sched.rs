@@ -4,6 +4,10 @@
 //! is the head of the highest non-empty queue. Preemption and yielding move the
 //! current thread to the tail of its queue.
 //!
+//! A thread belongs to one CPU, and only that one runs it. Another CPU that wakes it, or
+//! changes it so that something else should run there, interrupts that CPU
+//! (`Scheduler::look_again`), which chooses anew on its way out of the kernel.
+//!
 //! The ready queues have a lock, the last in the order (`crate::lock`), as any CPU
 //! may make a thread runnable. A thread's `activity` changes from and to running
 //! only with it, and so does its priority.
@@ -19,6 +23,7 @@
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
+use crate::cpu::Cpu;
 use crate::lock::{self, Locked, rank};
 use crate::thread::{self, Tcb, ThreadState, VSPACE_ROOT_SLOT};
 use crate::{arch, cpu, slots, vspace};
@@ -62,6 +67,16 @@ impl Scheduler {
         next
     }
 
+    /// If this is the scheduler of `cpu`, another one than this runs on, and that runs
+    /// something else than it should by the queues `ready`, which are its own: have it
+    /// choose again.
+    fn look_again(&self, ready: &ReadyQueues, cpu: &Cpu) {
+        let is_other = !ptr::eq(cpu, cpu::this());
+        if is_other && ready.highest() != self.current.load(Ordering::Relaxed) {
+            cpu::nudge(cpu);
+        }
+    }
+
     /// Let other threads of the current one's priority run first.
     fn rotate(&self) {
         self.slice_left.store(TIME_SLICE, Ordering::Relaxed);
@@ -89,12 +104,14 @@ fn own() -> &'static Scheduler {
     &cpu::this().scheduler
 }
 
-/// The scheduler that `tcb` belongs to.
+/// The CPU that `tcb` belongs to.
 ///
-/// TODO: that of the thread's own CPU, once there are several
-/// (design/multicore.md in sap-docs, step 6).
-fn of(_tcb: *mut Tcb) -> &'static Scheduler {
-    own()
+/// # Safety
+/// `tcb` must point at a live TCB.
+unsafe fn cpu_of(tcb: *mut Tcb) -> &'static Cpu {
+    // SAFETY: tcb is live (caller's guarantee); one field. It was set when the thread was
+    // made, to a `Cpu`, which are there for good.
+    unsafe { &*(*tcb).cpu.load(Ordering::Relaxed) }
 }
 
 /// Make `tcb` runnable and append it to its ready queue. Nothing happens if it is
@@ -104,8 +121,10 @@ fn of(_tcb: *mut Tcb) -> &'static Scheduler {
 /// `tcb` must point at a live TCB that is in no object's queue. If it was waiting
 /// on an object, that one's lock must be held.
 pub unsafe fn make_runnable(tcb: *mut Tcb) {
-    let mut ready = of(tcb).ready.lock();
-    // SAFETY: tcb is live (caller's guarantee); one field.
+    // SAFETY: tcb is live (caller's guarantee).
+    let cpu = unsafe { cpu_of(tcb) };
+    let mut ready = cpu.scheduler.ready.lock();
+    // SAFETY: tcb is live; one field.
     let activity = unsafe { &(*tcb).activity };
     if activity.state() == ThreadState::Running {
         return;
@@ -114,6 +133,7 @@ pub unsafe fn make_runnable(tcb: *mut Tcb) {
     activity.set(ThreadState::Running, 0);
     // SAFETY: tcb is live; not runnable until now, so in no ready queue.
     unsafe { ready.enqueue(tcb) };
+    cpu.scheduler.look_again(&ready, cpu);
 }
 
 /// Block `tcb` in `state` on the object at `on`: off the CPU and out of the
@@ -126,8 +146,8 @@ pub unsafe fn make_runnable(tcb: *mut Tcb) {
 /// registers live, and the lock of the object at `on` must be held.
 #[must_use]
 pub unsafe fn block(tcb: *mut Tcb, state: ThreadState, on: usize) -> bool {
-    let mut ready = of(tcb).ready.lock();
-    // SAFETY: tcb is live (caller's guarantee); one field.
+    let mut ready = own().ready.lock();
+    // SAFETY: tcb is live (caller's guarantee), and runs here; one field.
     let activity = unsafe { &(*tcb).activity };
     if activity.state() != ThreadState::Running {
         // SAFETY: as above, and in a system call or delivering a fault.
@@ -147,7 +167,9 @@ pub unsafe fn block(tcb: *mut Tcb, state: ThreadState, on: usize) -> bool {
 /// # Safety
 /// `tcb` must point at a live TCB.
 pub unsafe fn make_inactive(tcb: *mut Tcb) -> bool {
-    let scheduler = of(tcb);
+    // SAFETY: tcb is live (caller's guarantee).
+    let cpu = unsafe { cpu_of(tcb) };
+    let scheduler = &cpu.scheduler;
     let mut ready = scheduler.ready.lock();
     // SAFETY: tcb is live (caller's guarantee); one field.
     let activity = unsafe { &(*tcb).activity };
@@ -159,9 +181,11 @@ pub unsafe fn make_inactive(tcb: *mut Tcb) -> bool {
     }
 
     activity.set(ThreadState::Inactive, 0);
-    if scheduler.current.load(Ordering::Relaxed) == tcb {
+    let is_own = ptr::eq(cpu, cpu::this());
+    if is_own && scheduler.current.load(Ordering::Relaxed) == tcb {
         scheduler.current.store(ptr::null_mut(), Ordering::Relaxed);
     }
+    scheduler.look_again(&ready, cpu);
     true
 }
 
@@ -171,8 +195,10 @@ pub unsafe fn make_inactive(tcb: *mut Tcb) -> bool {
 /// # Safety
 /// `tcb` must point at a live TCB.
 pub unsafe fn set_priority(tcb: *mut Tcb, priority: u8) {
-    let mut ready = of(tcb).ready.lock();
-    // SAFETY: tcb is live (caller's guarantee); one field.
+    // SAFETY: tcb is live (caller's guarantee).
+    let cpu = unsafe { cpu_of(tcb) };
+    let mut ready = cpu.scheduler.ready.lock();
+    // SAFETY: tcb is live; one field.
     let running = unsafe { (*tcb).activity.state() } == ThreadState::Running;
     if running {
         // SAFETY: a live runnable thread is in its priority's ready queue.
@@ -184,6 +210,7 @@ pub unsafe fn set_priority(tcb: *mut Tcb, priority: u8) {
     if running {
         // SAFETY: dequeued above, so in no ready queue.
         unsafe { ready.enqueue(tcb) };
+        cpu.scheduler.look_again(&ready, cpu);
     }
 }
 

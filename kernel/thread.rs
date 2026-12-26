@@ -24,6 +24,7 @@ use sap_abi::message::IpcBuffer;
 
 use crate::arch::UserContext;
 use crate::cap::Cap;
+use crate::cpu::{self, Cpu};
 use crate::slots::{self, Slot};
 use crate::{endpoint, notification, sched, vspace};
 
@@ -114,6 +115,8 @@ pub struct Tcb {
     pub slots: [Slot; TCB_SLOTS],
     /// What it does: running, or waiting on what.
     pub(crate) activity: Activity,
+    /// The CPU it runs on, set when it is made: that of the thread that made it.
+    pub(crate) cpu: AtomicPtr<Cpu>,
     /// Changed with the lock of its scheduler.
     pub priority: u8,
     /// Maximum controlled priority: the highest priority this thread may
@@ -151,7 +154,7 @@ const _: () = assert!(core::mem::size_of::<Tcb>() <= 1 << TCB_BITS);
 
 impl Tcb {
     /// Zero `1 << TCB_BITS` bytes at kernel address `at`, which makes an
-    /// inactive TCB with empty slots.
+    /// inactive TCB with empty slots, and have it belong to this CPU.
     ///
     /// # Safety
     /// `at` must be valid for writes of that many bytes and not otherwise in
@@ -161,7 +164,12 @@ impl Tcb {
         // guarantee); all-zero is a valid Tcb (Cap::Null, null links,
         // Inactive, zeroed registers).
         unsafe { core::ptr::write_bytes(at as *mut u8, 0, 1 << TCB_BITS) };
-        at as *mut Tcb
+
+        let tcb = at as *mut Tcb;
+        let cpu = core::ptr::from_ref(cpu::this()).cast_mut();
+        // SAFETY: the TCB just made; one field.
+        unsafe { (*tcb).cpu.store(cpu, Ordering::Relaxed) };
+        tcb
     }
 }
 
