@@ -223,13 +223,15 @@ impl Supervisor {
             let mut composed = composed.expect("supervisor: a composition with a waiter");
             let waiter = composed.waiter.take();
             let waiter = waiter.expect("supervisor: a composition's waiter");
+            // First, so that the waiter finds all of its memory back.
+            composed.forget();
+
             let mut words = [0; RETURN_WORDS + 8];
             let reply = waiter.results::<wait_results::Owned>(&mut words, |results| {
                 end.write(results.init_end());
                 Ok(())
             });
             self.spare_replies.push(reply);
-            composed.forget();
         }
     }
 

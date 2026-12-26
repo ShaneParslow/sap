@@ -230,7 +230,8 @@ impl Supervisor {
     /// `caps` capabilities in the receive window: a question about a client of
     /// its exports or about a capability, a request about a channel or for its
     /// notification, its exit, or a fault. The last two end the instance, or
-    /// restart it if it failed and its component says so, and have no answer.
+    /// restart it if it failed and its component says so; for them, and for what it doesn't
+    /// know, there is no answer.
     pub fn serve_parent(
         &mut self,
         index: usize,

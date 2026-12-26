@@ -275,6 +275,12 @@ fn reply_object(free: usize) -> usize {
 /// answers how many calls this process has answered, `crash` faults. Its
 /// supervisor starts it again with a count of 0.
 fn restartable(peer: Peer) {
+    // A parent answers what it doesn't understand, too, or it would hear nothing more.
+    const UNKNOWN: usize = 0x1ff;
+    let refused = endpoint::call(process_slot::PARENT, UNKNOWN, &[], &[], &mut []);
+    let label = refused.expect("peer: an answer").info.label();
+    assert_ne!(label, 0, "peer: something the parent doesn't know");
+
     let answer = reply_object(peer.free);
     let mut answered = 0;
     loop {

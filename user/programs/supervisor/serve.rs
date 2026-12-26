@@ -97,7 +97,9 @@ impl Serve for Service {
         self.0.borrow_mut().start_paused();
     }
 
-    /// Handle what an instance says to its parent, or its fault.
+    /// Handle what an instance says to its parent, or its fault. Whatever it is, it is
+    /// answered: the sender may be there for a while yet, and as long as it waits for an
+    /// answer, the supervisor can't use the reply object to receive anything else.
     fn message(&mut self, message: &Message<'_>, reply: usize) -> bool {
         if message.badge & !BADGE_INDEX != INSTANCE_BADGE {
             return false;
@@ -110,13 +112,13 @@ impl Serve for Service {
                 "supervisor: ignored a message with label {} from an instance that is gone",
                 message.label
             );
+            Reply::label(REFUSED).send(reply);
             return true;
         }
         let answer =
             supervisor.serve_parent(index, message.label, message.words, message.capabilities);
-        if let Some(answer) = answer {
-            answer.send(reply);
-        }
+        let answer = answer.unwrap_or_else(|| Reply::label(REFUSED));
+        answer.send(reply);
         true
     }
 
@@ -124,6 +126,10 @@ impl Serve for Service {
         self.0.borrow_mut().fresh_reply()
     }
 }
+
+/// The label of a refusal: any but 0, which programs take for one whatever they asked, and
+/// the kernel for the answer to a fault that stops the thread.
+const REFUSED: usize = 1;
 
 /// A plain message that answers an instance.
 pub struct Reply {
