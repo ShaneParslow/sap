@@ -99,7 +99,7 @@ pub unsafe fn handle(tcb: *mut Tcb) {
     let argument = caller.arg(simple::ARGUMENT);
 
     match number {
-        DEBUG_PUTCHAR => crate::arch::console_write(&[argument as u8]),
+        DEBUG_PUTCHAR => crate::console::print_byte(argument as u8),
 
         DEBUG_HALT if argument == halt::RESTART => {
             crate::info!("restarted by user");

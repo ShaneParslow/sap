@@ -8,6 +8,7 @@ use core::arch::asm;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use fdt::Fdt;
+use sap_sync::Lock;
 
 use crate::boot::Region;
 
@@ -20,6 +21,8 @@ const IS_EMPTY: u32 = 1 << 12;
 
 /// The registers' kernel address; 0 if the machine has no such buffer.
 static ADDRESS: AtomicUsize = AtomicUsize::new(0);
+/// Has one CPU empty it at a time. Nothing else is locked meanwhile.
+static EMPTYING: Lock = Lock::new();
 
 /// Find it in the device tree. Returns its registers, for the caller to have mapped for the
 /// kernel.
@@ -39,8 +42,6 @@ pub fn find(tree: &Fdt<'static>) -> Option<Region> {
 
 /// Wait until everything this CPU has written is where devices read it, once the registers
 /// are mapped.
-///
-/// TODO: one CPU at a time, once there are several.
 pub fn drain_writes() {
     // SAFETY: only waits for the CPU's own writes.
     unsafe { asm!("dsb sy", options(nostack)) };
@@ -49,6 +50,8 @@ pub fn drain_writes() {
     if address == 0 {
         return;
     }
+
+    EMPTYING.lock(|| {});
     let empty = (address + EMPTY) as *mut u32;
     let status = (address + STATUS) as *const u32;
     // SAFETY: the registers are mapped by `paging::init`, for the kernel alone.
@@ -57,4 +60,5 @@ pub fn drain_writes() {
         empty.write_volatile(1);
         while status.read_volatile() & IS_EMPTY == 0 {}
     }
+    EMPTYING.unlock();
 }

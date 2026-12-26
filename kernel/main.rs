@@ -13,7 +13,6 @@ mod cspace;
 mod devicetree;
 mod endpoint;
 mod fault;
-mod global;
 mod interrupt;
 mod invocation;
 mod lock;
@@ -81,6 +80,7 @@ fn boot_checks() {
 /// `-C force-frame-pointers=yes`). Panics abort; there is no unwinding.
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    lock::give_up();
     error!("panic: {info}");
     power::turn_off(true)
 }

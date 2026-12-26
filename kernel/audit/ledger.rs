@@ -13,6 +13,7 @@
 //! The table lives in memory taken from the boot allocator, so it has a
 //! fixed capacity; filling it panics.
 
+use core::cell::UnsafeCell;
 use core::fmt;
 use core::ops::Range;
 use core::ptr;
@@ -21,7 +22,6 @@ use sap_abi::object;
 
 use crate::cap::Cap;
 use crate::endpoint::{ENDPOINT_BITS, REPLY_BITS};
-use crate::global::Global;
 use crate::mm::{BootAllocator, PAGE_SIZE};
 use crate::notification::NOTIFICATION_BITS;
 use crate::slots::{SLOT_BITS, Slot};
@@ -155,10 +155,16 @@ pub struct Ledger {
     len: usize,
 }
 
-static LEDGER: Global<Ledger> = Global::new(Ledger {
+/// The one there is.
+struct Kept(UnsafeCell<Ledger>);
+
+// SAFETY: used by one CPU at a time, as `get` demands.
+unsafe impl Sync for Kept {}
+
+static LEDGER: Kept = Kept(UnsafeCell::new(Ledger {
     entries: ptr::null_mut(),
     len: 0,
-});
+}));
 
 /// Take the ledger's memory from the boot allocator. Call once, before the
 /// root task starts.
@@ -173,13 +179,13 @@ pub fn init(alloc: &mut BootAllocator) {
 /// The ledger.
 ///
 /// # Safety
-/// No other reference from `get` may be live while the returned one is
-/// used. The hooks below each hold theirs only for their call; the audit
-/// holds one for its whole run, during which no hook runs (the audit only
-/// reads kernel objects).
+/// The CPU must have the lock on capabilities (`slots::Writer`), and no other
+/// reference from `get` may be live while the returned one is used. The hooks
+/// below each hold theirs only for their call; the audit holds one for its
+/// whole run, during which no hook runs (the audit only reads kernel objects).
 pub unsafe fn get() -> &'static mut Ledger {
     // SAFETY: one reference at a time (caller's guarantee).
-    unsafe { LEDGER.get() }
+    unsafe { &mut *LEDGER.0.get() }
 }
 
 impl Ledger {

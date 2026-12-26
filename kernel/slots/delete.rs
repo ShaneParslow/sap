@@ -604,7 +604,7 @@ unsafe fn finalise(cap: Cap, last: bool) {
 
         Cap::Timer { ptr } if last => {
             // SAFETY: a live timer (caller's guarantee).
-            unsafe { timer::disarm(ptr as *mut _) };
+            unsafe { timer::finalise(ptr as *mut _) };
         }
 
         Cap::InterruptHandler { line } if last => interrupt::release(line),

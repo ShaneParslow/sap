@@ -10,6 +10,11 @@
 
 use core::fmt::{self, Write};
 
+use crate::lock::{Lock, rank};
+
+/// Has one CPU print at a time, a whole message at once.
+static PRINTING: Lock<{ rank::CONSOLE }> = Lock::new();
+
 struct Console;
 
 impl Write for Console {
@@ -20,8 +25,14 @@ impl Write for Console {
 }
 
 pub fn _print(args: fmt::Arguments) {
-    // Single hart, no interrupts yet: no locking needed.
+    let _held = PRINTING.hold();
     let _ = Console.write_fmt(args);
+}
+
+/// Print one byte, as a program's debug output (`DEBUG_PUTCHAR`).
+pub fn print_byte(byte: u8) {
+    let _held = PRINTING.hold();
+    crate::arch::console_write(&[byte]);
 }
 
 #[macro_export]

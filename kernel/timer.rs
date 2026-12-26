@@ -24,6 +24,9 @@
 //! So arming and disarming take at most `KEY_BITS` steps, however many timers
 //! other programs have armed.
 //!
+//! That tree, and what is in the timers but their slots, has one lock (`ARMED`),
+//! which comes after that on capabilities, and before a notification's.
+//!
 //! `crate::clock` shares the machine's one hardware timer between the
 //! scheduler's ticks and these: it is told of deadlines earlier
 //! than what it is set to (`expect`), and calls `fire_due` when one may have
@@ -35,7 +38,7 @@ use sap_abi::{error, rights};
 
 use crate::cap::Cap;
 use crate::clock;
-use crate::global::Global;
+use crate::lock::{Locked, rank};
 use crate::notification;
 use crate::slots::{self, Slot};
 
@@ -56,6 +59,8 @@ pub struct Timer {
     /// When it is due, in units of the machine's time, while it is armed.
     deadline: u64,
     armed: bool,
+    /// Whether it was deleted. Another CPU may have found it just before.
+    is_dead: bool,
     /// Its place in the tree while it is armed; null otherwise.
     parent: *mut Timer,
     children: [*mut Timer; 2],
@@ -63,14 +68,19 @@ pub struct Timer {
 
 const _: () = assert!(size_of::<Timer>() <= 1 << TIMER_BITS);
 
-/// The root of the tree of armed timers: the one due first, or null.
-static FIRST: Global<*mut Timer> = Global::new(ptr::null_mut());
+/// The tree of armed timers, with its lock.
+static ARMED: Locked<Tree, { rank::TIMERS }> = Locked::new(Tree {
+    first: ptr::null_mut(),
+});
 
-/// The armed timer due first, or null.
-fn first() -> *mut Timer {
-    // SAFETY: one pointer read; the reference ends here.
-    unsafe { *FIRST.get() }
+/// The tree of armed timers: its root, the one due first, or null.
+struct Tree {
+    first: *mut Timer,
 }
+
+// SAFETY: timers belong to no CPU's memory; what is done with those in the tree is done
+// with its lock.
+unsafe impl Send for Tree {}
 
 /// The kernel's slot for the notification `timer` signals.
 ///
@@ -97,19 +107,24 @@ pub unsafe fn set_notification(timer: *mut Timer, source: *mut Slot, cap: Cap) {
 
 /// Arm `timer` with `deadline`, instead of the one it had if it was armed. If
 /// that has passed, it signals at once. Fails, with an error code, if it has
-/// no notification to signal.
+/// no notification to signal, or was deleted.
 ///
 /// # Safety
 /// `timer` must be a live timer.
 pub unsafe fn arm(timer: *mut Timer, deadline: u64) -> Result<(), usize> {
-    // SAFETY: `timer` is live (caller's guarantee); one field, read by value.
+    let mut tree = ARMED.lock();
+    // SAFETY: `timer` is live (caller's guarantee), and the lock is held; one field.
+    if unsafe { (*timer).is_dead } {
+        return Err(error::INVALID_CAPABILITY);
+    }
+    // SAFETY: as above; its slot's capability, copied out.
     let cap = unsafe { slots::cap_in(&raw const (*timer).notification) };
     if !matches!(cap, Cap::Notification { .. }) {
         return Err(error::INVALID_CAPABILITY);
     }
 
     // SAFETY: `timer` is live.
-    unsafe { disarm(timer) };
+    unsafe { tree.disarm(timer) };
     if deadline <= clock::now() {
         // SAFETY: as above.
         unsafe { signal(timer) };
@@ -119,8 +134,9 @@ pub unsafe fn arm(timer: *mut Timer, deadline: u64) -> Result<(), usize> {
     // SAFETY: as above, and no longer armed.
     unsafe {
         (*timer).deadline = deadline;
-        insert(timer);
+        tree.insert(timer);
     }
+    drop(tree);
     clock::expect(deadline);
     Ok(())
 }
@@ -130,10 +146,20 @@ pub unsafe fn arm(timer: *mut Timer, deadline: u64) -> Result<(), usize> {
 /// # Safety
 /// `timer` must be a live timer.
 pub unsafe fn disarm(timer: *mut Timer) {
-    // SAFETY: `timer` is live (caller's guarantee); one field.
-    if unsafe { (*timer).armed } {
-        // SAFETY: as above, and it is armed.
-        unsafe { remove(timer) };
+    // SAFETY: `timer` is live (caller's guarantee).
+    unsafe { ARMED.lock().disarm(timer) };
+}
+
+/// Disarm `timer` for good: its last capability is gone.
+///
+/// # Safety
+/// `timer` must be a live timer.
+pub unsafe fn finalise(timer: *mut Timer) {
+    let mut tree = ARMED.lock();
+    // SAFETY: `timer` is live (caller's guarantee), and the lock is held.
+    unsafe {
+        tree.disarm(timer);
+        (*timer).is_dead = true;
     }
 }
 
@@ -141,20 +167,21 @@ pub unsafe fn disarm(timer: *mut Timer) {
 /// `FIRED_AT_ONCE` of them, the earliest first. Returns the deadline of the
 /// first one still armed, which has passed if there were more.
 pub fn fire_due(now: u64) -> Option<u64> {
+    let mut tree = ARMED.lock();
     for _ in 0..FIRED_AT_ONCE {
-        let timer = first();
+        let timer = tree.first;
         // SAFETY: an armed timer is live: deleting it disarms it.
         if timer.is_null() || unsafe { (*timer).deadline } > now {
             break;
         }
         // SAFETY: as above.
         unsafe {
-            remove(timer);
+            tree.remove(timer);
             signal(timer);
         }
     }
 
-    let next = first();
+    let next = tree.first;
     // SAFETY: as above; one field.
     (!next.is_null()).then(|| unsafe { (*next).deadline })
 }
@@ -189,113 +216,127 @@ fn side(key: u128, depth: usize) -> usize {
     (key >> (KEY_BITS - 1 - depth)) as usize & 1
 }
 
-/// Put `timer`, or none if it is null, in the tree below `parent` on side
-/// `side`; at the root if `parent` is null.
-///
-/// # Safety
-/// Both must be null or live timers.
-unsafe fn put(parent: *mut Timer, side: usize, timer: *mut Timer) {
-    if parent.is_null() {
-        // SAFETY: one pointer written; the reference ends here.
-        unsafe { *FIRST.get() = timer };
-    } else {
-        // SAFETY: `parent` is live (caller's guarantee); one field.
-        unsafe { (*parent).children[side] = timer };
+impl Tree {
+    /// Disarm `timer`, if it is armed.
+    ///
+    /// # Safety
+    /// `timer` must be a live timer.
+    unsafe fn disarm(&mut self, timer: *mut Timer) {
+        // SAFETY: `timer` is live (caller's guarantee), and who has this has the lock;
+        // one field.
+        if unsafe { (*timer).armed } {
+            // SAFETY: as above, and it is armed.
+            unsafe { self.remove(timer) };
+        }
     }
-    if !timer.is_null() {
+
+    /// Put `timer`, or none if it is null, in the tree below `parent` on side
+    /// `side`; at the root if `parent` is null.
+    ///
+    /// # Safety
+    /// Both must be null or live timers.
+    unsafe fn put(&mut self, parent: *mut Timer, side: usize, timer: *mut Timer) {
+        if parent.is_null() {
+            self.first = timer;
+        } else {
+            // SAFETY: `parent` is live (caller's guarantee); one field.
+            unsafe { (*parent).children[side] = timer };
+        }
+        if !timer.is_null() {
+            // SAFETY: `timer` is live (caller's guarantee); one field.
+            unsafe { (*timer).parent = parent };
+        }
+    }
+
+    /// Add `timer`, with its deadline set, to the tree: going down from the root,
+    /// it takes the place of the first timer due after it, and that one goes on
+    /// down instead, until there is an empty place.
+    ///
+    /// # Safety
+    /// `timer` must be a live timer that isn't armed.
+    unsafe fn insert(&mut self, timer: *mut Timer) {
         // SAFETY: `timer` is live (caller's guarantee); one field.
-        unsafe { (*timer).parent = parent };
-    }
-}
+        unsafe { (*timer).armed = true };
 
-/// Add `timer`, with its deadline set, to the tree: going down from the root,
-/// it takes the place of the first timer due after it, and that one goes on
-/// down instead, until there is an empty place.
-///
-/// # Safety
-/// `timer` must be a live timer that isn't armed.
-unsafe fn insert(timer: *mut Timer) {
-    // SAFETY: `timer` is live (caller's guarantee); one field.
-    unsafe { (*timer).armed = true };
-
-    let mut going_down = timer;
-    let mut parent = ptr::null_mut();
-    let mut at = first();
-    let mut from_side = 0;
-    let mut depth = 0;
-    while !at.is_null() {
-        // SAFETY: `at` is in the tree, and armed timers are live; so is
-        // `going_down`, which is `timer` or was in the tree.
-        if unsafe { key(going_down) < key(at) } {
-            // SAFETY: as above: `going_down`, on no place, takes `at`'s, with
-            // its children, each live or null.
-            unsafe {
-                let children = (*at).children;
-                put(parent, from_side, going_down);
-                put(going_down, 0, children[0]);
-                put(going_down, 1, children[1]);
-                (*at).children = [ptr::null_mut(); 2];
+        let mut going_down = timer;
+        let mut parent = ptr::null_mut();
+        let mut at = self.first;
+        let mut from_side = 0;
+        let mut depth = 0;
+        while !at.is_null() {
+            // SAFETY: `at` is in the tree, and armed timers are live; so is
+            // `going_down`, which is `timer` or was in the tree.
+            if unsafe { key(going_down) < key(at) } {
+                // SAFETY: as above: `going_down`, on no place, takes `at`'s, with
+                // its children, each live or null.
+                unsafe {
+                    let children = (*at).children;
+                    self.put(parent, from_side, going_down);
+                    self.put(going_down, 0, children[0]);
+                    self.put(going_down, 1, children[1]);
+                    (*at).children = [ptr::null_mut(); 2];
+                }
+                core::mem::swap(&mut going_down, &mut at);
             }
-            core::mem::swap(&mut going_down, &mut at);
-        }
 
+            // SAFETY: as above.
+            from_side = side(unsafe { key(going_down) }, depth);
+            parent = at;
+            // SAFETY: as above; one field.
+            at = unsafe { (*parent).children[from_side] };
+            depth += 1;
+        }
+        // SAFETY: an empty place; `parent` is null or in the tree, `going_down`
+        // is live.
+        unsafe { self.put(parent, from_side, going_down) };
+    }
+
+    /// Take `timer` out of the tree: the earlier of its children takes its place,
+    /// the earlier of that one's children takes that one's, and so on down. An
+    /// only child does too, by itself: were it to bring those below it, they would
+    /// all be a step higher than the bits they are placed by.
+    ///
+    /// # Safety
+    /// `timer` must be a live timer that is armed.
+    unsafe fn remove(&mut self, timer: *mut Timer) {
+        // SAFETY: `timer` is live (caller's guarantee); its links.
+        let mut parent = unsafe { (*timer).parent };
         // SAFETY: as above.
-        from_side = side(unsafe { key(going_down) }, depth);
-        parent = at;
-        // SAFETY: as above; one field.
-        at = unsafe { (*parent).children[from_side] };
-        depth += 1;
-    }
-    // SAFETY: an empty place; `parent` is null or in the tree, `going_down`
-    // is live.
-    unsafe { put(parent, from_side, going_down) };
-}
+        let mut orphans = unsafe { (*timer).children };
+        // SAFETY: an armed timer's parent is null or armed, and so live.
+        let is_second = !parent.is_null() && unsafe { (*parent).children[1] } == timer;
+        let mut from_side = is_second as usize;
 
-/// Take `timer` out of the tree: the earlier of its children takes its place,
-/// the earlier of that one's children takes that one's, and so on down. An
-/// only child does too, by itself: were it to bring those below it, they would
-/// all be a step higher than the bits they are placed by.
-///
-/// # Safety
-/// `timer` must be a live timer that is armed.
-unsafe fn remove(timer: *mut Timer) {
-    // SAFETY: `timer` is live (caller's guarantee); its links.
-    let mut parent = unsafe { (*timer).parent };
-    // SAFETY: as above.
-    let mut orphans = unsafe { (*timer).children };
-    // SAFETY: an armed timer's parent is null or armed, and so live.
-    let is_second = !parent.is_null() && unsafe { (*parent).children[1] } == timer;
-    let mut from_side = is_second as usize;
+        loop {
+            let [a, b] = orphans;
+            // SAFETY: those that aren't null are armed, and so live.
+            let is_b = !b.is_null() && (a.is_null() || unsafe { key(b) < key(a) });
+            let earlier_side = is_b as usize;
+            let earlier = orphans[earlier_side];
+            let other = orphans[1 - earlier_side];
+            if earlier.is_null() {
+                // SAFETY: `parent` is null or armed, and so live.
+                unsafe { self.put(parent, from_side, ptr::null_mut()) };
+                break;
+            }
 
-    loop {
-        let [a, b] = orphans;
-        // SAFETY: those that aren't null are armed, and so live.
-        let is_b = !b.is_null() && (a.is_null() || unsafe { key(b) < key(a) });
-        let earlier_side = is_b as usize;
-        let earlier = orphans[earlier_side];
-        let other = orphans[1 - earlier_side];
-        if earlier.is_null() {
-            // SAFETY: `parent` is null or armed, and so live.
-            unsafe { put(parent, from_side, ptr::null_mut()) };
-            break;
+            // SAFETY: as above; `other` may be null. The earlier one keeps its
+            // side for its own children, which are left to place.
+            unsafe {
+                orphans = (*earlier).children;
+                self.put(parent, from_side, earlier);
+                self.put(earlier, 1 - earlier_side, other);
+            }
+            parent = earlier;
+            from_side = earlier_side;
         }
 
-        // SAFETY: as above; `other` may be null. The earlier one keeps its
-        // side for its own children, which are left to place.
+        // SAFETY: `timer` is live; nothing in the tree points at it any more.
         unsafe {
-            orphans = (*earlier).children;
-            put(parent, from_side, earlier);
-            put(earlier, 1 - earlier_side, other);
+            (*timer).armed = false;
+            (*timer).parent = ptr::null_mut();
+            (*timer).children = [ptr::null_mut(); 2];
         }
-        parent = earlier;
-        from_side = earlier_side;
-    }
-
-    // SAFETY: `timer` is live; nothing in the tree points at it any more.
-    unsafe {
-        (*timer).armed = false;
-        (*timer).parent = ptr::null_mut();
-        (*timer).children = [ptr::null_mut(); 2];
     }
 }
 
@@ -307,7 +348,7 @@ pub mod audit {
 
     use sap_abi::object;
 
-    use super::{KEY_BITS, Timer, first, key, side};
+    use super::{ARMED, KEY_BITS, Timer, key, side};
     use crate::audit::ledger::{Identity, Ledger};
 
     /// Where a timer's slot is in it.
@@ -322,7 +363,7 @@ pub mod audit {
 
     /// Check that the root of the tree is an armed timer, or none.
     pub fn root(ledger: &Ledger) {
-        let root = first();
+        let root = ARMED.lock().first;
         assert!(
             root.is_null() || is_armed(root, ledger),
             "audit: the first timer, {root:p}, isn't live and armed"
@@ -343,7 +384,7 @@ pub mod audit {
             let linked = !parent.is_null() || children.iter().any(|child| !child.is_null());
             assert!(!linked, "audit: {timer:p} isn't armed but has links");
             assert!(
-                first() != timer,
+                ARMED.lock().first != timer,
                 "audit: {timer:p} isn't armed but is the first"
             );
             return;
@@ -370,7 +411,7 @@ pub mod audit {
             assert!(depth <= KEY_BITS, "audit: {timer:p} is too deep");
         }
         assert!(
-            at == first(),
+            at == ARMED.lock().first,
             "audit: {timer:p} isn't below the first timer"
         );
 

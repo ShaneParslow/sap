@@ -18,13 +18,14 @@ pub use caps::{
     unmapped_frame,
 };
 
+use core::sync::atomic::{AtomicUsize, Ordering};
+
 use sap_abi::args::{asid_pool_assign, frame_get_address, frame_map, page_table_map};
 use sap_abi::{attr, error, label, rights};
 
 use crate::arch::paging::{activate as activate_root, flush_asid, flush_page};
 use crate::arch::{self, USER_END, phys_to_virt};
 use crate::cap::Cap;
-use crate::global::Global;
 use crate::invocation::{Message, Result};
 use crate::mm::{PAGE_SIZE, Perms};
 use crate::paging::{self, MapError};
@@ -36,20 +37,19 @@ use crate::slots::{self, Slot};
 /// ASIDs from untyped memory, so the count isn't fixed; do the same.
 pub const MAX_ASIDS: usize = 4096;
 
-/// Root table physical address per ASID; 0 = free.
-static ASIDS: Global<[usize; MAX_ASIDS]> = Global::new([0; MAX_ASIDS]);
+/// Root table physical address per ASID; 0 = free. Changed only with the lock on
+/// capabilities (`slots::Writer`).
+static ASIDS: [AtomicUsize; MAX_ASIDS] = [const { AtomicUsize::new(0) }; MAX_ASIDS];
 
 /// The ASID table's entry for `asid` (0 = free), if `asid` is in range.
 fn table_entry(asid: usize) -> Option<usize> {
-    // SAFETY: the reference lives for this one read, and nothing else uses
-    // the table meanwhile (global.rs: one hart, no re-entry).
-    unsafe { ASIDS.get().get(asid).copied() }
+    let entry = ASIDS.get(asid)?;
+    Some(entry.load(Ordering::Relaxed))
 }
 
 /// Set the ASID table's entry for `asid`, which must be in range.
 fn set_table_entry(asid: usize, root: usize) {
-    // SAFETY: as in `table_entry`, for this one write.
-    unsafe { ASIDS.get()[asid] = root };
+    ASIDS[asid].store(root, Ordering::Relaxed);
 }
 
 /// Record that `asid` names the address space rooted at `root`.

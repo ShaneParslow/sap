@@ -63,6 +63,9 @@ static SINCE_LAST: AtomicUsize = AtomicUsize::new(0);
 
 /// Check every object, every `INTERVAL` calls. Called before every return
 /// to user mode.
+///
+/// TODO: stop the other CPUs meanwhile, which change more than capabilities
+/// (design/multicore.md in sap-docs, step 6).
 pub fn run() {
     let since_last = SINCE_LAST.load(Ordering::Relaxed) + 1;
     if since_last < INTERVAL {
@@ -71,6 +74,7 @@ pub fn run() {
     }
     SINCE_LAST.store(0, Ordering::Relaxed);
 
+    let _writer = slots::Writer::begin();
     // SAFETY: no hook runs during the audit, so this is the only reference
     // to the ledger until `run` returns.
     let ledger = unsafe { ledger::get() };

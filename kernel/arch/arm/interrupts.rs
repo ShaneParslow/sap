@@ -20,7 +20,9 @@
 //! Some boards have controllers of the maker's own between their devices and this one
 //! (`sigmastar`).
 //!
-//! TODO: the other CPUs' interfaces (SMP).
+//! Lines of devices interrupt the CPU that booted, and any CPU may turn them on again.
+//!
+//! TODO: the other CPUs' interfaces (design/multicore.md in sap-docs, step 8).
 
 pub mod sigmastar;
 

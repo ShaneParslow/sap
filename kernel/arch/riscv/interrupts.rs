@@ -3,13 +3,15 @@
 //! hart, and which one did. `crate::interrupt` decides what happens then.
 //!
 //! The controller has a set of registers per *context*, a hart in one
-//! privilege mode; the kernel uses that of the boot hart in supervisor mode.
+//! privilege mode; the kernel uses that of the boot hart in supervisor mode. Other
+//! harts use it too, to say that they are done with a line.
 //! Taking an interrupt is *claiming* its line, which then can't interrupt
 //! again until it is *completed*.
 //!
 //! TODO: the AIA (advanced interrupt architecture), which replaces the PLIC
 //! on newer machines, once one is a target.
-//! TODO: a context for each hart (SMP).
+//! TODO: a context for each hart, to have devices interrupt others too
+//! (`crate::interrupt`).
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
