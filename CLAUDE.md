@@ -5,6 +5,7 @@ sap ("sap is for sapabilities") is a capability-based operating system built aro
 ## Layout
 
 - `kernel/` — kernel source, for 64-bit RISC-V (`kernel/arch/riscv/`) and 32-bit Arm (`kernel/arch/arm/`: `cargo run --target armv7a-none-eabi`).
+- `kernel/sync/` — locks and what else the kernel needs for several CPUs, without hardware in it: tested on the host by `loom` in all orders in which CPUs can see each other's writes (`RUSTFLAGS="--cfg loom" cargo test --release -p sap-sync --target x86_64-unknown-linux-gnu`).
 - `abi/` — the kernel's binary interface, shared by the kernel and user code.
 - `user/` — userspace: runtime libraries in `user/lib/`, programs in `user/programs/`.
 - `user/programs/root-task/` — the first program, and the only one that knows what the kernel hands over at boot; starts the memory manager, the supervisor and the loader. `user/programs/supervisor/` runs everything else: names, accounts, capabilities, restarts. `user/programs/loader/` builds and starts the processes for it (`interfaces/system/loader.capnp`).
