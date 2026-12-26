@@ -21,7 +21,7 @@ use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
 use crate::lock::{self, Locked, rank};
 use crate::thread::{self, Tcb, ThreadState, VSPACE_ROOT_SLOT};
-use crate::{arch, cpu, vspace};
+use crate::{arch, cpu, slots, vspace};
 
 const PRIORITIES: usize = 256;
 
@@ -222,7 +222,7 @@ pub fn run() -> ! {
         }
 
         // SAFETY: the current thread is live; one field.
-        let vspace = unsafe { (*next).slots[VSPACE_ROOT_SLOT].cap };
+        let vspace = unsafe { slots::cap_in(&raw const (*next).slots[VSPACE_ROOT_SLOT]) };
         if vspace::activate(vspace) {
             // SAFETY: next is live, and this is the only reference to its
             // registers: the trap entry holds the current thread's by raw

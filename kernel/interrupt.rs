@@ -110,7 +110,7 @@ pub fn on_interrupt() {
 
     let line = existing(number);
     // SAFETY: a live line; its slot's capability, copied out.
-    let cap = unsafe { (*line).notification.cap };
+    let cap = unsafe { slots::cap_in(&raw const (*line).notification) };
     let Cap::Notification { ptr, badge, .. } = cap else {
         // Its notification is gone, so nobody would acknowledge it.
         controller::complete(number);
@@ -168,14 +168,15 @@ pub unsafe fn set_notification(number: usize, source: *mut Slot, cap: Cap) {
 /// it is.
 pub fn acknowledge(number: usize) {
     let line = existing(number);
-    // SAFETY: a live line; two fields, read by value.
-    let (cap, in_service) = unsafe { ((*line).notification.cap, (*line).in_service) };
+    // SAFETY: a live line; its slot's capability, copied out.
+    let cap = unsafe { slots::cap_in(&raw const (*line).notification) };
     if cap.is_null() {
         return;
     }
 
     controller::enable(number);
-    if in_service {
+    // SAFETY: as above; one field.
+    if unsafe { (*line).in_service } {
         // SAFETY: as above, for one write.
         unsafe { (*line).in_service = false };
         controller::complete(number);
@@ -205,7 +206,7 @@ pub mod audit {
 
     use core::ops::Range;
 
-    use super::{LINES, Line, Slot, controller, line, notification_slot};
+    use super::{LINES, Line, Slot, controller, line, notification_slot, slots};
 
     /// The numbers of the lines that devices can have.
     pub fn numbers() -> Range<usize> {
@@ -230,9 +231,10 @@ pub mod audit {
     /// without a handler has no notification and isn't in service.
     pub fn checked_slot(number: usize) -> *mut Slot {
         let at = line(number).expect("audit: a line that exists");
-        // SAFETY: a live line; three fields, read by value.
-        let (cap, has_handler, in_service) =
-            unsafe { ((*at).notification.cap, (*at).has_handler, (*at).in_service) };
+        // SAFETY: a live line; its slot's capability, copied out.
+        let cap = unsafe { slots::cap_in(&raw const (*at).notification) };
+        // SAFETY: as above; two fields, read by value.
+        let (has_handler, in_service) = unsafe { ((*at).has_handler, (*at).in_service) };
         assert!(
             has_handler || cap.is_null() && !in_service,
             "audit: interrupt line {number} is in use without a handler"

@@ -4,7 +4,7 @@
 
 use sap_abi::error;
 
-use super::Slot;
+use super::{Slot, set_cap, write};
 use crate::cap::Cap;
 use crate::vspace::{PtMapping, VspaceCap};
 
@@ -27,7 +27,7 @@ pub unsafe fn insert_original(cap: Cap, parent: Option<*mut Slot>, dest: *mut Sl
     };
     // SAFETY: `dest` is live and empty, so on no list: nothing else refers
     // to it.
-    unsafe { dest.write(original) };
+    unsafe { write(dest, original) };
 
     if let Some(parent) = parent {
         // SAFETY: both live (caller's guarantee); `dest` is on no list.
@@ -65,7 +65,7 @@ pub unsafe fn insert_derived(cap: Cap, src: *mut Slot, dest: *mut Slot) {
             *waterline = 1 << *size_bits;
         }
         // SAFETY: as above.
-        unsafe { (*src).cap = source };
+        unsafe { set_cap(src, source) };
     }
 
     let revocable = cap.is_revocable_copy(&source);
@@ -77,7 +77,7 @@ pub unsafe fn insert_derived(cap: Cap, src: *mut Slot, dest: *mut Slot) {
     };
     // SAFETY: `dest` is live and empty, so on no list: nothing else refers
     // to it.
-    unsafe { dest.write(copy) };
+    unsafe { write(dest, copy) };
     // SAFETY: both live; `dest` is on no list.
     unsafe { link_after(src, dest) };
 }
@@ -97,12 +97,12 @@ pub unsafe fn move_cap(src: *mut Slot, dest: *mut Slot) {
     let moving = unsafe { src.read() };
     // SAFETY: `dest` is live and empty, so on no list, and isn't `src`
     // (checked above): nothing else refers to it.
-    unsafe { dest.write(moving) };
+    unsafe { write(dest, moving) };
     // SAFETY: `dest` is live and now holds `src`'s links, whose slots are
     // live (linked slots are live).
     unsafe { relink(dest) };
     // SAFETY: `src` is live; nothing on the list points at it any more.
-    unsafe { src.write(Slot::EMPTY) };
+    unsafe { write(src, Slot::EMPTY) };
 }
 
 /// Exchange the capabilities in `a` and `b`, each keeping its place in the
@@ -136,6 +136,7 @@ pub(super) unsafe fn swap(a: *mut Slot, b: *mut Slot) {
         next: other(was_b.next),
         revocable: was_b.revocable,
         first_badged: was_b.first_badged,
+        ..Slot::EMPTY
     };
     let new_b = Slot {
         cap: was_a.cap,
@@ -143,14 +144,15 @@ pub(super) unsafe fn swap(a: *mut Slot, b: *mut Slot) {
         next: other(was_a.next),
         revocable: was_a.revocable,
         first_badged: was_a.first_badged,
+        ..Slot::EMPTY
     };
 
     // SAFETY: both are live and distinct (checked above); their new
     // neighbours are each other or the old ones, which are live (linked
     // slots are live).
     unsafe {
-        a.write(new_a);
-        b.write(new_b);
+        write(a, new_a);
+        write(b, new_b);
         relink(a);
         relink(b);
     }
@@ -214,7 +216,7 @@ pub(super) unsafe fn empty(slot: *mut Slot) {
     }
 
     // SAFETY: `slot` is live, and no slot on the list points at it now.
-    unsafe { slot.write(Slot::EMPTY) };
+    unsafe { write(slot, Slot::EMPTY) };
 }
 
 /// Whether the capability in `b` is a child of the one in `a` (seL4's

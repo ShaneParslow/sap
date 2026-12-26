@@ -103,7 +103,7 @@ pub unsafe fn set_notification(timer: *mut Timer, source: *mut Slot, cap: Cap) {
 /// `timer` must be a live timer.
 pub unsafe fn arm(timer: *mut Timer, deadline: u64) -> Result<(), usize> {
     // SAFETY: `timer` is live (caller's guarantee); one field, read by value.
-    let cap = unsafe { (*timer).notification.cap };
+    let cap = unsafe { slots::cap_in(&raw const (*timer).notification) };
     if !matches!(cap, Cap::Notification { .. }) {
         return Err(error::INVALID_CAPABILITY);
     }
@@ -166,7 +166,7 @@ pub fn fire_due(now: u64) -> Option<u64> {
 unsafe fn signal(timer: *mut Timer) {
     // SAFETY: `timer` is live (caller's guarantee); its slot's capability,
     // copied out.
-    let cap = unsafe { (*timer).notification.cap };
+    let cap = unsafe { slots::cap_in(&raw const (*timer).notification) };
     if let Cap::Notification { ptr, badge, .. } = cap {
         // SAFETY: a notification capability names a live notification.
         unsafe { notification::signal(ptr as *mut _, badge) };

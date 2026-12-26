@@ -17,7 +17,7 @@
 //! are copied, moved and deleted, is `crate::slots`.
 
 use crate::cap::Cap;
-use crate::slots::{SLOT_BITS, Slot};
+use crate::slots::{self, SLOT_BITS, Slot};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LookupError {
@@ -109,7 +109,7 @@ fn resolve(root: Cap, cptr: usize, depth: usize) -> Result<(Place, usize), Looku
         }
         // SAFETY: the slot is in the table of the CNode `node` names, and
         // containers are live.
-        let next = unsafe { (*slot_at(ptr, index)).cap };
+        let next = unsafe { slots::cap_in(slot_at(ptr, index)) };
         if !next.is_space() {
             return Ok((place, left));
         }
@@ -169,7 +169,7 @@ pub fn lookup_cap(root: Cap, cptr: usize) -> Result<(*mut Slot, Cap), LookupErro
     let slot = cnode_slot(place.cnode, place.index).ok_or(LookupError::InvalidRoot)?;
     // SAFETY: `resolve` returns a slot in a CNode a capability names, and
     // containers are live.
-    let cap = unsafe { (*slot).cap };
+    let cap = unsafe { slots::cap_in(slot) };
     if cap.is_null() {
         Err(LookupError::MissingCapability)
     } else {

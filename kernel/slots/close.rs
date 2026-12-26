@@ -1,8 +1,8 @@
 //! Closing: deleting the last capability to an endpoint or notification
 //! while threads still wait on it, waking one waiter per step.
 
-use super::Slot;
 use super::delete::remove;
+use super::{Slot, set_cap};
 use crate::cap::Cap;
 use crate::preempt::{self, Preempted};
 use crate::{endpoint, notification};
@@ -65,7 +65,7 @@ pub(super) unsafe fn close_step(slot: *mut Slot) -> bool {
 
     if still_waiting {
         // SAFETY: `slot` is live; its place on the list stays.
-        unsafe { (*slot).cap = Cap::Closing { notification, ptr } };
+        unsafe { set_cap(slot, Cap::Closing { notification, ptr }) };
         return false;
     }
     // SAFETY: `slot` is live and holds the object's last capability.

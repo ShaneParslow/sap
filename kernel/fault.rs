@@ -14,8 +14,8 @@ use sap_abi::{fault, rights};
 
 use crate::cap::Cap;
 use crate::endpoint::{self, Endpoint, Rights};
-use crate::sched;
 use crate::thread::{FAULT_SLOT, Tcb, ThreadState};
+use crate::{sched, slots};
 
 /// A fault waiting to be delivered or answered. `kind` 0 means none.
 #[derive(Clone, Copy, Default)]
@@ -63,7 +63,7 @@ pub fn set_root(tcb: *mut Tcb) {
 /// registers live.
 pub unsafe fn deliver(tcb: *mut Tcb, f: Fault) {
     // SAFETY: per the caller's guarantee; one field, read by value.
-    let handler = unsafe { (*tcb).slots[FAULT_SLOT].cap };
+    let handler = unsafe { slots::cap_in(&raw const (*tcb).slots[FAULT_SLOT]) };
     let can_send = |r: u8| r as usize & rights::WRITE != 0;
 
     match handler {

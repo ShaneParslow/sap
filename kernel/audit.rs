@@ -33,7 +33,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use sap_abi::object;
 
 use crate::cap::Cap;
-use crate::slots::{SLOT_BITS, Slot};
+use crate::slots::{self, SLOT_BITS, Slot};
 use crate::thread::{TCB_SLOTS, Tcb};
 use ledger::{Entry, Identity, Ledger};
 
@@ -96,7 +96,7 @@ pub fn register_root_task(cnode: Cap, tcb: *mut Tcb) {
     let register = |ledger: &mut Ledger, slot: *mut Slot| {
         // SAFETY: the slot is in the root task's live CNode or thread; this
         // copies its capability out, keeping no reference.
-        let cap = unsafe { (*slot).cap };
+        let cap = unsafe { slots::cap_in(slot) };
         if let Some(identity) = Identity::of(&cap) {
             ledger.register(identity);
         }
@@ -158,7 +158,7 @@ fn slots(ledger: &mut Ledger) {
 fn check_contained(ledger: &mut Ledger, slot: *mut Slot, container: Entry) {
     // SAFETY: the slot is inside an object the ledger holds, so in memory not
     // reused since; this copies its capability out.
-    let is_empty = unsafe { (*slot).cap.is_null() };
+    let is_empty = unsafe { slots::cap_in(slot).is_null() };
     let holder = container.identity;
     assert!(
         container.live || is_empty,

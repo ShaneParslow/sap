@@ -44,11 +44,19 @@
 //!   retype resets a region with nothing left in it. Deleting and revoking
 //!   never reuse memory, so every slot and object they reach stays live
 //!   until they return.
-//! - **One thread of control**: a kernel call runs alone (one hart,
-//!   interrupts off), so nothing else touches a slot between two accesses
-//!   here. Slots are read and written through their raw pointers, field by
-//!   field or as whole copies (`Slot` holds only plain data); no reference
-//!   to a slot is kept across a call that could reach it another way.
+//! - **One writer**: only one CPU changes slots at a time, so nothing else
+//!   touches a slot between two accesses here. Slots are read and written
+//!   through their raw pointers, field by field or as whole copies (`Slot`
+//!   holds only plain data); no reference to a slot is kept across a call that
+//!   could reach it another way.
+//!
+//! Other CPUs may look a capability up meanwhile. So capabilities are only
+//! written by `set_cap`, and read by `cap_in` wherever the reader may not be the
+//! one writer, which is everywhere outside this module. The other fields are this
+//! module's alone.
+//!
+//! TODO: a lock that makes it one writer, before a second CPU is started
+//! (design/multicore.md in sap-docs, step 4).
 
 mod close;
 mod delete;
@@ -61,7 +69,10 @@ pub(crate) mod audit;
 pub use delete::{delete, empty_signal_slot, revoke};
 pub use derivation::{derive, has_children, insert_derived, insert_original, is_final, move_cap};
 
+use core::mem::MaybeUninit;
 use core::ptr;
+
+use sap_sync::Sequence;
 
 use crate::cap::Cap;
 
@@ -70,9 +81,12 @@ pub const SLOT_BITS: usize = 6;
 
 #[repr(C)]
 pub struct Slot {
-    pub cap: Cap,
+    /// Read and written as the module comment says.
+    cap: Cap,
     prev: *mut Slot,
     next: *mut Slot,
+    /// Counts the writes of `cap`.
+    writes: Sequence,
     /// Whether later capabilities in the run after this one can be its
     /// children (seL4's `mdbRevocable`): true for originals (boot
     /// capabilities and newly retyped objects) and for copies of untyped
@@ -92,7 +106,55 @@ impl Slot {
         cap: Cap::Null,
         prev: ptr::null_mut(),
         next: ptr::null_mut(),
+        writes: Sequence::new(),
         revocable: false,
         first_badged: false,
     };
+}
+
+/// The capability in `slot`, as it is at one moment, while another CPU may be
+/// changing it.
+///
+/// # Safety
+/// `slot` must be a live slot.
+pub unsafe fn cap_in(slot: *const Slot) -> Cap {
+    // SAFETY: `slot` is live (caller's guarantee); a reference to the count alone.
+    let writes = unsafe { &(*slot).writes };
+    // SAFETY: as above; this only takes the field's address. A capability that is
+    // read while it is written may be none at all, so it isn't taken for one yet.
+    let cap = unsafe { (&raw const (*slot).cap).cast::<MaybeUninit<Cap>>() };
+    // SAFETY: the field is readable; volatile, as it may change meanwhile.
+    let copy = writes.read(|| unsafe { cap.read_volatile() });
+    // SAFETY: `Sequence::read` returns what was there between two writes, and a slot
+    // always holds a capability then (`Cap::Null`, all zero, in new memory).
+    unsafe { copy.assume_init() }
+}
+
+/// Change the capability in `slot` to `cap`; its place in the derivation tree stays.
+///
+/// # Safety
+/// `slot` must be a live slot, and the caller the one writer (module comment).
+pub unsafe fn set_cap(slot: *mut Slot, cap: Cap) {
+    // SAFETY: `slot` is live (caller's guarantee); a reference to the count alone.
+    let writes = unsafe { &(*slot).writes };
+    // SAFETY: as above; this only takes the field's address.
+    let place = unsafe { &raw mut (*slot).cap };
+    // SAFETY: the field is writable; volatile, as others may read it meanwhile.
+    writes.write(|| unsafe { place.write_volatile(cap) });
+}
+
+/// Write everything in `slot`: its capability, and its place in the derivation tree.
+///
+/// # Safety
+/// As for `set_cap`. No slot on the list may rely on what was there.
+unsafe fn write(slot: *mut Slot, new: Slot) {
+    // SAFETY: per the caller's guarantee.
+    unsafe { set_cap(slot, new.cap) };
+    // SAFETY: `slot` is live, and this is the one writer; four fields.
+    unsafe {
+        (*slot).prev = new.prev;
+        (*slot).next = new.next;
+        (*slot).revocable = new.revocable;
+        (*slot).first_badged = new.first_badged;
+    }
 }

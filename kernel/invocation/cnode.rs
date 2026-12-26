@@ -77,7 +77,7 @@ fn target(root: Cap, m: &Message, index: usize, depth: usize) -> Result<*mut Slo
 /// others derived from it; and untyped memory's size and physical address.
 fn identify(slot: *mut Slot, m: &mut Message) -> Result {
     // SAFETY: a lookup returns a slot of a live CNode.
-    let cap = unsafe { (*slot).cap };
+    let cap = unsafe { slots::cap_in(slot) };
     let object_type = cap.object_type().ok_or(error::FAILED_LOOKUP)?;
 
     let mut flags = 0;
@@ -127,7 +127,7 @@ fn identify(slot: *mut Slot, m: &mut Message) -> Result {
 /// showing it to the server mustn't either.
 fn read_badge(slot: *mut Slot, m: &mut Message) -> Result {
     // SAFETY: a lookup returns a slot of a live CNode.
-    let cap = unsafe { (*slot).cap };
+    let cap = unsafe { slots::cap_in(slot) };
     if cap.object_type().is_none() {
         return Err(error::FAILED_LOOKUP);
     }
@@ -169,9 +169,9 @@ fn copy_or_move(op: usize, dest: *mut Slot, m: &mut Message) -> Result {
     let src = target(src_root, m, SOURCE_INDEX, SOURCE_DEPTH)?;
 
     // SAFETY: lookups return slots of live CNodes.
-    let src_cap = unsafe { (*src).cap };
+    let src_cap = unsafe { slots::cap_in(src) };
     // SAFETY: as above.
-    let dest_cap = unsafe { (*dest).cap };
+    let dest_cap = unsafe { slots::cap_in(dest) };
     if !dest_cap.is_null() {
         return Err(error::DELETE_FIRST);
     }

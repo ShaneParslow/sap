@@ -28,7 +28,7 @@ use crate::global::Global;
 use crate::invocation::{Message, Result};
 use crate::mm::{PAGE_SIZE, Perms};
 use crate::paging::{self, MapError};
-use crate::slots::Slot;
+use crate::slots::{self, Slot};
 
 /// ASIDs the kernel can hand out. ASID 0 is the kernel's own.
 ///
@@ -225,7 +225,7 @@ unsafe fn map_table(slot: *mut Slot, pa: usize, m: &mut Message) -> Result {
 /// As for `map_table`.
 unsafe fn unmap_table(slot: *mut Slot, pa: usize, asid: u16, level: u8, va: usize) -> Result {
     // SAFETY: slot is the live slot the capability was found in.
-    let last = unsafe { crate::slots::is_final(slot) };
+    let last = unsafe { slots::is_final(slot) };
     if !last {
         return Err(error::REVOKE_FIRST);
     }
@@ -359,7 +359,7 @@ fn assign_from_pool(m: &mut Message) -> Result {
 unsafe fn set_cap(slot: *mut Slot, cap: VspaceCap) {
     // SAFETY: slot is live (caller's guarantee); only the capability's own
     // state changes, not its place in the derivation tree.
-    unsafe { (*slot).cap = Cap::Vspace(cap) };
+    unsafe { slots::set_cap(slot, Cap::Vspace(cap)) };
 }
 
 /// What deleting such a capability does to the page tables. A frame capability that

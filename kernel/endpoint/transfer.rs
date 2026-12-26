@@ -168,7 +168,7 @@ unsafe fn transfer_caps(from: *mut Tcb, to: *mut Tcb, requested: usize) -> usize
             break;
         };
         // SAFETY: a slot of a live CNode.
-        if unsafe { !(*dest).cap.is_null() } {
+        if unsafe { !slots::cap_in(dest).is_null() } {
             break;
         }
 

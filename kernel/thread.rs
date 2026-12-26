@@ -24,7 +24,7 @@ use sap_abi::message::IpcBuffer;
 
 use crate::arch::UserContext;
 use crate::cap::Cap;
-use crate::slots::Slot;
+use crate::slots::{self, Slot};
 use crate::{endpoint, notification, sched, vspace};
 
 /// log2 of a TCB's size in memory, as in seL4 on RISC-V.
@@ -176,7 +176,7 @@ impl Tcb {
 /// `tcb` must point at a live TCB.
 pub unsafe fn cspace(tcb: *const Tcb) -> Cap {
     // SAFETY: tcb is live (caller's guarantee); one field.
-    unsafe { (*tcb).slots[CSPACE_ROOT_SLOT].cap }
+    unsafe { slots::cap_in(&raw const (*tcb).slots[CSPACE_ROOT_SLOT]) }
 }
 
 /// The thread's IPC buffer, if it has a valid one. A raw pointer, never a
@@ -187,7 +187,7 @@ pub unsafe fn cspace(tcb: *const Tcb) -> Cap {
 /// `tcb` must point at a live TCB.
 pub unsafe fn ipc_buffer_ptr(tcb: *const Tcb) -> Option<*mut IpcBuffer> {
     // SAFETY: tcb is live (caller's guarantee); one field.
-    let frame = unsafe { (*tcb).slots[IPC_BUFFER_SLOT].cap };
+    let frame = unsafe { slots::cap_in(&raw const (*tcb).slots[IPC_BUFFER_SLOT]) };
     // SAFETY: as above.
     let va = unsafe { (*tcb).ipc_buffer };
 
@@ -318,6 +318,7 @@ pub(crate) mod audit {
     };
     use crate::audit::ledger::{Entry, Identity, Ledger};
     use crate::cap::Cap;
+    use crate::slots;
     use crate::vspace::VspaceCap;
 
     /// Check `tcb`, whose ledger entry is `entry`, after the ready queues
@@ -343,7 +344,7 @@ pub(crate) mod audit {
         // SAFETY: as above.
         let bound = unsafe { (*tcb).bound_notification.load(Ordering::Relaxed) };
         // SAFETY: as above.
-        let slot_cap = |index: usize| unsafe { (*tcb).slots[index].cap };
+        let slot_cap = |index: usize| unsafe { slots::cap_in(&raw const (*tcb).slots[index]) };
         let at = "audit: thread";
 
         let runnable = state == ThreadState::Running;

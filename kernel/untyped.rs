@@ -98,7 +98,7 @@ fn object_bits(object_type: usize, size_bits: usize) -> Result<usize, usize> {
 pub unsafe fn retype(slot: *mut Slot, request: &Request) -> Result<(), usize> {
     // SAFETY: slot is live (caller's guarantee); this copies its capability
     // out, keeping no reference.
-    let region = unsafe { (*slot).cap };
+    let region = unsafe { slots::cap_in(slot) };
     let Cap::Untyped {
         size_bits: region_bits,
         device,
@@ -133,7 +133,7 @@ pub unsafe fn retype(slot: *mut Slot, request: &Request) -> Result<(), usize> {
     // SAFETY: the range was checked against the CNode's size, so each slot
     // is inside the live destination CNode (caller's guarantee); each read
     // copies a tag, keeping no reference.
-    let occupied = (0..request.count).any(|i| unsafe { !(*dest_slot(i)).cap.is_null() });
+    let occupied = (0..request.count).any(|i| unsafe { !slots::cap_in(dest_slot(i)).is_null() });
     if occupied {
         return Err(error::DELETE_FIRST);
     }
@@ -192,7 +192,7 @@ pub unsafe fn retype(slot: *mut Slot, request: &Request) -> Result<(), usize> {
 unsafe fn reset_region(slot: *mut Slot) -> Result<(), Preempted> {
     // SAFETY: slot is live (caller's guarantee); this copies its capability
     // out.
-    let region = unsafe { (*slot).cap };
+    let region = unsafe { slots::cap_in(slot) };
     let Cap::Untyped {
         device,
         base,
@@ -236,13 +236,14 @@ unsafe fn reset_region(slot: *mut Slot) -> Result<(), Preempted> {
 /// Set the waterline of the untyped capability in `slot`.
 ///
 /// # Safety
-/// `slot` must be a live slot holding an untyped capability, and no
-/// reference to it may be live.
+/// `slot` must be a live slot holding an untyped capability.
 unsafe fn set_waterline(slot: *mut Slot, value: usize) {
-    // SAFETY: slot is live and unreferenced (caller's guarantee); the
-    // reference lasts only for this write.
-    if let Cap::Untyped { waterline, .. } = unsafe { &mut (*slot).cap } {
+    // SAFETY: slot is live (caller's guarantee).
+    let mut region = unsafe { slots::cap_in(slot) };
+    if let Cap::Untyped { waterline, .. } = &mut region {
         *waterline = value;
+        // SAFETY: as above.
+        unsafe { slots::set_cap(slot, region) };
     }
 }
 

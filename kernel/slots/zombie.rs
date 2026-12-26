@@ -6,8 +6,8 @@
 
 use core::ptr;
 
-use super::Slot;
 use super::delete::Container;
+use super::{Slot, set_cap};
 use crate::cap::Cap;
 
 /// A zombie's fields.
@@ -79,7 +79,7 @@ pub(super) unsafe fn become_zombie(slot: *mut Slot, cap: Cap, top: bool) {
     };
     // SAFETY: `slot` is live (caller's guarantee); its place in the
     // derivation tree stays.
-    unsafe { (*slot).cap = zombie };
+    unsafe { set_cap(slot, zombie) };
 }
 
 /// Change the capability in `z` with `change`: read, changed, written back.
@@ -91,7 +91,7 @@ unsafe fn update(z: *mut Slot, change: impl FnOnce(&mut Cap)) {
     let mut cap = unsafe { (*z).cap };
     change(&mut cap);
     // SAFETY: as above.
-    unsafe { (*z).cap = cap };
+    unsafe { set_cap(z, cap) };
 }
 
 /// Set one field of the zombie in `z`; a slot without one is left alone.

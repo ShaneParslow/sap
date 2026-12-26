@@ -25,7 +25,7 @@ pub unsafe fn control(slot: *mut Slot, m: &mut Message) -> Result {
     let (_, root) = m.extra_cap(ROOT_CAP)?;
     let dest = cspace::lookup_target(root, m.word(DEST_INDEX)?, m.word(DEST_DEPTH)?)?;
     // SAFETY: a lookup returns a slot of a live CNode.
-    let occupied = unsafe { !(*dest).cap.is_null() };
+    let occupied = unsafe { !slots::cap_in(dest).is_null() };
     if occupied {
         return Err(error::DELETE_FIRST);
     }
