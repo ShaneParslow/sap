@@ -56,6 +56,8 @@ static SUPERVISOR_BOOTSTRAP: &[u8] =
 static LOADER: &[u8] = include_bytes!(env!("LOADER_ELF"));
 static LOADER_BOOTSTRAP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/loader-bootstrap.bin"));
 
+/// log2 of the untyped memory that the root task has for itself.
+const OWN_BITS: usize = 21;
 /// log2 of the untyped memory the memory manager is made from, and of the
 /// part of it the manager gets for its heap.
 const MEMORY_BITS: usize = 22;
@@ -89,13 +91,16 @@ fn sap_main(boot_info: usize, _: usize, _: usize) -> ! {
     let info = unsafe { &*mapped::<BootInfo>(boot_info) };
     report(info);
 
-    // For itself, the smallest region that will do, so the large ones go to
-    // the memory manager.
-    let own = smallest_region(info, 21, None);
-    let for_manager = smallest_region(info, MEMORY_BITS, Some(own));
+    // For itself, a part of the smallest region that will do, and one for making the memory
+    // manager, which gets all the rest.
+    let own_from = smallest_region(info, OWN_BITS, None);
+    let manager_from = smallest_region(info, MEMORY_BITS, Some(own_from.0));
+    let first = info.empty.start;
+    let (own, first_of_manager) = split(own_from, OWN_BITS, first);
+    let (for_manager, empty) = split(manager_from, MEMORY_BITS, first_of_manager);
     runtime::start(Resources {
         cnode_radix: info.cnode_radix,
-        slots: info.empty.start..info.empty.end,
+        slots: empty..info.empty.end,
         memory: Memory::Untyped(own),
         addresses: info.addresses.start..info.addresses.end,
     });
@@ -121,7 +126,9 @@ fn sap_main(boot_info: usize, _: usize, _: usize) -> ! {
 
     let ram: Vec<usize> = regions(info)
         .map(|(cap, _)| cap)
-        .filter(|&cap| cap != own && cap != for_manager)
+        .filter(|&cap| cap != own_from.0 && cap != manager_from.0)
+        // The other half of each that was split.
+        .chain((first + 1..empty).step_by(2))
         .collect();
     let accounts = new_object(own, object::ENDPOINT, 0);
     let manager = Parent {
@@ -177,13 +184,29 @@ fn regions(info: &BootInfo) -> impl Iterator<Item = (usize, &UntypedDesc)> {
 }
 
 /// The smallest region of RAM of at least 2^`bits` bytes, other than
-/// `except`.
-fn smallest_region(info: &BootInfo, bits: usize, except: Option<usize>) -> usize {
+/// `except`: its slot, and log2 of its size.
+fn smallest_region(info: &BootInfo, bits: usize, except: Option<usize>) -> (usize, usize) {
     regions(info)
-        .filter(|&(cap, region)| region.size_bits as usize >= bits && Some(cap) != except)
-        .min_by_key(|(_, region)| region.size_bits)
-        .map(|(cap, _)| cap)
+        .map(|(cap, region)| (cap, region.size_bits as usize))
+        .filter(|&(cap, size)| size >= bits && Some(cap) != except)
+        .min_by_key(|&(_, size)| size)
         .unwrap_or_else(|| panic!("root task: no untyped region of 2^{bits} bytes"))
+}
+
+/// Halve the region in slot `region.0`, of 2^`region.1` bytes, until one half has 2^`bits`:
+/// that one, or the whole if it has as many, and the first slot that is empty then.
+///
+/// The halves go to the slots from `empty` on, in pairs, of which the first is halved again,
+/// or the result, and the second is left over.
+fn split(region: (usize, usize), bits: usize, mut empty: usize) -> (usize, usize) {
+    let (mut part, size) = region;
+    for half in (bits..size).rev() {
+        let halved = untyped::retype(part, object::UNTYPED, half, slot(empty), 2);
+        halved.expect("root task: halve a region");
+        part = empty;
+        empty += 2;
+    }
+    (part, empty)
 }
 
 /// An empty slot, reserved for the caller.
