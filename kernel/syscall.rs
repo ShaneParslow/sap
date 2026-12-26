@@ -15,6 +15,7 @@
 //! exists (I6).
 
 use sap_abi::error;
+use sap_abi::message::MessageInfo;
 use sap_abi::rights::{GRANT, GRANT_REPLY, READ, WRITE};
 use sap_abi::syscall::register::{ipc, notification as ntfn_reg, simple};
 use sap_abi::syscall::{
@@ -24,8 +25,9 @@ use sap_abi::syscall::{
 use sap_abi::syscall::{halt, recv_source};
 
 use crate::cap::Cap;
-use crate::endpoint::{self, Endpoint, Reply};
+use crate::endpoint::{self, Endpoint, Received, Reply};
 use crate::notification::{self, Notification};
+use crate::slots::Writer;
 use crate::thread::Tcb;
 use crate::{cspace, sched, thread};
 
@@ -204,68 +206,103 @@ fn ipc_fail(caller: Caller, code: usize) {
 /// Endpoint IPC: CALL (on an endpoint), SEND, NB_SEND, RECV, NB_RECV, REPLY,
 /// REPLY_RECV. `a0` = endpoint, `a6` = reply object (0 for none); results,
 /// including the `a7` error code, are written by `crate::endpoint`.
+///
+/// A message with capabilities needs the lock on those, which is taken before
+/// anything is looked up.
 fn ipc(number: usize, caller: Caller) {
-    let ep_cptr = caller.arg(ipc::CAPABILITY);
-    let reply_cptr = caller.arg(ipc::REPLY);
-    let root = caller.cspace();
-    let tcb = caller.tcb();
+    let receives = matches!(number, RECV | NB_RECV | REPLY_RECV);
+    let only_receives = matches!(number, RECV | NB_RECV);
+    let info = MessageInfo::from_register(caller.arg(ipc::INFO));
+    let gives = !only_receives && info.extra_caps() > 0;
+    let mut writer = gives.then(Writer::begin);
 
-    // The reply object, for the calls that take one.
-    let mut reply: *mut Reply = core::ptr::null_mut();
-    let takes_reply = matches!(number, RECV | NB_RECV | REPLY | REPLY_RECV);
-    if takes_reply && reply_cptr != 0 {
-        match cspace::lookup_cap(root, reply_cptr) {
-            Ok((_, Cap::Reply { ptr })) => reply = ptr as *mut Reply,
-            Ok(_) => return ipc_fail(caller, error::INVALID_CAPABILITY),
-            Err(_) => return ipc_fail(caller, error::FAILED_LOOKUP),
+    let done = match number {
+        CALL | SEND | NB_SEND => send(number, caller),
+        REPLY | REPLY_RECV => answer(caller),
+        _ => Ok(()),
+    };
+    if let Err(code) = done {
+        return ipc_fail(caller, code);
+    }
+
+    while receives {
+        match receive(number, caller, writer.is_some()) {
+            Ok(Received::Done) => return,
+            // Once more, with the lock.
+            Ok(Received::NeedsWriter) => writer = Some(Writer::begin()),
+            Err(code) => return ipc_fail(caller, code),
         }
     }
 
-    if matches!(number, REPLY | REPLY_RECV) && !reply.is_null() {
-        // SAFETY: a reply capability names a live reply object; the caller
-        // is the live, running thread with no reference to its registers
-        // live (`Caller`).
-        unsafe { endpoint::reply::answer(reply, tcb) };
-    }
     if number == REPLY {
-        // SAFETY: as above.
-        unsafe { endpoint::set_error(tcb, error::OK) };
-        return;
+        // SAFETY: the caller is the live, running thread with no reference to its
+        // registers live (`Caller`).
+        unsafe { endpoint::set_error(caller.tcb(), error::OK) };
     }
+}
 
-    let Ok((_, cap)) = cspace::lookup_cap(root, ep_cptr) else {
-        return ipc_fail(caller, error::FAILED_LOOKUP);
+/// The reply object the caller names, or null for none.
+fn reply_object(caller: Caller) -> Result<*mut Reply, usize> {
+    let cptr = caller.arg(ipc::REPLY);
+    if cptr == 0 {
+        return Ok(core::ptr::null_mut());
+    }
+    match cspace::lookup_cap(caller.cspace(), cptr) {
+        Ok((_, Cap::Reply { ptr })) => Ok(ptr as *mut Reply),
+        Ok(_) => Err(error::INVALID_CAPABILITY),
+        Err(_) => Err(error::FAILED_LOOKUP),
+    }
+}
+
+/// The endpoint the caller names, with its capability's badge and rights, which
+/// must include `needed`.
+fn named_endpoint(caller: Caller, needed: usize) -> Result<(*mut Endpoint, u64, usize), usize> {
+    let cptr = caller.arg(ipc::CAPABILITY);
+    let found = cspace::lookup_cap(caller.cspace(), cptr);
+    let (_, cap) = found.map_err(|_| error::FAILED_LOOKUP)?;
+    match cap {
+        Cap::Endpoint { ptr, rights, badge } if rights as usize & needed != 0 => {
+            Ok((ptr as *mut Endpoint, badge, rights as usize))
+        }
+        _ => Err(error::INVALID_CAPABILITY),
+    }
+}
+
+/// SEND, NB_SEND or CALL (`number`) of the caller's message.
+fn send(number: usize, caller: Caller) -> Result<(), usize> {
+    let (ep, badge, cap_rights) = named_endpoint(caller, WRITE)?;
+    let grants = endpoint::Rights {
+        grant: cap_rights & GRANT != 0,
+        grant_reply: cap_rights & GRANT_REPLY != 0,
     };
-    let Cap::Endpoint {
-        ptr,
-        rights: cap_rights,
-        badge,
-    } = cap
-    else {
-        return ipc_fail(caller, error::INVALID_CAPABILITY);
-    };
+    let call = number == CALL;
+    let blocking = number == SEND;
+    // SAFETY: an endpoint capability names a live endpoint; the caller is the live,
+    // running thread with no reference to its registers live (`Caller`).
+    unsafe { endpoint::send(ep, caller.tcb(), badge, grants, call, blocking) };
+    Ok(())
+}
 
-    let cap_rights = cap_rights as usize;
-    let receiving = matches!(number, RECV | NB_RECV | REPLY_RECV);
-    let needed = if receiving { READ } else { WRITE };
-    if cap_rights & needed == 0 {
-        return ipc_fail(caller, error::INVALID_CAPABILITY);
+/// Answer the caller that waits on the reply object this caller names, if any:
+/// REPLY, and the first half of REPLY_RECV.
+fn answer(caller: Caller) -> Result<(), usize> {
+    let reply = reply_object(caller)?;
+    if !reply.is_null() {
+        // SAFETY: a reply capability names a live reply object; the caller is as in
+        // `send`.
+        unsafe { endpoint::reply::answer(reply, caller.tcb()) };
     }
+    Ok(())
+}
 
-    let ep = ptr as *mut Endpoint;
-    if receiving {
-        // SAFETY: an endpoint capability names a live endpoint; the reply
-        // object is null or live (looked up above); the caller is the live,
-        // running thread with no reference to its registers live.
-        unsafe { endpoint::recv(ep, tcb, reply, number != NB_RECV) };
-    } else {
-        let grants = endpoint::Rights {
-            grant: cap_rights & GRANT != 0,
-            grant_reply: cap_rights & GRANT_REPLY != 0,
-        };
-        let call = number == CALL;
-        let blocking = number == SEND;
-        // SAFETY: as above, for the endpoint and the caller.
-        unsafe { endpoint::send(ep, tcb, badge, grants, call, blocking) };
-    }
+/// RECV, NB_RECV or the second half of REPLY_RECV (`number`). `has_writer` is whether
+/// this CPU has the lock on capabilities, without which a message that carries some
+/// can't be received.
+fn receive(number: usize, caller: Caller, has_writer: bool) -> Result<Received, usize> {
+    let reply = reply_object(caller)?;
+    let (ep, ..) = named_endpoint(caller, READ)?;
+    let blocking = number != NB_RECV;
+    // SAFETY: the capabilities name a live endpoint and a live reply object, or that is
+    // null; the caller is as in `send`.
+    Ok(unsafe { endpoint::recv(ep, caller.tcb(), reply, blocking, has_writer) })
 }

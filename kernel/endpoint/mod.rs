@@ -20,8 +20,9 @@
 //! not. The locks are taken in the order notification, endpoint, reply object,
 //! scheduler (`crate::lock`).
 //!
-//! TODO: messages with capabilities need the lock on capabilities, which comes
-//! before all of these (design/multicore.md in sap-docs, step 4).
+//! Messages that carry capabilities need the lock on those besides
+//! (`slots::Writer`), which comes before all of these: who sends one has it
+//! already, and `recv` says so if it finds such a message without it.
 
 mod queue;
 pub mod reply;
@@ -36,6 +37,7 @@ pub use transfer::set_error;
 use sap_abi::error;
 use sap_abi::message::MessageInfo;
 use sap_abi::syscall::recv_source;
+use sap_abi::syscall::register::ipc::INFO;
 
 use crate::lock::{Held, Lock, rank};
 use crate::thread::{self, Tcb, ThreadState};
@@ -84,6 +86,15 @@ unsafe fn hold(ep: *mut Endpoint) -> Held<'static> {
     // which is only ever used by shared ones.
     let lock = unsafe { &(*ep).lock };
     lock.hold()
+}
+
+/// How `recv` ended.
+pub enum Received {
+    /// The receiver has something, or waits, or has an error.
+    Done,
+    /// The message that is next carries capabilities, and this CPU doesn't have the
+    /// lock on those.
+    NeedsWriter,
 }
 
 /// Send the running thread's message to `ep`: the SEND, NB_SEND and CALL
@@ -202,11 +213,21 @@ unsafe fn hand_over(
 /// `reply` is the reply object it lends for the message to be answered
 /// through if it is a CALL, or null.
 ///
+/// Without `has_writer`, the lock on capabilities, a message that carries some
+/// can't be taken: then nothing happens, and this has to be called again with it.
+///
 /// # Safety
 /// `ep` must be a live endpoint, `receiver` the live, running thread with
 /// no reference to its registers live, and `reply` null or a live reply
 /// object.
-pub unsafe fn recv(ep: *mut Endpoint, receiver: *mut Tcb, reply: *mut Reply, blocking: bool) {
+#[must_use]
+pub unsafe fn recv(
+    ep: *mut Endpoint,
+    receiver: *mut Tcb,
+    reply: *mut Reply,
+    blocking: bool,
+    has_writer: bool,
+) -> Received {
     // Pending signals on the bound notification come first. It stays locked
     // until the thread is in the queue, or a signal in between would find it
     // neither receiving nor about to look.
@@ -215,7 +236,7 @@ pub unsafe fn recv(ep: *mut Endpoint, receiver: *mut Tcb, reply: *mut Reply, blo
     if let Some(bits) = bound.as_ref().and_then(|bound| bound.take_signals()) {
         // SAFETY: `receiver` is live and running, so on no queue.
         unsafe { deliver_signal(receiver, bits) };
-        return;
+        return Received::Done;
     }
 
     // SAFETY: `ep` is live (caller's guarantee).
@@ -229,24 +250,28 @@ pub unsafe fn recv(ep: *mut Endpoint, receiver: *mut Tcb, reply: *mut Reply, blo
         // SAFETY: `receiver` is live, its registers referred to by nothing
         // else.
         unsafe { thread::start_over(receiver) };
-        return;
+        return Received::Done;
     }
     if reply.as_ref().is_some_and(LockedReply::in_use) {
         // SAFETY: as above.
         unsafe { set_error(receiver, error::ILLEGAL_OPERATION) };
-        return;
+        return Received::Done;
     }
 
     // SAFETY: `ep` is live (caller's guarantee).
     let sender = unsafe { first_in(ep, ThreadState::BlockedOnSend) };
     if !sender.is_null() {
+        // SAFETY: a queued thread is live, and `ep` is locked.
+        if !has_writer && unsafe { carries_caps(sender) } {
+            return Received::NeedsWriter;
+        }
         // SAFETY: `sender` is in the queue of `ep`, which is locked;
         // `receiver` is the running thread, and `reply` not in use.
         unsafe { take_over(ep, receiver, sender, reply) };
     } else if blocking {
         // SAFETY: `receiver` is the live, running thread.
         if !unsafe { sched::block(receiver, ThreadState::BlockedOnReceive, ep as usize) } {
-            return;
+            return Received::Done;
         }
         if let Some(reply) = &reply {
             // SAFETY: it isn't in use (above), and `receiver` waits on `ep`,
@@ -260,6 +285,22 @@ pub unsafe fn recv(ep: *mut Endpoint, receiver: *mut Tcb, reply: *mut Reply, blo
         // else.
         unsafe { received(receiver, 0, MessageInfo(0), recv_source::NOTHING) };
     }
+    Received::Done
+}
+
+/// Whether the message that `sender` waits with carries capabilities.
+///
+/// # Safety
+/// `sender` must be live, in the queue of an endpoint whose lock is held.
+unsafe fn carries_caps(sender: *mut Tcb) -> bool {
+    // SAFETY: per the caller's guarantee; two fields.
+    let (grant, faulted) = unsafe { ((*sender).ipc_grant, (*sender).fault.is_some()) };
+    if !grant || faulted {
+        return false;
+    }
+    // SAFETY: as above, its registers referred to by nothing else; one read.
+    let info = MessageInfo::from_register(unsafe { (*sender).context.arg(INFO) });
+    info.extra_caps() > 0
 }
 
 /// Take the message of `sender`, which waits in `ep`'s queue, for `receiver`,

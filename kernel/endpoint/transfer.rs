@@ -123,8 +123,13 @@ pub(super) unsafe fn transfer(from: *mut Tcb, to: *mut Tcb, badge: u64, grant: b
 /// slot. Returns how many arrived; they are in the window's first slots.
 ///
 /// # Safety
-/// `from` and `to` must be live TCBs.
+/// `from` and `to` must be live TCBs, and this CPU have the lock on capabilities
+/// (`slots::Writer`) if any are `requested`.
 unsafe fn transfer_caps(from: *mut Tcb, to: *mut Tcb, requested: usize) -> usize {
+    if requested == 0 {
+        return 0;
+    }
+
     // The buffers are kernel-mapped frames the threads hold, read field by
     // field through raw pointers since they may be the same memory.
     // SAFETY: both TCBs are live (caller's guarantee).

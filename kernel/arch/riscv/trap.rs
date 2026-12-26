@@ -26,6 +26,8 @@ use riscv::interrupt::Trap;
 use riscv::interrupt::supervisor::{Exception, Interrupt};
 use riscv::register::{scause, stval, stvec};
 
+use crate::cpu::in_interrupt;
+
 /// One saved register. Without CHERI it is a word. With the `cheri`
 /// feature it is a capability's 16 bytes: the address, which is all the
 /// kernel's Rust code reads or writes, then the metadata. The tag lives in
@@ -515,6 +517,7 @@ pub fn resume_user(context: &mut UserContext) -> ! {
 /// system calls get the thread itself.
 #[unsafe(no_mangle)]
 extern "C" fn user_trap(context: *mut UserContext) -> ! {
+    crate::cpu::this().presence.enter();
     let cause = scause::read().cause();
     match cause.try_into::<Interrupt, Exception>() {
         Ok(Trap::Interrupt(Interrupt::SupervisorTimer)) => crate::clock::on_interrupt(),
@@ -580,8 +583,10 @@ fn fault_kind(trap: riscv::result::Result<Trap<Interrupt, Exception>>) -> usize 
 extern "C" fn kernel_trap(frame: &mut UserContext) {
     let cause = scause::read().cause();
     match cause.try_into::<Interrupt, Exception>() {
-        Ok(Trap::Interrupt(Interrupt::SupervisorTimer)) => crate::clock::on_interrupt(),
-        Ok(Trap::Interrupt(Interrupt::SupervisorExternal)) => crate::interrupt::on_interrupt(),
+        Ok(Trap::Interrupt(Interrupt::SupervisorTimer)) => in_interrupt(crate::clock::on_interrupt),
+        Ok(Trap::Interrupt(Interrupt::SupervisorExternal)) => {
+            in_interrupt(crate::interrupt::on_interrupt)
+        }
 
         Ok(Trap::Exception(Exception::Breakpoint)) => {
             crate::debug!("breakpoint at {:#x}", frame.sepc.value);

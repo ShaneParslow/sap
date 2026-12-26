@@ -217,7 +217,10 @@ pub fn run() -> ! {
         lock::assert_none_held();
         let next = own().choose();
         if next.is_null() {
+            // It counts as in the kernel only for the interrupts it takes.
+            cpu::this().presence.leave();
             arch::idle_once();
+            cpu::this().presence.enter();
             continue;
         }
 
@@ -229,6 +232,7 @@ pub fn run() -> ! {
             // pointer, and `return_to_user` restores them and leaves the
             // kernel, ending this entry.
             let context = unsafe { &mut (*next).context };
+            cpu::this().presence.leave();
             arch::return_to_user(context);
         }
 

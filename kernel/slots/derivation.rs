@@ -4,7 +4,7 @@
 
 use sap_abi::error;
 
-use super::{Slot, set_cap, write};
+use super::{Slot, set_cap, write, writer};
 use crate::cap::Cap;
 use crate::vspace::{PtMapping, VspaceCap};
 
@@ -196,7 +196,7 @@ unsafe fn link_after(prev: *mut Slot, slot: *mut Slot) {
     unsafe { relink(slot) };
 }
 
-/// Remove `slot` from the derivation tree and empty it.
+/// Remove `slot` from the derivation tree and empty it: its capability is deleted.
 ///
 /// # Safety
 /// `slot` must be a live slot.
@@ -217,6 +217,7 @@ pub(super) unsafe fn empty(slot: *mut Slot) {
 
     // SAFETY: `slot` is live, and no slot on the list points at it now.
     unsafe { write(slot, Slot::EMPTY) };
+    writer::has_removed();
 }
 
 /// Whether the capability in `b` is a child of the one in `a` (seL4's

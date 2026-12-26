@@ -332,6 +332,7 @@ pub fn resume_user(context: &mut UserContext) -> ! {
 /// anything else touches them; system calls get the thread itself.
 #[unsafe(no_mangle)]
 extern "C" fn user_trap(context: *mut UserContext, kind: usize) -> ! {
+    crate::cpu::this().presence.enter();
     match kind {
         exception::INTERRUPT => on_interrupt(),
 
@@ -445,7 +446,7 @@ extern "C" fn kernel_trap(frame: &mut KernelFrame, kind: usize) {
     let Abort { status, address } = abort(kind);
     let is_debug = status & STATUS_REASON == DEBUG;
     match kind {
-        exception::INTERRUPT => on_interrupt(),
+        exception::INTERRUPT => crate::cpu::in_interrupt(on_interrupt),
 
         exception::PREFETCH_ABORT if is_debug => {
             crate::debug!("breakpoint at {:#x}", frame.pc);

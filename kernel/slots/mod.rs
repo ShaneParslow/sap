@@ -43,8 +43,10 @@
 //! - **Nothing is reused during a call**: memory comes back only when a
 //!   retype resets a region with nothing left in it. Deleting and revoking
 //!   never reuse memory, so every slot and object they reach stays live
-//!   until they return.
-//! - **One writer**: only one CPU changes slots at a time, so nothing else
+//!   until they return. Nor does the memory of anything that another CPU found
+//!   before it was deleted, until that CPU leaves the kernel (`writer`).
+//! - **One writer**: only the CPU that has the lock on capabilities
+//!   (`writer`) changes slots, and debug builds check that it does. So nothing else
 //!   touches a slot between two accesses here. Slots are read and written
 //!   through their raw pointers, field by field or as whole copies (`Slot`
 //!   holds only plain data); no reference to a slot is kept across a call that
@@ -54,13 +56,11 @@
 //! written by `set_cap`, and read by `cap_in` wherever the reader may not be the
 //! one writer, which is everywhere outside this module. The other fields are this
 //! module's alone.
-//!
-//! TODO: a lock that makes it one writer, before a second CPU is started
-//! (design/multicore.md in sap-docs, step 4).
 
 mod close;
 mod delete;
 mod derivation;
+mod writer;
 mod zombie;
 
 #[cfg(feature = "audit")]
@@ -68,6 +68,7 @@ pub(crate) mod audit;
 
 pub use delete::{delete, empty_signal_slot, revoke};
 pub use derivation::{derive, has_children, insert_derived, insert_original, is_final, move_cap};
+pub use writer::{Writer, is_wanted};
 
 use core::mem::MaybeUninit;
 use core::ptr;
@@ -133,8 +134,9 @@ pub unsafe fn cap_in(slot: *const Slot) -> Cap {
 /// Change the capability in `slot` to `cap`; its place in the derivation tree stays.
 ///
 /// # Safety
-/// `slot` must be a live slot, and the caller the one writer (module comment).
+/// `slot` must be a live slot, and this CPU have the lock on capabilities (`Writer`).
 pub unsafe fn set_cap(slot: *mut Slot, cap: Cap) {
+    writer::assert_held();
     // SAFETY: `slot` is live (caller's guarantee); a reference to the count alone.
     let writes = unsafe { &(*slot).writes };
     // SAFETY: as above; this only takes the field's address.

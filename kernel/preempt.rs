@@ -1,6 +1,7 @@
 //! Preemption points: places in a long kernel call (revoking, for one)
-//! where it checks whether an interrupt is waiting and, if one is, stops so
-//! the interrupt is taken. The call keeps its progress in the objects it
+//! where it checks whether an interrupt is waiting, or another CPU for the lock
+//! on capabilities, and, if so, stops so the interrupt is taken, or the other
+//! CPU's call. The call keeps its progress in the objects it
 //! works on and is restarted when its thread runs again, so the time it
 //! takes is its thread's, and an interrupt waits at most a few steps.
 //!
@@ -16,7 +17,7 @@
 
 use core::sync::atomic::Ordering;
 
-use crate::cpu;
+use crate::{arch, cpu, slots};
 
 /// A long operation stopped at a preemption point. Its progress is in the
 /// objects; restarting the call goes on.
@@ -37,7 +38,8 @@ pub fn wanted() -> bool {
         return true;
     }
 
-    checks.is_multiple_of(LOOK_EVERY) && crate::arch::interrupt_pending()
+    let looks = checks.is_multiple_of(LOOK_EVERY);
+    looks && (arch::interrupt_pending() || slots::is_wanted())
 }
 
 /// With the audit, how often a check stops without an interrupt

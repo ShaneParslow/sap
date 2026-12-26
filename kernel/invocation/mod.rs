@@ -17,6 +17,8 @@
 //! - Page tables, frames and ASID pools are in `crate::vspace`.
 //!
 //! Operations follow seL4's invocations of the same name.
+//!
+//! Most change capabilities, which one CPU does at a time (`slots::Writer`).
 
 mod cnode;
 mod interrupt;
@@ -26,12 +28,12 @@ mod untyped;
 
 use sap_abi::message::{MAX_EXTRA_CAPS, MESSAGE_REGISTERS, MessageInfo};
 use sap_abi::syscall::register::ipc::{CAPABILITY, INFO, message_register};
-use sap_abi::{error, message::IpcBuffer, rights};
+use sap_abi::{error, label, message::IpcBuffer, rights};
 
 use crate::arch::UserContext;
 use crate::cap::Cap;
 use crate::cspace::{self, LookupError};
-use crate::slots::Slot;
+use crate::slots::{Slot, Writer};
 use crate::thread::{self, Tcb};
 
 /// An invocation's result: the number of result words, or an error code.
@@ -179,6 +181,9 @@ pub unsafe fn call(tcb: *mut Tcb) {
     let cptr = unsafe { (*context).arg(CAPABILITY) };
     // SAFETY: as above.
     let info = MessageInfo::from_register(unsafe { (*context).arg(INFO) });
+
+    // Before anything is looked up.
+    let _writer = needs_writer(info.label()).then(Writer::begin);
     // SAFETY: the TCB is live; one field.
     let root = unsafe { thread::cspace(tcb) };
 
@@ -201,6 +206,20 @@ pub unsafe fn call(tcb: *mut Tcb) {
         Err(code) => MessageInfo::new(code, 0, 0),
     };
     message.answer(info);
+}
+
+/// Whether the operation `label` needs the lock on capabilities (`slots::Writer`): all
+/// do but those that only read capabilities or use what one names, which has a lock of
+/// its own if it needs one.
+fn needs_writer(label: usize) -> bool {
+    !matches!(
+        label,
+        label::CNODE_READ_BADGE
+            | label::FRAME_GET_ADDRESS
+            | label::INTERRUPT_ACKNOWLEDGE
+            | label::TIMER_ARM
+            | label::TIMER_DISARM
+    )
 }
 
 /// Extra capability `i`, and its slot, if it is a notification capability that

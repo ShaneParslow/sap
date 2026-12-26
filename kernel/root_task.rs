@@ -57,6 +57,7 @@ type Segments = SegmentTable<'static, LittleEndian>;
 /// memory, so the boot allocator is used up here. The caller then starts the
 /// scheduler.
 pub fn start(boot: &boot::BootInfo, mut alloc: BootAllocator) {
+    let _writer = slots::Writer::begin();
     let alloc = &mut alloc;
     let elf = Elf::minimal_parse(IMAGE).expect("root task: not an ELF file");
     let is_pie = elf.ehdr.e_machine == arch::program::MACHINE && elf.ehdr.e_type == ET_DYN;

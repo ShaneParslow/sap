@@ -10,8 +10,8 @@
 //! The kernel runs with interrupts disabled, so a CPU that has a lock isn't interrupted. No
 //! lock is held on leaving the kernel (`assert_none_held`).
 //!
-//! TODO: the locks of lower rank, on capabilities, timers and interrupt lines, before a
-//! second CPU is started (design/multicore.md in sap-docs, step 4).
+//! TODO: locks on timers, interrupt lines and what the kernel prints, before a second CPU
+//! is started (design/multicore.md in sap-docs, step 4).
 
 use core::cell::UnsafeCell;
 use core::ops::{Deref, DerefMut};
@@ -22,6 +22,8 @@ use crate::cpu;
 /// The order: a CPU that has a lock takes only those of a higher rank, so never two of the
 /// same.
 pub mod rank {
+    /// The one on all capabilities (`crate::slots::Writer`).
+    pub const CAPABILITIES: u32 = 1;
     /// A notification's.
     pub const NOTIFICATION: u32 = 3;
     /// An endpoint's.
@@ -40,6 +42,11 @@ impl<const RANK: u32> Lock<RANK> {
     /// A free one.
     pub const fn new() -> Self {
         Lock(sap_sync::Lock::new())
+    }
+
+    /// Whether another CPU waits for the lock, which the caller has.
+    pub fn is_wanted(&self) -> bool {
+        self.0.is_wanted()
     }
 
     /// Take the lock, waiting for the CPUs that came before.
@@ -84,6 +91,24 @@ impl Drop for Held<'_> {
 pub fn assert_none_held() {
     let held = cpu::this().locks_held.load(Ordering::Relaxed);
     debug_assert!(held == 0, "lock: those of ranks {held:#b} are still held");
+}
+
+/// Check, in debug builds, that this CPU has none of a higher rank than `rank`.
+pub fn assert_none_above(rank: u32) {
+    let held = cpu::this().locks_held.load(Ordering::Relaxed);
+    debug_assert!(
+        held >> rank <= 1,
+        "lock: those of ranks {held:#b} are held, some above {rank}"
+    );
+}
+
+/// Check, in debug builds, that this CPU has the lock of `rank`.
+pub fn assert_held(rank: u32) {
+    let held = cpu::this().locks_held.load(Ordering::Relaxed);
+    debug_assert!(
+        !cfg!(debug_assertions) || held & 1 << rank != 0,
+        "lock: that of rank {rank} is needed here"
+    );
 }
 
 /// A value together with its lock.
