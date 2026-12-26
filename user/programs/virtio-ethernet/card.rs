@@ -6,6 +6,7 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::slice;
 
+use sap_ethernet::{Card, LONGEST};
 use sap_rt::abi::rights;
 use sap_rt::address::mapped;
 use sap_rt::{interrupt, mapping, sys, vspace};
@@ -23,8 +24,6 @@ const SEND: u32 = 1;
 
 /// The length of the header in front of each frame, all zero in those that are sent.
 const HEADER: usize = 12;
-/// The longest frame, with its own header of 14 bytes.
-pub const LONGEST: usize = 1514;
 /// The length of a buffer, for a header and a frame.
 const BUFFER: usize = PAGE / 2;
 const _: () = assert!(HEADER + LONGEST <= BUFFER);
@@ -79,11 +78,11 @@ struct Buffer {
 }
 
 /// A network device that has started.
-pub struct Card {
+pub struct VirtioCard {
     registers: Registers,
     interrupt: usize,
     /// Its Ethernet address.
-    pub address: [u8; 6],
+    address: [u8; 6],
     receive: Offers,
     /// The buffers of `receive`, by their numbers there, and those of them that have a frame
     /// that wasn't taken yet, with its length, in the order they arrived.
@@ -95,7 +94,7 @@ pub struct Card {
     free: Vec<usize>,
 }
 
-impl Card {
+impl VirtioCard {
     /// Start the device made of `parts`, whatever state it was left in.
     pub fn start(parts: Parts) -> Result<Self, StartError> {
         let granted = rights::READ | rights::WRITE;
@@ -127,7 +126,7 @@ impl Card {
 
         let received = buffers(&parts.received)?;
         let sent = buffers(&parts.sent)?;
-        let mut card = Card {
+        let mut card = VirtioCard {
             registers,
             interrupt: parts.interrupt,
             address,
@@ -150,10 +149,20 @@ impl Card {
         Ok(card)
     }
 
-    /// Look at what the device did, which it interrupts for when a frame arrives.
-    ///
-    /// Panics if it broke. The driver is started again then, which resets it.
-    pub fn look(&mut self) {
+    /// Give the device buffer `number` of `received`, which it doesn't have.
+    fn offer(&mut self, number: usize) {
+        let address = self.received[number].address;
+        // SAFETY: the driver's own page; the buffer is read only once `take` returned it.
+        unsafe { self.receive.offer(number, address, BUFFER as u32) };
+    }
+}
+
+impl Card for VirtioCard {
+    fn address(&self) -> [u8; 6] {
+        self.address
+    }
+
+    fn look(&mut self) {
         self.registers.take_interrupt();
         // What the device did up to here is seen below; what it does from here on interrupts
         // again.
@@ -177,13 +186,11 @@ impl Card {
         }
     }
 
-    /// The lengths of the frames that have arrived, the first one first.
-    pub fn arrived(&self) -> impl ExactSizeIterator<Item = usize> {
+    fn arrived(&self) -> impl ExactSizeIterator<Item = usize> {
         self.arrived.iter().map(|&(_, length)| length)
     }
 
-    /// The first of the frames that have arrived, if there is one.
-    pub fn first(&self) -> Option<&[u8]> {
+    fn first(&self) -> Option<&[u8]> {
         let &(number, length) = self.arrived.front()?;
         let from = mapped::<u8>(self.received[number].mapped + HEADER);
         // SAFETY: the buffer is mapped, with the frame in it (`look`). The device doesn't
@@ -191,21 +198,17 @@ impl Card {
         Some(unsafe { slice::from_raw_parts(from, length) })
     }
 
-    /// The first of the frames that have arrived isn't needed any more.
-    pub fn take(&mut self) {
+    fn take(&mut self) {
         if let Some((number, _)) = self.arrived.pop_front() {
             self.offer(number);
         }
     }
 
-    /// Have the device fill the buffers whose frames were taken.
-    pub fn refill(&self) {
+    fn refill(&mut self) {
         self.registers.notify(RECEIVE);
     }
 
-    /// Send `frame`, at most `LONGEST` bytes: whether there is room for it. The device hears
-    /// of it by `sent`.
-    pub fn send(&mut self, frame: &[u8]) -> bool {
+    fn send(&mut self, frame: &[u8]) -> bool {
         while let Some((number, _)) = self.send.take() {
             assert!(
                 number < self.sent.len() && !self.free.contains(&number),
@@ -234,16 +237,8 @@ impl Card {
         true
     }
 
-    /// Tell the device that there are frames to send.
-    pub fn sent(&self) {
+    fn sent(&mut self) {
         self.registers.notify(SEND);
-    }
-
-    /// Give the device buffer `number` of `received`, which it doesn't have.
-    fn offer(&mut self, number: usize) {
-        let address = self.received[number].address;
-        // SAFETY: the driver's own page; the buffer is read only once `take` returned it.
-        unsafe { self.receive.offer(number, address, BUFFER as u32) };
     }
 }
 

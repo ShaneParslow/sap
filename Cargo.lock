@@ -639,6 +639,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sap-ethernet"
+version = "0.1.0"
+dependencies = [
+ "capnp 0.27.2",
+ "sap-channel",
+ "sap-interfaces",
+ "sap-process",
+ "sap-rpc",
+ "sap-rt",
+]
+
+[[package]]
 name = "sap-interfaces"
 version = "0.1.0"
 dependencies = [
@@ -986,10 +998,8 @@ version = "0.1.0"
 dependencies = [
  "capnp 0.27.2",
  "sap-bindings",
- "sap-channel",
+ "sap-ethernet",
  "sap-interfaces",
- "sap-process",
- "sap-rpc",
  "sap-rt",
  "sap-virtio",
 ]

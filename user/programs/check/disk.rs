@@ -11,7 +11,6 @@ use alloc::vec::Vec;
 use sap_interfaces::rpc::block_device;
 use sap_rpc::{Caller, Error, Kind, Object, Window};
 use sap_rt::channels::MAX_ANSWER;
-use sap_rt::slots::OwnedSlot;
 use sap_rt::{account, println};
 
 use crate::Env;
