@@ -65,13 +65,15 @@ pub struct Cpu {
 /// Nothing was heard from it yet.
 const STARTING: u32 = 0;
 /// It runs the kernel.
-#[cfg_attr(target_arch = "arm", expect(dead_code))] // TODO: the same on Arm (step 8).
 const CAME: u32 = 1;
 /// It took too long, and isn't used.
 const GIVEN_UP: u32 = 2;
 
 /// Where the entry code finds the stack.
 pub const STACK_TOP: usize = offset_of!(Cpu, stack_top);
+/// Where Arm's finds what the machine calls the CPU.
+#[cfg(target_arch = "arm")]
+pub const ID: usize = offset_of!(Cpu, id);
 
 // SAFETY: the stack's address is only a number to other CPUs, and the rest is `Sync`.
 unsafe impl Sync for Cpu {}
@@ -178,7 +180,6 @@ impl Cpu {
 
 /// What a CPU does that the boot CPU started, once it is set up as that one is (called by
 /// the architecture's code): say so, and run threads.
-#[cfg_attr(target_arch = "arm", expect(dead_code))] // TODO: the same on Arm (step 8).
 pub fn run_started() -> ! {
     let cpu = this();
     enter();
@@ -222,7 +223,6 @@ pub fn nudge(cpu: &Cpu) {
 
 /// Take another CPU's `nudge`. What thread to run is chosen on every way out of the kernel,
 /// so there is nothing to do for that.
-#[cfg_attr(target_arch = "arm", expect(dead_code))] // TODO: the same on Arm (step 8).
 pub fn on_nudge() {
     if !PANICKED.load(Ordering::Relaxed).is_null() {
         arch::halt();

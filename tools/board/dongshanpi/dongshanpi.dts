@@ -86,6 +86,12 @@
 		mstar,intc-no-eoi;
 	};
 
+	// Where the second CPU, which waits in the boot ROM, is to go on.
+	smpctrl@1f204000 {
+		compatible = "mstar,smpctrl";
+		reg = <0x1f204000 0x200>;
+	};
+
 	// Between the CPUs and memory: what they write has to be got out of its buffer before a
 	// device reads it.
 	l3bridge@1f204400 {

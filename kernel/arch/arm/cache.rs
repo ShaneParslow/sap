@@ -1,27 +1,30 @@
 //! Getting what was written out of the data cache, where it may still be, to those who don't
-//! look into it: the CPU's own instruction cache (`sync_code`), and devices
+//! look into it: the CPUs' instruction caches (`sync_code`), and devices
 //! (`empty_caches`).
 
 use core::arch::asm;
+
+use crate::cpu;
 
 /// From this many bytes on, the whole data cache is cleaned instead of the lines of
 /// what was written: as many as it has, or about.
 const WHOLE_FROM: usize = 32 << 10;
 
-/// Let the CPU execute what was just written to the `size` bytes of RAM at physical
-/// address `pa`: it may have fetched what was there before.
+/// Let all CPUs execute what was just written to the `size` bytes of RAM at physical
+/// address `pa`: they may have fetched what was there before.
 pub fn sync_code(pa: usize, size: usize) {
-    if size < WHOLE_FROM {
+    // Cleaning by address reaches what other CPUs' caches have of it too, the other doesn't.
+    if size < WHOLE_FROM || cpu::others().next().is_some() {
         clean_range(super::phys_to_virt(pa), size);
     } else {
         clean_all();
     }
 
-    // SAFETY: only forgets instructions that were fetched, all of them (ICIALLU), and
-    // what was predicted about branches (BPIALL), after the writes are where fetching
-    // sees them.
+    // SAFETY: only has all CPUs forget instructions that were fetched, all of them
+    // (ICIALLUIS), and what was predicted about branches (BPIALLIS), after the writes are
+    // where fetching sees them.
     unsafe {
-        asm!("dsb ish", "mcr p15, 0, {zero}, c7, c5, 0", "mcr p15, 0, {zero}, c7, c5, 6",
+        asm!("dsb ish", "mcr p15, 0, {zero}, c7, c1, 0", "mcr p15, 0, {zero}, c7, c1, 6",
              "dsb ish", "isb", zero = in(reg) 0, options(nostack));
     }
 }

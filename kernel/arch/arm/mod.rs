@@ -9,6 +9,7 @@ pub mod paging;
 pub mod program;
 mod psci;
 mod reboot_register;
+mod start_registers;
 pub mod timer;
 pub mod trap;
 mod write_buffer;
@@ -24,6 +25,7 @@ use core::arch::asm;
 use crate::cpu::{self, Cpu};
 use crate::devicetree;
 use crate::mm::{self, BootAllocator};
+use entry::Origin;
 
 /// Called by the entry code, running at the kernel's linked address on the boot page
 /// tables, with what may be the device tree's address and the image's physical address.
@@ -50,15 +52,16 @@ extern "C" fn arm_start(dtb: usize, image_pa: usize) -> ! {
     crate::clock::init(timer::frequency(&tree));
     timer::init();
 
-    let mut boot = devicetree::parse(dtb, cpu_number());
+    let mut boot = devicetree::parse(dtb, cpu_id());
     let reserved = boot.reserved.push(crate::paging::kernel_image());
     assert!(reserved, "boot: no room to reserve the kernel image");
     let controller = interrupts::find(&tree).into_iter().flatten();
     let others = interrupts::sigmastar::find(&tree).into_iter().flatten();
     let reboot = reboot_register::find(&tree);
     let write_buffer = write_buffer::find(&tree);
+    let start = start_registers::find(&tree);
     let devices = console.into_iter().chain(controller).chain(others);
-    for registers in devices.chain(reboot).chain(write_buffer) {
+    for registers in devices.chain(reboot).chain(write_buffer).chain(start) {
         boot.keep_device(registers);
     }
 
@@ -86,14 +89,6 @@ pub fn this_cpu() -> &'static Cpu {
     unsafe { &*cpu }
 }
 
-/// This CPU's number, as the device tree has it: its affinity (MPIDR).
-fn cpu_number() -> usize {
-    let affinity: usize;
-    // SAFETY: only reads MPIDR.
-    unsafe { asm!("mrc p15, 0, {}, c0, c0, 5", out(reg) affinity, options(nomem, nostack)) };
-    affinity & 0xff_ffff
-}
-
 /// The number of the CPU that this runs on, as the device tree has it: its place in the
 /// machine, from MPIDR.
 fn cpu_id() -> usize {
@@ -103,22 +98,43 @@ fn cpu_id() -> usize {
     id & 0xff_ffff
 }
 
-/// Whether the kernel can run on the CPU that `node` describes.
-///
-/// TODO: all of them (design/multicore.md in sap-docs, step 8). None is, but the one that
-/// boots, so `start_cpu` and `interrupt_cpu` aren't called yet.
-pub fn is_usable_cpu(_node: &fdt::standard_nodes::Cpu) -> bool {
-    false
+/// Whether the kernel can run on the CPU that `node` describes: if it knows how to start
+/// it, which is through the firmware, or by registers for that.
+pub fn is_usable_cpu(node: &fdt::standard_nodes::Cpu) -> bool {
+    if start_registers::is_for(node.ids().first()) {
+        return true;
+    }
+    let method = node.property("enable-method");
+    let method = method.and_then(|method| method.as_str());
+    method == Some("psci") && psci::is_there()
 }
 
-/// Start the CPU that `cpu` is for. Returns whether that worked.
-pub fn start_cpu(_cpu: &'static Cpu) -> bool {
-    false
+/// Start the CPU that `cpu` is for, which is off until now. Returns whether that worked; it
+/// comes some time later (`arm_start_other`).
+pub fn start_cpu(cpu: &'static Cpu) -> bool {
+    if start_registers::is_for(cpu.id()) {
+        start_registers::start_cpu(entry::prepare_other(cpu, Origin::BootRom));
+        return true;
+    }
+    psci::start_cpu(cpu.id(), entry::prepare_other(cpu, Origin::Firmware))
+}
+
+/// The entry code calls this on a CPU that `start_cpu` started, with its `Cpu`, running at
+/// the kernel's linked address on the boot page tables. Sets the CPU up as `arm_start` does
+/// the first.
+#[unsafe(no_mangle)]
+extern "C" fn arm_start_other(cpu: &'static Cpu) -> ! {
+    set_this_cpu(cpu);
+    crate::paging::activate_kernel();
+    trap::init();
+    interrupts::init_own();
+    timer::init();
+    cpu::run_started()
 }
 
 /// Interrupt the CPU of `cpu` (`cpu::nudge`).
-pub fn interrupt_cpu(_cpu: &Cpu) {
-    unreachable!("only one CPU is started")
+pub fn interrupt_cpu(cpu: &Cpu) {
+    interrupts::interrupt_cpu(cpu);
 }
 
 /// Resume a thread in user mode with the registers in `context`.

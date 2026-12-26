@@ -20,9 +20,9 @@
 //! Some boards have controllers of the maker's own between their devices and this one
 //! (`sigmastar`).
 //!
-//! Lines of devices interrupt the CPU that booted, and any CPU may turn them on again.
-//!
-//! TODO: the other CPUs' interfaces (design/multicore.md in sap-docs, step 8).
+//! Lines of devices interrupt the CPU that booted, and any CPU may turn them on again. The
+//! registers for a CPU's own lines are at the same addresses for each, which reaches its own
+//! there.
 
 pub mod sigmastar;
 
@@ -31,6 +31,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use fdt::Fdt;
 
 use crate::boot::Region;
+use crate::cpu::{self, Cpu};
 
 /// The names it goes by in device trees.
 const COMPATIBLE: [&str; 4] = [
@@ -42,13 +43,16 @@ const COMPATIBLE: [&str; 4] = [
 
 /// The first line that a device can have.
 pub const FIRST_LINE: usize = 32;
+/// The line, one of a CPU's own, that another CPU raises to interrupt it (`crate::cpu::nudge`).
+const NUDGE: usize = 0;
 /// The controller has no lines from this number on; it says "none" with those.
 const MAX_LINES: usize = 1020;
 
 // The distributor's registers, all 32 bits: whether it is on; how many lines there are;
 // a bit per line to turn it on, off, and to forget that it waits; a byte per line for its
 // priority and for the CPUs it interrupts; and two bits per line for whether it stays
-// raised until the device is dealt with, or only says so once.
+// raised until the device is dealt with, or only says so once. Writing the last one raises
+// one of the first 16 lines of other CPUs: its number, and a bit for each CPU from bit 16 on.
 const CONTROL: usize = 0x000;
 const TYPE: usize = 0x004;
 const SET_ENABLE: usize = 0x100;
@@ -56,6 +60,7 @@ const CLEAR_ENABLE: usize = 0x180;
 const PRIORITY: usize = 0x400;
 const TARGETS: usize = 0x800;
 const CONFIGURATION: usize = 0xc00;
+const INTERRUPT_CPUS: usize = 0xf00;
 
 // The interface's: whether it is on; the priority that interrupts must be above, all if
 // it is the lowest; the line that interrupts, taking it; and that it was dealt with.
@@ -72,6 +77,10 @@ const PRIORITY_ALL: u32 = 0xa0a0_a0a0;
 static DISTRIBUTOR: AtomicUsize = AtomicUsize::new(0);
 static INTERFACE: AtomicUsize = AtomicUsize::new(0);
 static LINE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Which CPU each of the interfaces belongs to: one more than its id, or 0 while it isn't
+/// known. The controller has no more than these.
+static OWNERS: [AtomicUsize; 8] = [const { AtomicUsize::new(0) }; 8];
 
 /// Find the controller in the device tree. Returns where its registers are, the
 /// distributor's and the interface's, for the caller to map; none if the machine has no
@@ -92,8 +101,8 @@ pub fn find(tree: &Fdt<'static>) -> Option<[Region; 2]> {
     Some(parts)
 }
 
-/// Turn every line off, and let the controller interrupt this CPU. Call once its
-/// registers are mapped.
+/// Turn every line off, and let the controller interrupt this CPU. Call on the boot CPU, once
+/// the registers are mapped.
 pub fn init() {
     if DISTRIBUTOR.load(Ordering::Relaxed) == 0 {
         return;
@@ -103,10 +112,10 @@ pub fn init() {
     LINE_COUNT.store((words * 32).min(MAX_LINES), Ordering::Relaxed);
 
     write(&DISTRIBUTOR, CONTROL, 0);
-    for word in 0..words {
+    for word in 1..words {
         write(&DISTRIBUTOR, CLEAR_ENABLE + word * 4, u32::MAX);
     }
-    for word in 0..words * 8 {
+    for word in FIRST_LINE / 4..words * 8 {
         write(&DISTRIBUTOR, PRIORITY + word * 4, PRIORITY_ALL);
     }
 
@@ -123,9 +132,44 @@ pub fn init() {
     write(&DISTRIBUTOR, CONTROL, 1);
 
     sigmastar::init();
+    init_own();
+}
+
+/// Turn this CPU's own lines off but the one for other CPUs, and let the controller interrupt
+/// it. Each CPU calls this for itself, after `init`.
+pub fn init_own() {
+    if DISTRIBUTOR.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+
+    write(&DISTRIBUTOR, CLEAR_ENABLE, u32::MAX);
+    for word in 0..FIRST_LINE / 4 {
+        write(&DISTRIBUTOR, PRIORITY + word * 4, PRIORITY_ALL);
+    }
+
+    // A bit for its interface, unless the machine has only one.
+    let interface = (read(&DISTRIBUTOR, TARGETS) & 0xff).trailing_zeros();
+    if let Some(owner) = OWNERS.get(interface as usize) {
+        owner.store(cpu::this().id() + 1, Ordering::Relaxed);
+    }
+    enable_own(NUDGE);
 
     write(&INTERFACE, PRIORITY_MASK, 0xff);
     write(&INTERFACE, INTERFACE_CONTROL, 1);
+}
+
+/// Interrupt the CPU of `cpu`, another one, by the line for that. What was written before,
+/// it sees when it takes the interrupt.
+pub fn interrupt_cpu(cpu: &Cpu) {
+    let id = cpu.id() + 1;
+    let is_its = |owner: &AtomicUsize| owner.load(Ordering::Relaxed) == id;
+    let interface = OWNERS.iter().position(is_its);
+    let interface = interface.expect("interrupts: a CPU without an interface");
+
+    // SAFETY: only orders what was written before the write to the controller.
+    unsafe { core::arch::asm!("dsb ishst", options(nostack)) };
+    let to_it = 1 << (16 + interface) | NUDGE as u32;
+    write(&DISTRIBUTOR, INTERRUPT_CPUS, to_it);
 }
 
 /// How many lines there are, counting the CPU's own; 0 without a controller.
@@ -155,8 +199,8 @@ pub fn disable(line: usize) {
 }
 
 /// Take an interrupt: the line that raised it, which can't again until it is completed.
-/// None if there is no interrupt after all, or it is one of the CPU's own (the timer's,
-/// which came in this moment and interrupts again).
+/// None if there is no interrupt after all, or it is one of the CPU's own: another CPU's,
+/// which this deals with, or the timer's, which came in this moment and interrupts again.
 pub fn claim() -> Option<usize> {
     let taken = read(&INTERFACE, ACKNOWLEDGE);
     let line = (taken & 0x3ff) as usize;
@@ -169,6 +213,9 @@ pub fn claim() -> Option<usize> {
         set_bit(CLEAR_ENABLE, line);
     }
     write(&INTERFACE, END, taken);
+    if line == NUDGE {
+        cpu::on_nudge();
+    }
     is_device.then_some(line)
 }
 

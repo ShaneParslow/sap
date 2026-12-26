@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Build sap for the DongshanPi One (SigmaStar SSD202D, two Cortex-A7 of which sap uses one,
-# 128 MiB): the Arm kernel in release mode, as for QEMU, the board's device tree, and the
-# program that receives both there (receiver.rs). Everything goes to
-# target/board/dongshanpi/; run.py boots it. Extra arguments go to cargo build.
+# Build sap for the DongshanPi One (SigmaStar SSD202D, two Cortex-A7, 128 MiB): the Arm
+# kernel in release mode, as for QEMU, the board's device tree, and the program that receives
+# both there (receiver.rs). Everything goes to target/board/dongshanpi/; run.py boots it.
+# Extra arguments go to cargo build.
 #
 # Needs dtc (`nix develop` has it).
 set -euo pipefail

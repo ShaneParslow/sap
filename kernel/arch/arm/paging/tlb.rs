@@ -8,7 +8,8 @@
 //!
 //! The hardware reads page tables as another CPU would, through the caches: a barrier
 //! (`dsb`) before each flush makes what was written to them visible to it, and one after
-//! waits until the flush is done.
+//! waits until the flush is done. A flush is for all CPUs: the hardware tells the others,
+//! without interrupting them.
 
 use core::arch::asm;
 
@@ -75,25 +76,34 @@ pub fn activate(root: usize, asid: u16) {
              options(nostack));
     }
     if hardware == 0 {
-        flush_asid(asid);
+        flush_shared_asid();
     }
 }
 
-/// Flush the TLB entry for `va` in address space `asid`.
-pub fn flush_page(asid: u16, va: usize) {
-    let page = va & !0xfff | hardware_asid(asid);
-    // SAFETY: only drops cached translations: TLBIMVA, of one address.
+/// Flush what this CPU has in the TLB for ASID 0, which several address spaces share.
+fn flush_shared_asid() {
+    // SAFETY: only drops cached translations: TLBIASID, of one address space, on this CPU.
     unsafe {
-        asm!("dsb ish", "mcr p15, 0, {}, c8, c7, 1", "dsb ish", "isb", in(reg) page,
+        asm!("dsb ish", "mcr p15, 0, {}, c8, c7, 2", "dsb ish", "isb", in(reg) 0,
              options(nostack));
     }
 }
 
-/// Flush every TLB entry of address space `asid` (before it is reused).
-pub fn flush_asid(asid: u16) {
-    // SAFETY: only drops cached translations: TLBIASID, of one address space.
+/// Flush the TLB entry for `va` in address space `asid`, on all CPUs.
+pub fn flush_page(asid: u16, va: usize) {
+    let page = va & !0xfff | hardware_asid(asid);
+    // SAFETY: only drops cached translations: TLBIMVAIS, of one address.
     unsafe {
-        asm!("dsb ish", "mcr p15, 0, {}, c8, c7, 2", "dsb ish", "isb",
+        asm!("dsb ish", "mcr p15, 0, {}, c8, c3, 1", "dsb ish", "isb", in(reg) page,
+             options(nostack));
+    }
+}
+
+/// Flush every TLB entry of address space `asid`, on all CPUs (before it is reused).
+pub fn flush_asid(asid: u16) {
+    // SAFETY: only drops cached translations: TLBIASIDIS, of one address space.
+    unsafe {
+        asm!("dsb ish", "mcr p15, 0, {}, c8, c3, 2", "dsb ish", "isb",
              in(reg) hardware_asid(asid), options(nostack));
     }
 }
