@@ -62,9 +62,10 @@ pub struct Parent {
     pub scratch: usize,
     /// Every address a program may use is below this (`sap_process::Startup`).
     pub user_end: usize,
-    /// Ticks per second of the time counter, and what the machine offers
-    /// (`sap_process::startup_flags`), passed on in startup records.
+    /// Ticks per second of the time counter, how many CPUs there are, and what the
+    /// machine offers (`sap_process::startup_flags`), passed on in startup records.
     pub timer_hz: u64,
+    pub cpus: usize,
     pub flags: usize,
 }
 
@@ -73,6 +74,9 @@ pub struct Launch<'a> {
     pub priority: usize,
     /// The highest priority the process may give its own threads.
     pub max_priority: usize,
+    /// The number of the CPU it runs on, and its other threads if it doesn't say
+    /// otherwise; none is the caller's.
+    pub cpu: Option<usize>,
     /// log2 of the number of slots in the process's CNode.
     pub cnode_radix: usize,
     /// Size of the main thread's stack, in pages.
@@ -104,10 +108,11 @@ pub enum Give {
 }
 
 /// The defaults: no spare untyped, no parent, no imports, a 64-slot CNode, a
-/// 16 KiB stack and no right to raise priorities.
+/// 16 KiB stack, no right to raise priorities, and the caller's CPU.
 pub const LAUNCH: Launch<'static> = Launch {
     priority: 0,
     max_priority: 0,
+    cpu: None,
     cnode_radix: DEFAULT_CNODE_RADIX,
     stack_pages: DEFAULT_STACK_PAGES,
     spare_bits: None,
@@ -345,6 +350,7 @@ pub fn load(
 
     let record = Startup {
         timer_hz: parent.timer_hz,
+        cpus: parent.cpus,
         flags: parent.flags,
         ipc_buffer: layout.ipc_buffer,
         stack: AddressRange {
@@ -381,6 +387,9 @@ pub fn load(
     tcb::configure(thread, guarded, root, Some((buffer, layout.ipc_buffer)))?;
     tcb::set_priority(thread, parent.authority, launch.priority)?;
     tcb::set_mc_priority(thread, parent.authority, launch.max_priority)?;
+    if let Some(cpu) = launch.cpu {
+        tcb::set_cpu(thread, cpu)?;
+    }
     let mut regs = [0; reg::COUNT];
     regs[reg::PC] = LOAD_BASE.wrapping_add(image.entry());
     regs[reg::SP] = layout.stack_top;

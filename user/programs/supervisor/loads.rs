@@ -55,6 +55,8 @@ pub struct Load {
     imports: usize,
     has_image: bool,
     running: usize,
+    /// The number of the CPU it is to run on.
+    cpu: usize,
 }
 
 /// The memory of an instance that is gone, which the loader may still have mapped.
@@ -92,6 +94,12 @@ impl Supervisor {
         });
         let capabilities = capabilities.inspect_err(|_| drop_original(running))?;
 
+        // Each on the next CPU, whatever they do.
+        // TODO: scheduling as something to decide, by whom isn't clear yet
+        // (design/kernel.md in sap-docs, on scheduling).
+        let cpu = self.next_cpu;
+        self.next_cpu = (cpu + 1) % self.cpus;
+
         self.next_load += 1;
         self.loads.push(Load {
             number,
@@ -101,6 +109,7 @@ impl Supervisor {
             imports: given.imports,
             has_image: given.has_image,
             running,
+            cpu,
         });
         notification::signal(self.loader).expect("supervisor: signal the loader");
         Ok(number)
@@ -220,6 +229,7 @@ impl Supervisor {
         run.give_capabilities(gives, Give::copy(load.capabilities));
         run.set_imports(load.imports as u32);
         run.set_has_image(load.has_image);
+        run.set_cpu(load.cpu as u32);
 
         let index = self.loading(number).ok_or(StartError::BadComponent)?;
         self.instance(index).component.read(|component| {

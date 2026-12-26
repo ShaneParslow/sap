@@ -128,6 +128,8 @@ use watchdog::check_watchdog;
 /// root task.
 struct Env {
     timer_hz: u64,
+    /// How many CPUs there are.
+    cpus: usize,
     /// `sap_process::startup_flags`, passed on to processes the checks start.
     flags: usize,
     /// The end of the addresses that programs may use.
@@ -216,6 +218,7 @@ fn env(startup: &'static Startup) -> Result<Env, capnp::Error> {
     };
     Ok(Env {
         timer_hz: startup.timer_hz,
+        cpus: startup.cpus,
         flags: startup.flags,
         user_end: startup.user_end,
         empty: SlotRange {
@@ -298,7 +301,7 @@ fn sap_main(a0: usize, _: usize, _: usize) -> ! {
 fn check_runtime(info: &Env) {
     check_addresses(info);
     check_slots(info);
-    check_threads();
+    check_threads(info.cpus);
     check_timers(info);
     check_process(info);
     check_word_echo(info);

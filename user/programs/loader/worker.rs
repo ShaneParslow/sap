@@ -40,6 +40,7 @@ pub struct Shared {
     /// For the startup records of processes.
     pub user_end: usize,
     pub timer_hz: u64,
+    pub cpus: usize,
     pub flags: usize,
     pub pool: Mutex<Pool>,
 }
@@ -56,6 +57,7 @@ impl Shared {
             scratch,
             user_end: self.user_end,
             timer_hz: self.timer_hz,
+            cpus: self.cpus,
             flags: self.flags,
         }
     }
@@ -105,6 +107,7 @@ struct Run {
     native: Option<Native>,
     priority: usize,
     max_priority: usize,
+    cpu: usize,
 }
 
 /// What `Native` in `native.capnp` says.
@@ -243,6 +246,7 @@ impl Worker {
             native: read_native(run),
             priority: run.get_priority() as usize,
             max_priority: run.get_max_priority() as usize,
+            cpu: run.get_cpu() as usize,
         })
     }
 
@@ -304,6 +308,7 @@ impl Worker {
             // The kernel holds priorities to this thread's own maximum.
             priority: run.priority,
             max_priority: run.max_priority,
+            cpu: Some(run.cpu),
             cnode_radix: native.cnode_radix,
             stack_pages: native.stack_pages,
             spare_bits: None,

@@ -202,6 +202,9 @@ pub mod startup_flags {
 pub struct Startup {
     /// Ticks per second of the time counter.
     pub timer_hz: u64,
+    /// How many CPUs the machine has, for the program to spread its threads over. They are
+    /// numbered from 0 on.
+    pub cpus: usize,
     /// What the machine offers (`startup_flags`).
     pub flags: usize,
     pub ipc_buffer: usize,

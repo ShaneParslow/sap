@@ -17,8 +17,9 @@ const OBJECTS: usize = 200;
 const THREADS: usize = 3;
 const ITEMS: usize = 1000;
 
-/// Have several threads take numbers from one queue and put their squares in another.
-pub fn check_threads() {
+/// Have several threads, on `cpus` CPUs, take numbers from one queue and put their squares
+/// in another.
+pub fn check_threads(cpus: usize) {
     let mut pool = Pool::new(object::NOTIFICATION);
     check_pool(&mut pool);
 
@@ -29,7 +30,7 @@ pub fn check_threads() {
 
     // It has the priority of the program, whose maximum is as high.
     let mut threads = Threads::new(4, 255);
-    for _ in 0..THREADS {
+    for index in 0..THREADS {
         let (from, to) = (numbers.clone(), squares.clone());
         let work = move || -> ! {
             loop {
@@ -37,7 +38,8 @@ pub fn check_threads() {
                 to.add(number * number);
             }
         };
-        threads.start(Box::new(work)).expect("a thread");
+        let started = threads.start_on(index % cpus, Box::new(work));
+        started.expect("a thread");
     }
     assert_eq!(threads.started(), THREADS);
 

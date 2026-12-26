@@ -143,6 +143,7 @@ pub fn check_process(info: &Env) {
         scratch,
         user_end: info.user_end,
         timer_hz: info.timer_hz,
+        cpus: info.cpus,
         flags: info.flags,
     };
     let mut slots = Slots {
@@ -607,6 +608,21 @@ pub fn finish(handle: usize) {
     finished.expect("finish");
 }
 
+/// How long it takes from starting `component`, whose export counts its calls, with
+/// `passed` until it answers one, in units of the time counter: for doing something at all
+/// stages of that.
+pub fn time_to_start(info: &Env, component: &Component, passed: &[usize]) -> u64 {
+    let begun = sys::time();
+    let (handle, service) = start(info, component, passed).expect("start");
+    assert_eq!(count(service), Ok(1), "it runs");
+    let took = sys::time() - begun;
+
+    stop(handle);
+    assert_eq!(wait(handle), Ok(Ended::Stopped));
+    slots::free_range(handle, 2);
+    took
+}
+
 /// Let others run for `ticks` of the time counter.
 pub fn yield_for(ticks: u64) {
     let start = sys::time();
@@ -819,6 +835,7 @@ pub fn check_finish(info: &Env) {
     // Its calls once it is asked still reach the server, whichever was added first and
     // however far they have come in starting. How it ended is how the composition did.
     let mut finished = 0;
+    let took = time_to_start(info, &server, &[]);
     for turn in 0..16 {
         let (cap, handle) = compose(info, &[]).expect("compose");
         let members = if turn % 2 == 0 {
@@ -830,9 +847,8 @@ pub fn check_finish(info: &Env) {
             assert_eq!(add(cap, member), Ok(()), "a member");
         }
         assert_eq!(enact(cap), Ok(()), "enact");
-        for _ in 0..turn * 4 {
-            sys::yield_now();
-        }
+        // In the end it has three times as long as one of them needs.
+        yield_for(took * turn / 5);
         finish(handle);
         let late = slot(cap).identify();
         assert!(late.is_err(), "it takes no more members");
@@ -1289,11 +1305,10 @@ fn check_unstartable(info: &Env) {
         on_end: OnEnd::Restart,
         ..Component::new("stopped", &info.peer_hash, &bootstrap[..len])
     };
-    for yields in 0..60 {
+    let took = time_to_start(info, &served, &[]);
+    for turn in 0..60 {
         let (handle, _) = start(info, &served, &[]).expect("start");
-        for _ in 0..yields {
-            sys::yield_now();
-        }
+        yield_for(took * turn / 45);
         stop(handle);
         assert_eq!(wait(handle), Ok(Ended::Stopped), "stopped early");
         assert_eq!(used(), before, "its memory comes back");

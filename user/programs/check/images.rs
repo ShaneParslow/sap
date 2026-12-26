@@ -13,7 +13,7 @@ use crate::catalogs::check_catalogs;
 use crate::channels::wait_until_used;
 use crate::installed::{check_installed, check_uses};
 use crate::processes::{Component, Ended, Mode, PEER, To, count, crash, peer_bootstrap};
-use crate::processes::{start, stop, wait};
+use crate::processes::{start, stop, time_to_start, wait, yield_for};
 use crate::store::Client;
 
 /// Where the image comes from in all of these: the first capability passed.
@@ -212,11 +212,10 @@ fn check_stops(info: &Env, stored: &Stored) {
     assert_eq!(wait(handle), Ok(Ended::Stopped));
     slots::free_range(handle, 2);
 
-    for yields in 0..60 {
+    let took = time_to_start(info, &serves, &[stored.blob]);
+    for turn in 0..60 {
         let (handle, _) = start(info, &serves, &[stored.blob]).expect("start");
-        for _ in 0..4 * yields {
-            sys::yield_now();
-        }
+        yield_for(took * turn / 45);
         stop(handle);
         assert_eq!(wait(handle), Ok(Ended::Stopped), "stopped early");
         slots::free_range(handle, 2);

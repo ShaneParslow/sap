@@ -70,8 +70,19 @@ impl Threads {
         self.started
     }
 
-    /// Start one that does `run`. What it takes comes from the program's account.
+    /// Start one that does `run`, on the CPU of the thread that calls this. What it takes
+    /// comes from the program's account.
     pub fn start(&mut self, run: Run) -> Result<(), Error> {
+        self.start_placed(run, None)
+    }
+
+    /// The same on the CPU with the number `cpu`, below the startup record's `cpus`.
+    pub fn start_on(&mut self, cpu: usize, run: Run) -> Result<(), Error> {
+        self.start_placed(run, Some(cpu))
+    }
+
+    /// `start_on`, or `start` if there is no `cpu`.
+    fn start_placed(&mut self, run: Run, cpu: Option<usize>) -> Result<(), Error> {
         let frames = self.stack_pages + 1;
         // An address that nothing is mapped at is below the stack, and below the IPC
         // buffer after it.
@@ -84,7 +95,7 @@ impl Threads {
         let chunk = account::allocate(process_slot::ACCOUNT, size_bits, slot(first));
         let chunk = chunk.inspect_err(|_| slots::free_range(first, 2 + frames))?;
 
-        let made = self.start_in(first, frames, &place, run);
+        let made = self.start_in(first, frames, &place, run, cpu);
         match made {
             Ok(()) => {
                 // It runs for as long as the program, on this stack.
@@ -101,13 +112,14 @@ impl Threads {
     }
 
     /// Start one in the memory in slot `first`, using the empty ones after it, with its
-    /// stack at `place`.
+    /// stack at `place`, on `cpu` if that is given.
     fn start_in(
         &self,
         first: usize,
         frames: usize,
         place: &Addresses,
         run: Run,
+        cpu: Option<usize>,
     ) -> Result<(), Error> {
         let thread = first + 1;
         let stack = first + 2;
@@ -126,6 +138,9 @@ impl Threads {
         let (cnode, vspace) = (process_slot::CNODE, process_slot::VSPACE);
         tcb::configure(thread, cnode, vspace, Some((buffer, buffer_at)))?;
         tcb::set_priority(thread, process_slot::TCB, self.priority)?;
+        if let Some(cpu) = cpu {
+            tcb::set_cpu(thread, cpu)?;
+        }
         // As for the first one: the program ends if it fails.
         tcb::set_fault_handler(thread, Some(process_slot::PARENT))?;
 

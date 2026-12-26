@@ -57,6 +57,8 @@ struct Run {
   # Its thread's priority, and the highest it may give its own threads.
   priority @7 :UInt8;
   maxPriority @8 :UInt8;
+  # The number of the CPU it runs on, with all its threads that it puts on no other.
+  cpu @11 :UInt32;
 }
 
 # One component, to the loader. It is the loader's until it was handed over or failed;

@@ -111,7 +111,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
         memory,
         import(bootstrap.get_endpoint()),
         import(bootstrap.get_loader()),
-        startup.timer_hz,
+        startup,
     ));
 
     // Into slots like other instances'.
@@ -153,7 +153,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
 impl Objects {
     /// Make those it lacks from the untyped memory `memory`, so that this thread hears of
     /// the notification's signals while it receives on `endpoint`.
-    fn new(memory: usize, endpoint: usize, loader: usize, timer_hz: u64) -> Self {
+    fn new(memory: usize, endpoint: usize, loader: usize, startup: &Startup) -> Self {
         let notification = new_object(memory, object::NOTIFICATION, 0);
         let notification = notification.expect("supervisor: its notification");
         let bound = tcb::bind_notification(process_slot::TCB, notification);
@@ -170,7 +170,8 @@ impl Objects {
             timer,
             memory,
             loader,
-            timer_hz,
+            timer_hz: startup.timer_hz,
+            cpus: startup.cpus,
         }
     }
 }

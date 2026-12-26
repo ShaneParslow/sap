@@ -74,12 +74,9 @@ pub fn check_opened(info: &Env) {
 /// Wait until check's account has `expected` bytes in use: a server lets go of
 /// a client that is gone in its own time.
 pub fn wait_until_used(info: &Env, expected: u64) {
-    const TRIES: usize = 100_000;
+    let end = sys::time() + 10 * info.timer_hz;
     let used = || account::usage(info.account).expect("check's account").used;
-    for _ in 0..TRIES {
-        if used() == expected {
-            return;
-        }
+    while used() != expected && sys::time() < end {
         yield_now();
     }
     assert_eq!(used(), expected, "the memory in use");
@@ -184,8 +181,8 @@ fn check_deadlines(info: &Env) {
     wait_until_used(info, before);
 }
 
-/// All kinds of calls to a server that answers, before the deadline; and one
-/// whose answer comes too late, which the next call doesn't take for its own.
+/// All kinds of calls to a server that answers, before the deadline; and some
+/// whose answers come too late, which the next call doesn't take for its own.
 fn with_deadlines(info: &Env, room: &Room, server: usize, buffer: &mut [u64], window: Window) {
     let opened = room.open(0, server, buffer).expect("a channel");
     let mut connection = opened.connect(window, Stash::none());
@@ -209,17 +206,30 @@ fn with_deadlines(info: &Env, room: &Room, server: usize, buffer: &mut [u64], wi
     let object = object.expect("adopt");
     check_calls_on(&mut connection, &object);
 
+    // A server on another CPU may have answered by the time that this one looks: then it
+    // is the answer to this call. A call that was given up doesn't stay open.
     connection.set_deadline(Some(0));
-    let mut client = calls::Client(connection.object(&object));
-    let late = client.add(&mut memory, |mut params, _| params.set_a(1000));
-    assert_eq!(late.map(drop), Err(Error::TimedOut), "an answer too late");
-
-    // Nor does a call that was started and given up stay open.
-    for _ in 0..2 * OPEN_CALLS {
+    let mut late = 0;
+    let mut number = 0;
+    while late < 2 * OPEN_CALLS {
+        number += 1;
         let mut client = calls::Client(connection.object(&object));
-        let started = client.start_add(&mut memory, |mut params, _| params.set_a(1000));
-        let late = connection.wait(started.expect("start"), &mut memory);
-        assert_eq!(late.map(drop), Err(Error::TimedOut), "an answer too late");
+        let result = if number % 2 == 0 {
+            client.add(&mut memory, |mut params, _| params.set_a(number))
+        } else {
+            let started = client.start_add(&mut memory, |mut params, _| params.set_a(number));
+            connection.wait(started.expect("start"), &mut memory)
+        };
+        match result {
+            Ok(sum) => {
+                let sum = sum.get().expect("a sum").get_sum();
+                assert_eq!(sum, u64::from(number), "the answer to another call");
+            }
+            Err(error) => {
+                assert_eq!(error, Error::TimedOut, "an answer too late");
+                late += 1;
+            }
+        }
     }
     connection.set_deadline(None);
     check_calls_on(&mut connection, &object);

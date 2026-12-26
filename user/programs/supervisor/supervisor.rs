@@ -92,8 +92,9 @@ pub struct Objects {
     pub memory: usize,
     /// The loader's notification.
     pub loader: usize,
-    /// Ticks per second of the time counter.
+    /// Ticks per second of the time counter, and how many CPUs there are.
     pub timer_hz: u64,
+    pub cpus: usize,
 }
 
 /// The supervisor's state. Capabilities are named by their slots in its
@@ -111,6 +112,10 @@ pub struct Supervisor {
     /// The untyped memory that its own objects are made from.
     pub memory: usize,
     pub timer_hz: u64,
+    /// How many CPUs there are, and which one the next component runs on: they take turns
+    /// (`crate::loads`).
+    pub cpus: usize,
+    pub next_cpu: usize,
 
     /// The capabilities it holds, by name, for compositions to route from.
     pub held: Vec<(String, usize)>,
@@ -176,6 +181,9 @@ impl Supervisor {
             outgoing,
             memory: objects.memory,
             timer_hz: objects.timer_hz,
+            cpus: objects.cpus,
+            // This one's own is busy enough while others start.
+            next_cpu: 1 % objects.cpus,
             held: Vec::new(),
             grants: Vec::new(),
             servers: Vec::new(),

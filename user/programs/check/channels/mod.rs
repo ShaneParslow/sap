@@ -32,6 +32,7 @@ pub use supervisor::check_supervisor_channel;
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use sap_channel::{Capabilities, Channel, End, MAX_CAPABILITIES, SLOT_BITS, signal};
 use sap_loader::{self as loader, Give, LAUNCH, Launch, Parent, Slots};
@@ -60,7 +61,12 @@ struct Resources {
     slots: Slots,
     /// Where any of it is mapped. The first is for the loader (`Parent::scratch`).
     addresses: Vec<Addresses>,
+    /// The CPU that the peer runs on; none is check's own.
+    cpu: Option<usize>,
 }
+
+/// How many resources there were, so that the peers take turns on the CPUs.
+static TAKEN: AtomicUsize = AtomicUsize::new(0);
 
 /// A channel to a peer, and the peer's endpoint for page transfers.
 struct Connection<'b> {
@@ -85,6 +91,7 @@ fn connect_peer<'b>(
         parent,
         slots,
         addresses,
+        cpu,
     } = resources;
     let mut take = || {
         slots.next += 1;
@@ -179,6 +186,7 @@ fn connect_peer<'b>(
         parent_endpoint: Some(parent_ep),
         imports: &imports,
         bootstrap: &bootstrap[..len],
+        cpu: *cpu,
         ..LAUNCH
     };
     let peer = loader::load(PEER, parent, slots, &launch).expect("load the peer");
@@ -304,6 +312,7 @@ fn channel_resources(info: &Env) -> Resources {
         scratch: scratch.start(),
         user_end: info.user_end,
         timer_hz: info.timer_hz,
+        cpus: info.cpus,
         flags: info.flags,
     };
     let slots = Slots {
@@ -314,5 +323,6 @@ fn channel_resources(info: &Env) -> Resources {
         parent,
         slots,
         addresses: vec![scratch],
+        cpu: Some(TAKEN.fetch_add(1, Ordering::Relaxed) % info.cpus),
     }
 }

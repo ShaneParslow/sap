@@ -165,8 +165,8 @@ pub fn check_heap(info: &Env) {
     assert_eq!(used_after, used, "nor taken from the account");
     drop(blocks);
 
-    // Two threads allocating at once. They share the main thread's priority, so the
-    // timer interleaves them, sometimes while one holds the lock.
+    // Two threads allocating at once: on two CPUs, or, if there is one, interleaved by the
+    // timer, as they share the main thread's priority, sometimes while one holds the lock.
     let parent = untyped_at_least(info, 18);
     let done = slots::alloc_range(3).expect("slots");
     expect(
@@ -185,6 +185,8 @@ pub fn check_heap(info: &Env) {
         let thread_slots = slots::alloc_range(SPAWN_SLOTS).expect("slots");
         let args = [which, badged, thread_slots];
         stacks.push(spawn(parent, thread_slots, heap_worker, args));
+        let placed = tcb::set_cpu(thread_slots, which % info.cpus);
+        expect("a CPU for it", placed, Ok(()));
     }
     let mut finished = 0;
     while finished != 0b11 {

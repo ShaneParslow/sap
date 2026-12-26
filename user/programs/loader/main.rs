@@ -64,6 +64,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
         asid_pool: import(bootstrap.get_asid_pool()),
         user_end: startup.user_end,
         timer_hz: startup.timer_hz,
+        cpus: startup.cpus,
         flags: startup.flags,
         pool: Mutex::new(Pool::new()),
     });

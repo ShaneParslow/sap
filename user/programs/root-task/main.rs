@@ -117,6 +117,7 @@ fn sap_main(boot_info: usize, _: usize, _: usize) -> ! {
         scratch: scratch.start(),
         user_end: info.user_end,
         timer_hz: info.timer_hz,
+        cpus: info.cpus,
         flags: if info.cheri != 0 {
             startup_flags::CHERI
         } else {

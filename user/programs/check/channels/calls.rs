@@ -77,6 +77,8 @@ pub fn check_calls(info: &Env) {
 /// that it is gone first.
 fn check_gone_client(info: &Env, buffer: &mut [u64]) {
     let mut resources = channel_resources(info);
+    // So that it doesn't run before check waits.
+    resources.cpu = None;
     let peer = connect_peer(&mut resources, Mode::ServeCalls, 1, buffer);
     let test = Test::new(&mut resources, peer.ep);
     let given = test.make(0, 60);
