@@ -9,8 +9,11 @@ use alloc::vec::Vec;
 
 use sap_interfaces::ethernet_capnp::ethernet_device::{receive_results, send_results};
 use sap_interfaces::rpc::ethernet_device::Client;
-use sap_rpc::{Asker, CALL_WORDS, Error, Import, Question};
-use sap_rt::channels::MAX_ANSWER;
+use sap_rpc::{Asker, CALL_WORDS, Error, Import, Question, Window};
+use sap_rt::channels::{self, MAX_ANSWER, Room};
+use sap_rt::endpoint::Give;
+use sap_rt::println;
+use sap_rt::slots::OwnedSlot;
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::time::Instant;
 
@@ -18,10 +21,15 @@ use smoltcp::time::Instant;
 /// has.
 const MOST: usize = 32;
 
-/// A channel to the device's driver, and what is on its way there and back.
+/// A channel to the device's driver, and what is on its way there and back. The driver may be
+/// started again, after a failure: what was on its way is lost then, as frames may be on any
+/// network, and the link goes on with the new one.
 pub struct Link<'b> {
-    asker: Asker<'b>,
-    device: Import,
+    /// Where the channel is, and the capability to the device that it is for.
+    room: &'b Room,
+    server: OwnedSlot,
+    /// The channel, and the device on it. None only while there is no driver.
+    channel: Option<(Asker<'b>, Import)>,
     /// Frames, the first one first.
     arrived: VecDeque<Vec<u8>>,
     leaving: VecDeque<Vec<u8>>,
@@ -36,33 +44,86 @@ pub struct Link<'b> {
 }
 
 impl<'b> Link<'b> {
-    /// To the device `device` of the server at the other end of `asker`.
-    pub fn new(asker: Asker<'b>, device: Import, longest: usize) -> Self {
-        Link {
-            asker,
-            device,
+    /// To the device at the capability `server`, whose longest frame is `longest`, by a channel
+    /// in the only place of `room`, which receives into `buffer`.
+    pub fn new(
+        room: &'b Room,
+        server: OwnedSlot,
+        longest: usize,
+        buffer: &'b mut [u64],
+    ) -> Result<Self, OpenError> {
+        let mut link = Link {
+            room,
+            server,
+            channel: None,
             arrived: VecDeque::new(),
             leaving: VecDeque::new(),
             longest,
             receiving: None,
             sending: None,
             words: vec![0; MAX_ANSWER + 32],
+        };
+        link.open(buffer)?;
+        Ok(link)
+    }
+
+    /// Open the channel, once the driver runs.
+    ///
+    /// TODO: go on without waiting for it, so that a driver that fails again and again, after
+    /// longer and longer pauses, doesn't keep clients waiting for calls that need no device.
+    fn open(&mut self, buffer: &'b mut [u64]) -> Result<(), OpenError> {
+        let server = self.server.number();
+        let mut asker = self.room.open_asker(0, server, Window::NONE, buffer)?;
+        let device = asker.adopt(Give::copy(server), &mut self.words);
+        self.channel = Some((asker, device.map_err(OpenError::Driver)?));
+        Ok(())
+    }
+
+    /// The driver is gone: go on with the next one.
+    fn open_again(&mut self) -> Result<(), OpenError> {
+        println!("the device's driver ended, so frames were lost");
+        self.receiving = None;
+        self.sending = None;
+        match self.channel.take() {
+            Some((asker, _)) => self.open(asker.into_buffer()),
+            None => Ok(()),
         }
     }
 
     /// Whether there is nothing to do here before the thread sleeps (`Asker::sleeps`).
     pub fn sleeps(&mut self) -> bool {
-        self.asker.sleeps()
+        let channel = self.channel.as_mut();
+        channel.is_none_or(|(asker, _)| asker.sleeps())
     }
 
     pub fn woke(&mut self, signals: u64) {
-        self.asker.woke(signals);
+        if let Some((asker, _)) = &mut self.channel {
+            asker.woke(signals);
+        }
     }
 
     /// Take the driver's answers: the frames that arrived, and which were sent. An error
-    /// means that the driver is gone, or that the device doesn't work.
-    pub fn take(&mut self) -> Result<(), Error> {
-        while let Some(arrival) = self.asker.next(&mut self.words)? {
+    /// means that there is no driver any more, or that the device doesn't work.
+    pub fn take(&mut self) -> Result<(), OpenError> {
+        match self.take_answers() {
+            Err(Error::Closed) => self.open_again(),
+            taken => taken.map_err(OpenError::Driver),
+        }
+    }
+
+    /// Ask the driver for the next frames, and to send those that there are, unless it was
+    /// asked and hasn't answered yet. Errors are as from `take`.
+    pub fn ask(&mut self) -> Result<(), OpenError> {
+        if let Err(Error::Closed) = self.start_calls() {
+            self.open_again()?;
+        }
+        self.start_calls().map_err(OpenError::Driver)
+    }
+
+    /// `take`, from the driver that there is.
+    fn take_answers(&mut self) -> Result<(), Error> {
+        let (asker, _) = self.channel.as_mut().ok_or(Error::Closed)?;
+        while let Some(arrival) = asker.next(&mut self.words)? {
             if let Some(question) = self.receiving.take_if(|asked| arrival.answers(asked)) {
                 let reply = arrival.results(question)?;
                 let frames = reply.get()?.get_frames();
@@ -80,15 +141,10 @@ impl<'b> Link<'b> {
         Ok(())
     }
 
-    /// Ask the driver for the next frames, and to send those that there are, unless it was
-    /// asked and hasn't answered yet.
-    pub fn ask(&mut self) -> Result<(), Error> {
-        let Link {
-            asker,
-            device,
-            words,
-            ..
-        } = self;
+    /// `ask`, of the driver that there is.
+    fn start_calls(&mut self) -> Result<(), Error> {
+        let (asker, device) = self.channel.as_mut().ok_or(Error::Closed)?;
+        let words = &mut self.words;
         if self.receiving.is_none() {
             let asked = Client(asker.object(device)).start_receive(words, |_, _| ());
             self.receiving = unless_full(asked)?;
@@ -110,6 +166,21 @@ impl<'b> Link<'b> {
     /// Whether as many frames wait to be sent as may.
     pub fn is_full(&self) -> bool {
         self.leaving.len() >= MOST
+    }
+}
+
+/// Why there is no channel to the driver.
+#[derive(Debug)]
+#[allow(dead_code, reason = "read by the panic message")]
+pub enum OpenError {
+    Channel(channels::Error),
+    /// It doesn't do as it should.
+    Driver(Error),
+}
+
+impl From<channels::Error> for OpenError {
+    fn from(error: channels::Error) -> Self {
+        OpenError::Channel(error)
     }
 }
 

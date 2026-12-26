@@ -51,8 +51,8 @@ use sap_interfaces::rpc::{
 use sap_process::process_slot;
 use sap_random::Generator;
 use sap_rpc::{
-    Answer, Answered, Answers, Error, Exception, Give, Listener, MAX_CAPABILITIES,
-    Object as Called, RETURN_WORDS, Request, Serve, Waiting, Window,
+    Answer, Answered, Answers, Error, Exception, Listener, MAX_CAPABILITIES, Object as Called,
+    RETURN_WORDS, Request, Serve, Waiting, Window,
 };
 use sap_rt::abi::object as kernel_object;
 use sap_rt::channels::{Acceptor, MAX_ANSWER, Room};
@@ -92,20 +92,16 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let device = device(import(bootstrap.get_devices())).expect("network: ask for the device");
     let place = slots::alloc_range(Room::slots(1)).expect("network: slots");
     let room = Room::new(place, 1).expect("network: room for a channel");
-    let (mut buffer, mut words) = (vec![0; MAX_ANSWER + 32], vec![0; MAX_ANSWER + 32]);
+    let mut buffer = vec![0; MAX_ANSWER + 32];
     let clock = Clock::new(startup.timer_hz);
     let own = bootstrap.get_address().expect("network: its address");
     let own = own.to_str().expect("network: its address");
     let own = (!own.is_empty()).then(|| own.parse().expect("network: its address"));
-    let online = match &device {
+    let online = match device {
         Some(device) => {
-            let asker = room.open_asker(0, device.number(), Window::NONE, &mut buffer);
-            let mut asker = asker.expect("network: a channel to the device");
-            let adopted = asker.adopt(Give::copy(device.number()), &mut words);
-            let adopted = adopted.expect("network: the device");
-            let (address, longest) = info(device).expect("network: what the device is");
-
-            let mut link = Link::new(asker, adopted, longest);
+            let (address, longest) = info(&device).expect("network: what the device is");
+            let link = Link::new(&room, device, longest, &mut buffer);
+            let mut link = link.expect("network: a channel to the device");
             let random = random(import(bootstrap.get_random())).expect("network: a random key");
             let stack = Stack::new(&mut link, address, own, random, clock.now());
             Some(Online {

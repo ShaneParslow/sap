@@ -112,6 +112,12 @@ impl<'b> Asker<'b> {
         }))
     }
 
+    /// End the channel: the buffer it received into, for another one. No call on it is answered
+    /// any more.
+    pub fn into_buffer(self) -> &'b mut [u64] {
+        self.channel.into_buffer()
+    }
+
     /// The thread is about to sleep: whether there is nothing to do here before that,
     /// neither an answer to take nor a call to make again that there was no room for.
     pub fn sleeps(&mut self) -> bool {
