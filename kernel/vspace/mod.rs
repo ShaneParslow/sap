@@ -26,7 +26,7 @@ use crate::arch::{self, USER_END, phys_to_virt};
 use crate::cap::Cap;
 use crate::global::Global;
 use crate::invocation::{Message, Result};
-use crate::mm::Perms;
+use crate::mm::{PAGE_SIZE, Perms};
 use crate::paging::{self, MapError};
 use crate::slots::Slot;
 
@@ -259,6 +259,11 @@ unsafe fn map_frame(slot: *mut Slot, frame: FrameCap, m: &mut Message) -> Result
     let (root, asid) = space.ok_or(error::INVALID_CAPABILITY)?;
 
     let size = 1usize << frame.size_bits;
+    let uncached = attributes & attr::UNCACHED != 0 && !frame.device;
+    if uncached && size != PAGE_SIZE {
+        // Emptying the caches of a larger one would hold interrupts back for too long.
+        return Err(error::INVALID_ARGUMENT);
+    }
     if va % size != 0 {
         return Err(error::ALIGNMENT_ERROR);
     }
@@ -280,6 +285,7 @@ unsafe fn map_frame(slot: *mut Slot, frame: FrameCap, m: &mut Message) -> Result
     let capabilities = attributes & attr::CAPABILITIES != 0 && !frame.device;
     perms.set(Perms::CAPABILITIES, capabilities);
     perms.set(Perms::DEVICE, frame.device);
+    perms.set(Perms::UNCACHED, uncached);
     // SAFETY: `vspace_of` gives a live address space's root.
     let mapped = unsafe { paging::map_user_page(root, va, frame.pa, frame.level(), perms) };
     mapped.map_err(|e| match e {
@@ -292,6 +298,10 @@ unsafe fn map_frame(slot: *mut Slot, frame: FrameCap, m: &mut Message) -> Result
         // TODO: a way to say that it was written later, once a program makes code
         // while it runs.
         arch::sync_code(frame.pa, size);
+    }
+    if uncached {
+        // What is still cached was written when it was mapped otherwise, or zeroed.
+        arch::empty_caches(frame.pa, size);
     }
     flush_page(asid, va);
     // SAFETY: slot holds the frame's capability (caller's guarantee).

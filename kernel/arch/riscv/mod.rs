@@ -69,6 +69,13 @@ pub fn sync_code(_pa: usize, _size: usize) {
     unsafe { core::arch::asm!("fence.i", options(nostack)) };
 }
 
+/// Have the `size` bytes of RAM at physical address `pa` in memory, and nothing of them in
+/// a cache.
+///
+/// TODO: with the instructions for it (Zicbom, or T-Head's on the D1), before a driver on a
+/// board whose devices don't see the caches. QEMU's do.
+pub fn empty_caches(_pa: usize, _size: usize) {}
+
 /// Resume a thread in user mode with the registers in `context`.
 pub fn return_to_user(context: &mut UserContext) -> ! {
     trap::resume_user(context)

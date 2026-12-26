@@ -14,8 +14,10 @@ bitflags! {
         /// The entry points at a table; or, in a table of the last level, maps a page,
         /// where an entry without it means nothing.
         const TABLE_OR_PAGE = 1 << 1;
-        /// Normal memory rather than a device's (`super::MEMORY_ATTRIBUTES`).
+        /// The kind of memory, by its number in `super::MEMORY_ATTRIBUTES`: normal, or
+        /// normal but not cached. A device's with neither.
         const NORMAL = 1 << 2;
+        const UNCACHED = 2 << 2;
         /// User mode may use the page. The kernel may do the same with it.
         const USER = 1 << 6;
         /// Nobody may write.
@@ -40,7 +42,14 @@ impl Flags {
     fn page(level: usize, perms: Perms) -> Flags {
         let mut flags = Flags::VALID | Flags::ACCESSED | Flags::SHAREABLE;
         flags.set(Flags::TABLE_OR_PAGE, level == 0);
-        flags.set(Flags::NORMAL, !perms.contains(Perms::DEVICE));
+        let kind = if perms.contains(Perms::DEVICE) {
+            Flags::empty()
+        } else if perms.contains(Perms::UNCACHED) {
+            Flags::UNCACHED
+        } else {
+            Flags::NORMAL
+        };
+        flags |= kind;
         flags.set(Flags::READ_ONLY, !perms.contains(Perms::WRITE));
         let is_code = perms.contains(Perms::EXECUTE) && !perms.contains(Perms::DEVICE);
         flags.set(Flags::NEVER_EXECUTED, !is_code);

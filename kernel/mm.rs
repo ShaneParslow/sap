@@ -21,6 +21,8 @@ bitflags! {
         const CAPABILITIES = 1 << 3;
         /// The page is a device's registers, not RAM.
         const DEVICE = 1 << 4;
+        /// The page is RAM that is read and written past the caches.
+        const UNCACHED = 1 << 5;
     }
 }
 

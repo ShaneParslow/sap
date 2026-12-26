@@ -1,5 +1,6 @@
-//! Making code that was just written what the CPU executes: its instruction cache doesn't
-//! see writes, which may still be in the data cache.
+//! Getting what was written out of the data cache, where it may still be, to those who don't
+//! look into it: the CPU's own instruction cache (`sync_code`), and devices
+//! (`empty_caches`).
 
 use core::arch::asm;
 
@@ -25,16 +26,32 @@ pub fn sync_code(pa: usize, size: usize) {
     }
 }
 
-/// Write the lines of the data cache with the `size` bytes at `start` to where
-/// instructions are fetched from (DCCMVAU).
-fn clean_range(start: usize, size: usize) {
+/// Have the `size` bytes of RAM at physical address `pa` in memory, and nothing of them in
+/// a cache, of this CPU or another.
+pub fn empty_caches(pa: usize, size: usize) {
+    for address in lines(super::phys_to_virt(pa), size) {
+        // SAFETY: only writes back what is cached of memory in the direct map, and forgets
+        // it (DCCIMVAC).
+        unsafe { asm!("mcr p15, 0, {}, c7, c14, 1", in(reg) address, options(nostack)) };
+    }
+    // SAFETY: only waits until that is done, for devices as well.
+    unsafe { asm!("dsb sy", options(nostack)) };
+}
+
+/// The addresses of the lines of the data cache that the `size` bytes at `start` are in.
+fn lines(start: usize, size: usize) -> impl Iterator<Item = usize> {
     let types: usize;
     // SAFETY: only reads CTR, which has the size of the smallest line, as the log2 of
     // its words.
     unsafe { asm!("mrc p15, 0, {}, c0, c0, 1", out(reg) types, options(nomem, nostack)) };
     let line = 4 << (types >> 16 & 0xf);
+    (start & !(line - 1)..start + size).step_by(line)
+}
 
-    for address in (start & !(line - 1)..start + size).step_by(line) {
+/// Write the lines of the data cache with the `size` bytes at `start` to where
+/// instructions are fetched from (DCCMVAU).
+fn clean_range(start: usize, size: usize) {
+    for address in lines(start, size) {
         // SAFETY: only writes back what is cached of memory in the direct map.
         unsafe { asm!("mcr p15, 0, {}, c7, c11, 1", in(reg) address, options(nostack)) };
     }

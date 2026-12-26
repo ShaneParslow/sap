@@ -12,7 +12,7 @@ mod reboot_register;
 pub mod timer;
 pub mod trap;
 
-pub use cache::sync_code;
+pub use cache::{empty_caches, sync_code};
 pub use console::write as console_write;
 pub use paging::{DEVICES_END, PHYSMAP_SIZE, USER_END, phys_to_virt, virt_to_phys};
 pub use trap::UserContext;

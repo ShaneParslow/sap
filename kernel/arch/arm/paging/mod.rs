@@ -64,8 +64,9 @@ pub const NAME: &str = "LPAE";
 
 /// The kinds of memory that entries choose from by number (the register MAIR0): 0 is
 /// device memory, whose accesses happen as written but may be buffered; 1 is normal
-/// memory, cached for reads and writes until written back.
-pub const MEMORY_ATTRIBUTES: u32 = 0x0000_ff04;
+/// memory, cached for reads and writes until written back; 2 is normal memory that isn't
+/// cached.
+pub const MEMORY_ATTRIBUTES: u32 = 0x0044_ff04;
 
 /// How to translate (the register TTBCR): long descriptors (bit 31); TTBR0 for addresses
 /// of 31 bits (T0SZ = 1), TTBR1 for the others (T1SZ = 0), with the ASID in TTBR0; and

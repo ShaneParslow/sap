@@ -69,9 +69,10 @@ impl Entry {
     /// An entry of a table at `level` that maps the page at physical `pa` for user mode,
     /// with access rights `perms`.
     ///
-    /// TODO: map device memory (`Perms::DEVICE`) strongly ordered and uncached where the
-    /// page table says so (Svpbmt, or the T-Head bits on the D1); QEMU and most boards
-    /// fix it by address. Before a driver on the D1.
+    /// TODO: map device memory (`Perms::DEVICE`) strongly ordered and uncached, and RAM
+    /// that devices use (`Perms::UNCACHED`) uncached, where the page table says so (Svpbmt,
+    /// or the T-Head bits on the D1); QEMU and most boards fix it by address. Before a
+    /// driver on the D1 that has more than registers.
     pub fn user_page(pa: usize, _level: usize, perms: Perms) -> Self {
         Entry::new(pa, Flags::PAGE | Flags::USER | Flags::allowing(perms))
     }

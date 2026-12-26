@@ -1,5 +1,5 @@
-//! Address spaces: mapping frames and page tables; memory reused after a
-//! revoke starts out zero.
+//! Address spaces: mapping frames and page tables, and past the caches; memory reused after
+//! a revoke starts out zero.
 
 use sap_rt::abi::root_task::BootInfo;
 use sap_rt::abi::{attr, error, identify, object, rights, root_task};
@@ -10,6 +10,9 @@ use crate::support::{
     RW, VSPACE, addresses, fails, make, make_many, map_data, map_table, ok, slot, try_retype,
     untyped_at_least,
 };
+
+/// The size of the smallest frame.
+const PAGE: usize = 4096;
 
 /// A value written through one mapping and read back through others.
 const VALUE: u64 = 0x5a9_cafe;
@@ -232,4 +235,55 @@ pub fn reuse(info: &BootInfo) {
 
     ok("revoke", slot(parent).revoke());
     println!("memory reused after a revoke starts out zero");
+}
+
+/// Memory that is mapped past the caches has what was written through them before, and what
+/// is written then. On a machine whose caches are real, the first fails if the kernel doesn't
+/// empty them: the page was written a moment ago.
+pub fn uncached(info: &BootInfo) {
+    let base = info.empty.start + 32;
+    let parent = untyped_at_least(info, 22);
+    let (big, table, frame) = (base, base + 1, base + 2);
+    make(parent, object::FRAME_2M, big);
+    make(parent, object::PAGE_TABLE, table);
+    make(parent, object::FRAME_4K, frame);
+
+    let va = addresses(0);
+    let uncached = attr::EXECUTE_NEVER | attr::UNCACHED;
+    let too_big = vspace::map_frame(big, VSPACE, addresses(1), RW, uncached);
+    fails("2 MiB uncached", too_big, error::INVALID_ARGUMENT);
+    ok("map the table", vspace::map_page_table(table, VSPACE, va));
+
+    let words = PAGE / size_of::<u64>();
+    let value = |round: u64, index: usize| VALUE << 32 | round << 16 | index as u64;
+    for round in 0..16 {
+        let cached = vspace::map_frame(frame, VSPACE, va, RW, attr::EXECUTE_NEVER);
+        ok("map cached", cached);
+        for index in 0..words {
+            // SAFETY: the page was just mapped read-write, and is this function's.
+            let word = unsafe { mapped::<u64>(va).add(index) };
+            // SAFETY: as above.
+            unsafe { word.write_volatile(value(round, index)) };
+        }
+        ok("unmap", vspace::unmap_frame(frame));
+
+        let mapping = vspace::map_frame(frame, VSPACE, va, RW, uncached);
+        ok("map uncached", mapping);
+        for index in 0..words {
+            // SAFETY: as above.
+            let word = unsafe { mapped::<u64>(va).add(index) };
+            // SAFETY: as above.
+            let found = unsafe { word.read_volatile() };
+            assert_eq!(found, value(round, index), "word {index} of those cached");
+            // SAFETY: as above.
+            unsafe { word.write_volatile(!found) };
+            // SAFETY: as above.
+            let changed = unsafe { word.read_volatile() };
+            assert_eq!(changed, !found, "word {index}, written past the caches");
+        }
+        ok("unmap", vspace::unmap_frame(frame));
+    }
+
+    ok("revoke", slot(parent).revoke());
+    println!("memory mapped past the caches has what was written through them");
 }
