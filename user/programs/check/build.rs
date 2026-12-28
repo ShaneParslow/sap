@@ -9,7 +9,7 @@ include!("../../build_program.rs");
 
 fn main() {
     let dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    let peer = build_user_program(&dir.join("../.."), "peer");
+    let peer = build_user_programs(&dir.join("../.."), &["peer"]).remove(0);
     println!("cargo:rustc-env=PEER_ELF={}", peer.display());
     sap_bindings::components(&[
         "check", "counter", "devices", "launcher", "network", "peer", "random", "store", "tally",

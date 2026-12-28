@@ -12,7 +12,7 @@ include!("../../build_program.rs");
 
 /// The programs that can be started, by crate name under
 /// user/programs/.
-const PROGRAMS: [&str; 22] = [
+const PROGRAMS: &[&str] = &[
     "bridge",
     "check",
     "composer",
@@ -35,6 +35,14 @@ const PROGRAMS: [&str; 22] = [
     "virtio-random",
     "virtio-serial",
     "watchdog",
+];
+
+/// Those that the root task starts itself, and the variables that tell it where their
+/// images are.
+const FIRST: &[(&str, &str)] = &[
+    ("memory", "MEMORY_ELF"),
+    ("supervisor", "SUPERVISOR_ELF"),
+    ("loader", "LOADER_ELF"),
 ];
 
 /// What to run: `SAP_BOOT`, the name of a request in `requests` or of a
@@ -60,17 +68,22 @@ fn main() {
     let user = dir.join("../..");
     let interfaces = user.join("../interfaces");
 
-    let mut declared = sap_manifests::declared(&user.join(".."), &PROGRAMS, |file| {
+    let mut declared = sap_manifests::declared(&user.join(".."), PROGRAMS, |file| {
         println!("cargo:rerun-if-changed={}", file.display());
     });
 
-    let programs = PROGRAMS.map(|name| {
-        let elf = build_user_program(&user, name);
-        let image = std::fs::read(&elf).unwrap();
+    let first = FIRST.iter().map(|&(name, _)| name);
+    let names: Vec<&str> = PROGRAMS.iter().copied().chain(first).collect();
+    let images = build_user_programs(&user, &names);
+    let (images, first_images) = images.split_at(PROGRAMS.len());
+
+    let programs = PROGRAMS.iter().zip(images).map(|(&name, elf)| {
+        let image = std::fs::read(elf).unwrap();
         let declared = declared.remove(name);
         let declared = declared.unwrap_or_else(|| panic!("{name} declares no bootstrap struct"));
         Program::new(name, image, &declared)
     });
+    let programs: Vec<Program> = programs.collect();
     let request = boot_request(&user.join("../boot"), &interfaces, &user);
 
     let supervisor = sap_manifests::supervisor_bootstrap(&programs, &request);
@@ -80,13 +93,7 @@ fn main() {
     let memory = sap_manifests::memory_bootstrap();
     std::fs::write(out.join("memory-bootstrap.bin"), memory).unwrap();
 
-    let first = [
-        ("memory", "MEMORY_ELF"),
-        ("supervisor", "SUPERVISOR_ELF"),
-        ("loader", "LOADER_ELF"),
-    ];
-    for (name, variable) in first {
-        let elf = build_user_program(&user, name);
+    for ((_, variable), elf) in FIRST.iter().zip(first_images) {
         println!("cargo:rustc-env={variable}={}", elf.display());
     }
 }

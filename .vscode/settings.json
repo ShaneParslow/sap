@@ -2,5 +2,18 @@
     "search.exclude": {
         "toolchain/": true,
         "**/*.code-search": true
-    }
+    },
+    "files.watcherExclude": {
+        "**/target/**": true,
+        "toolchain/**": true
+    },
+    "rust-analyzer.files.exclude": ["target", "toolchain"],
+    // One project, whichever file is opened: the host-only crates in tools/ are
+    // dependencies of it, and one of them can't be built alone.
+    "rust-analyzer.linkedProjects": ["Cargo.toml"],
+    // A directory of its own, so that neither it nor a build in a terminal waits for the
+    // other.
+    "rust-analyzer.cargo.targetDir": true,
+    // Checking doesn't need the user programs' images (user/build_program.rs).
+    "rust-analyzer.cargo.extraEnv": { "SAP_NO_PROGRAMS": "1" }
 }

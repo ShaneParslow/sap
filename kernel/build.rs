@@ -40,6 +40,6 @@ fn main() {
         // SAFETY: the build script is single-threaded.
         unsafe { std::env::set_var("SAP_KERNEL_AUDIT", "1") };
     }
-    let image = build_user_program(&dir.join("../user"), &root);
+    let image = build_user_programs(&dir.join("../user"), &[&root]).remove(0);
     println!("cargo:rustc-env=ROOT_TASK_ELF={}", image.display());
 }

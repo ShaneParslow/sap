@@ -31,8 +31,6 @@ pub mod offset {
     /// Writing a 1 lets an event interrupt, or no longer.
     pub const IER: usize = 0x28;
     pub const IDR: usize = 0x2c;
-    /// 1 for the events that don't interrupt.
-    pub const IMR: usize = 0x30;
     /// Management of what drives the cable (`super::Registers::cable`).
     pub const MAN: usize = 0x34;
     /// The device's Ethernet address: the first four bytes, then the others.

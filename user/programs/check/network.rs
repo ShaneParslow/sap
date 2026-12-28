@@ -144,7 +144,8 @@ fn check_given_address(info: &Env, passed: &[usize]) {
     let own: Vec<&[u8]> = addresses.map(|own| own.expect("an address")).collect();
     assert_eq!(own, [[10, 0, 2, 77]], "only the one it was given");
     let connection = connect(&mut channel, &object, words, &ECHO, ECHO_PORT);
-    connection.expect("connect from the address it was given");
+    // It ends with the channel.
+    let _connection = connection.expect("connect from the address it was given");
 
     drop(channel);
     place.end();
