@@ -1,7 +1,7 @@
 //! The process ABI: what a parent gives a process it starts, other than
 //! the root task, which the kernel starts with its boot information
 //! (`sap_abi::root_task::BootInfo`). A startup record and the bootstrap message, in
-//! read-only pages whose address arrives in `a0`; fixed slots for the
+//! read-only pages whose address is its first argument; fixed slots for the
 //! process's own objects, then its imports; and the calls a process makes
 //! on its parent. The kernel knows none of it: parents and the runtime
 //! agree on it between themselves, so it is userspace's, like seL4's

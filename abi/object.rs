@@ -15,7 +15,7 @@ pub const INTERRUPT_HANDLER: usize = 12;
 /// Signals a notification at a set time.
 pub const TIMER: usize = 13;
 
-// RISC-V.
+// What address spaces are made of, the same on every machine so far.
 pub const PAGE_TABLE: usize = 5;
 pub const FRAME_4K: usize = 6;
 pub const FRAME_2M: usize = 7;

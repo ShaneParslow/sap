@@ -7,10 +7,10 @@
 //! (`image`). Each page is filled through a scratch mapping in the caller's
 //! address space, with relocations applied, then mapped into the new address
 //! space with its segment's permissions (`space`). The new thread follows the
-//! process ABI (`sap_process`): `sp` at the top of its stack, `tp` at its IPC
-//! buffer, and `a0` at its startup record (`sap_process::Startup`), in
-//! read-only pages that also hold the bootstrap message. Its CNode holds its
-//! runtime capabilities in the `process_slot` slots, then its imports.
+//! process ABI (`sap_process`): the stack pointer at the top of its stack, the thread
+//! pointer at its IPC buffer, and as its first argument the address of its startup record
+//! (`sap_process::Startup`), in read-only pages that also hold the bootstrap message. Its
+//! CNode holds its runtime capabilities in the `process_slot` slots, then its imports.
 //!
 //! An object goes with the last capability to it, so somebody has to have those to the
 //! process's pages and page tables for as long as it runs. They are in a CNode of their

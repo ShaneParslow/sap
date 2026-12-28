@@ -36,7 +36,7 @@ pub const CNODE_READ_BADGE: usize = 24;
 /// range of empty slots (`args::untyped_retype`).
 pub const UNTYPED_RETYPE: usize = 6;
 
-// RISC-V address spaces, as seL4's.
+// Address spaces, as in seL4 on RISC-V, on every machine so far.
 
 /// Install the page table at the first level below the root that has no
 /// table for the address (`args::page_table_map`).

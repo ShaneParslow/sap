@@ -271,9 +271,9 @@ fn untyped_at_least(info: &Env, bits: u8) -> usize {
 }
 
 #[unsafe(no_mangle)]
-fn sap_main(a0: usize, _: usize, _: usize) -> ! {
+fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     // SAFETY: the loader started this process with its startup record.
-    let startup = unsafe { startup::record(a0) };
+    let startup = unsafe { startup::record(startup_record) };
     let env = env(startup).expect("check: bootstrap message");
     sap_rt::print::set_log(env.log);
     let mut resources = Resources::of(startup);

@@ -1,4 +1,4 @@
-//! Address-space invocations (RISC-V): page tables, frames, ASIDs.
+//! Address-space invocations: page tables, frames, ASIDs.
 
 use sap_abi::args::{frame_get_address, frame_map, page_table_map};
 use sap_abi::{error, label};

@@ -114,9 +114,9 @@ fn endpoint(startup: &'static Startup) -> Result<usize, capnp::Error> {
 }
 
 #[unsafe(no_mangle)]
-fn sap_main(a0: usize, _: usize, _: usize) -> ! {
+fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     // SAFETY: the loader started this process with its startup record.
-    let startup = unsafe { startup::record(a0) };
+    let startup = unsafe { startup::record(startup_record) };
     runtime::start(Resources::of(startup));
 
     let endpoint = endpoint(startup).expect("log: bootstrap message");

@@ -30,9 +30,9 @@ use sap_rt::endpoint::Give;
 use sap_rt::{print, println, startup};
 
 #[unsafe(no_mangle)]
-fn sap_main(a0: usize, _: usize, _: usize) -> ! {
+fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     // SAFETY: the loader started this process with its startup record.
-    let startup = unsafe { startup::record(a0) };
+    let startup = unsafe { startup::record(startup_record) };
     let segments = [startup::bootstrap(startup)];
     let reader = Reader::new(SegmentArray::new(&segments), ReaderOptions::new());
     let bootstrap = reader

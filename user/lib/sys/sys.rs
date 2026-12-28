@@ -11,7 +11,7 @@ pub use crate::arch::{Registers, syscall as raw_syscall};
 /// This thread's IPC buffer.
 ///
 /// Each thread keeps its IPC buffer's address in the thread-pointer
-/// register `tp`, which nothing else uses yet (there is no thread-local
+/// register, which nothing else uses yet (there is no thread-local
 /// storage). Whoever starts a thread sets it with the other start
 /// registers; the kernel does so for the root task.
 ///

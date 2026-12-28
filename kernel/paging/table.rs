@@ -7,9 +7,10 @@
 //! at a time, never through a reference to a whole table: the tables of an
 //! address space are reached from several places (the ASID table, frame and
 //! table capabilities, a walk in progress), and the kernel holds no
-//! reference to one across a call. Tables are only edited with interrupts
-//! off on the one hart; the hardware walker's reads are ordered by
-//! flushing its translations (`crate::arch::paging::flush_page`).
+//! reference to one across a call. Only the CPU that has
+//! the lock on capabilities edits them (`crate::slots::Writer`), or the one that boots;
+//! what the hardware of any CPU still has of the old entries goes by flushing its
+//! translations (`crate::arch::paging::flush_page`).
 
 use crate::arch::paging::Entry;
 use crate::arch::phys_to_virt;

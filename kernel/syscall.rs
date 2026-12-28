@@ -133,8 +133,8 @@ pub unsafe fn handle(tcb: *mut Tcb) {
     }
 }
 
-/// SIGNAL, WAIT and POLL. Results: `a0` = badge bits, `a1` = error code;
-/// for POLL, `a2` = whether a signal was pending.
+/// SIGNAL, WAIT and POLL. Results: the badge bits, an error code and, for POLL, whether a
+/// signal was pending (`sap_abi::syscall::register::notification`).
 fn notification_call(number: usize, caller: Caller) {
     let cptr = caller.arg(ntfn_reg::CAPABILITY);
     let Ok((_, cap)) = cspace::lookup_cap(caller.cspace(), cptr) else {
@@ -204,8 +204,8 @@ fn ipc_fail(caller: Caller, code: usize) {
 }
 
 /// Endpoint IPC: CALL (on an endpoint), SEND, NB_SEND, RECV, NB_RECV, REPLY,
-/// REPLY_RECV. `a0` = endpoint, `a6` = reply object (0 for none); results,
-/// including the `a7` error code, are written by `crate::endpoint`.
+/// REPLY_RECV. Which registers have the arguments and the results is in
+/// `sap_abi::syscall::register::ipc`; `crate::endpoint` writes the results.
 ///
 /// A message with capabilities needs the lock on those, which is taken before
 /// anything is looked up.

@@ -11,10 +11,10 @@
 //! The system-call wrappers are `sap-sys`, re-exported here. Rings and the
 //! loader are crates of their own (`sap-channel`, `sap-loader`).
 //!
-//! Every thread starts with `sp` at the top of its stack, `tp` pointing at
-//! its IPC buffer, and up to three arguments in `a0`..`a2`. For the root
-//! task, `a0` is the address of the kernel's boot-info page; for a process
-//! started by a parent, it is the address of its startup record
+//! Every thread starts with its stack pointer at the top of its stack, its thread
+//! pointer at its IPC buffer, and up to three arguments, where a function has its first
+//! ones. For the root task, the first is the address of the kernel's boot-info page; for a
+//! process started by a parent, it is the address of its startup record
 //! (`startup::record`).
 
 #![no_std]
@@ -57,13 +57,13 @@ use core::panic::PanicInfo;
 
 unsafe extern "Rust" {
     /// The program's entry point, with the thread's three start arguments.
-    fn sap_main(a0: usize, a1: usize, a2: usize) -> !;
+    fn sap_main(first: usize, second: usize, third: usize) -> !;
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn sap_start(a0: usize, a1: usize, a2: usize) -> ! {
+extern "C" fn sap_start(first: usize, second: usize, third: usize) -> ! {
     // SAFETY: the program defines sap_main.
-    unsafe { sap_main(a0, a1, a2) }
+    unsafe { sap_main(first, second, third) }
 }
 
 #[panic_handler]
