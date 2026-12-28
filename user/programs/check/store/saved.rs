@@ -12,12 +12,12 @@ use sap_interfaces::rpc::storage_account;
 use sap_ring::as_bytes_mut;
 use sap_rpc::{Error, Kind, Window};
 use sap_rt::slots::OwnedSlot;
-use sap_rt::{account, println, slots};
+use sap_rt::{println, slots};
 
 use super::blob::some_bytes;
 use super::{Client, LONGEST, SAMPLE, is_refused};
 use crate::Env;
-use crate::channels::{microseconds, time, wait_until_used, with_channel};
+use crate::channels::{microseconds, settled_use, time, wait_until_used, with_channel};
 use crate::components::store_capnp::store_bootstrap;
 use crate::disk::{fill, is_filled};
 use crate::manager::Manager;
@@ -293,7 +293,7 @@ fn check_stopped(info: &Env, client: &Client, manager: &Manager, took: u64) -> u
     let store = Store::start(info, manager, false);
     client.used(store.top).expect("usage");
     store.stop();
-    let used = account::usage(info.account).expect("usage").used;
+    let used = settled_use(info);
 
     let mut saved = 0;
     let mut done = 0;

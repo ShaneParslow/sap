@@ -27,7 +27,7 @@ pub use hostile::{Random, check_hostile};
 pub use later::{Place, check_later};
 pub use measure::{measure_calls, measure_transfer, microseconds, time};
 pub use messages::check_messages;
-pub use opened::{check_opened, wait_until_used, with_channel};
+pub use opened::{check_opened, settled_use, wait_until_used, with_channel};
 pub use supervisor::check_supervisor_channel;
 
 use alloc::vec;

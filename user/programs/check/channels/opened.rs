@@ -83,6 +83,24 @@ pub fn wait_until_used(info: &Env, expected: u64) {
     assert_eq!(used(), expected, "the memory in use");
 }
 
+/// What check's account has in use once that has stayed the same for a while: once servers
+/// have let go of the clients that are gone.
+pub fn settled_use(info: &Env) -> u64 {
+    let used = || account::usage(info.account).expect("check's account").used;
+    let quiet = info.timer_hz / 4;
+    let mut last = used();
+    let mut since = sys::time();
+    while sys::time() < since + quiet {
+        yield_now();
+        let now = used();
+        if now != last {
+            last = now;
+            since = sys::time();
+        }
+    }
+    last
+}
+
 /// A client has at most `CHANNELS` channels open, each to another server; the
 /// next is refused until one is done with.
 fn check_limit(info: &Env) {
@@ -734,8 +752,10 @@ fn check_calls_on(connection: &mut Connection, object: &Import) {
     let taken = client.take(&mut memory, |_, _| ()).expect("take");
     let given = taken.get().unwrap().capability_slot(&taken.capabilities());
     let given = given.expect("the capability");
-    let account = account::usage(given).expect("it is the account");
-    assert_eq!(account, account::usage(process_slot::ACCOUNT).unwrap());
+    // Not what is used of it: servers may be letting go of clients meanwhile.
+    let sizes = |account| account::usage(account).map(|usage| (usage.reservation, usage.limit));
+    assert!(sizes(given).is_ok(), "it is the account");
+    assert_eq!(sizes(given), sizes(process_slot::ACCOUNT));
 }
 
 /// Have a text turned round that is too long for a kernel call.
