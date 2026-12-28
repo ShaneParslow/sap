@@ -12,17 +12,19 @@ use sap_sys::address::mapped;
 /// are the kernel's to lay out.
 static HAS_PARENT: AtomicBool = AtomicBool::new(false);
 
-/// The startup record whose address the parent passed in `a0`.
+/// The startup record at `address`, which the parent passed.
 ///
 /// # Safety
 ///
-/// `a0` must be the first argument the parent started this process's
+/// `address` must be the first argument the parent started this process's
 /// main thread with, and the page must stay mapped, as the loader leaves it.
-pub unsafe fn record(a0: usize) -> &'static Startup {
+pub unsafe fn record(address: usize) -> &'static Startup {
     HAS_PARENT.store(true, Ordering::Relaxed);
-    // SAFETY: the parent mapped the record read-only at `a0`, and nobody
+    // SAFETY: the parent mapped the record read-only at `address`, and nobody
     // writes it after the process starts.
-    unsafe { &*mapped::<Startup>(a0) }
+    let startup = unsafe { &*mapped::<Startup>(address) };
+    sap_channel::set_cpus(startup.cpus);
+    startup
 }
 
 /// The bootstrap message that follows the startup record in its pages, in the

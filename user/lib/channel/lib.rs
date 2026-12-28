@@ -43,6 +43,8 @@
 mod capabilities;
 mod inbox;
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use sap_ring::{Consumer, Layout, Producer, Space};
 use sap_sys::timer::Alarm;
 use sap_sys::{notification, sys};
@@ -103,10 +105,19 @@ impl Header {
     }
 }
 
-/// How many times a receiver looks for a message before it sleeps.
-/// TODO: none on a machine with one hart, where the sender can't run
-/// meanwhile, once the startup record says how many there are.
-const SPINS: usize = 64;
+/// How many times a receiver looks for a message before it sleeps, on a machine with
+/// several CPUs.
+const SPINS: u32 = 64;
+
+/// How many times this program's receivers do (`set_cpus`).
+static SPINS_HERE: AtomicU32 = AtomicU32::new(SPINS);
+
+/// Say that the machine has `cpus` CPUs. With one, the sender can't run while the receiver
+/// looks for its message, so receivers sleep at once from now on.
+pub fn set_cpus(cpus: usize) {
+    let spins = if cpus == 1 { 0 } else { SPINS };
+    SPINS_HERE.store(spins, Ordering::Relaxed);
+}
 
 /// One end of a channel, as its process holds it: two rings mapped in its
 /// address space, and two notification capabilities.
@@ -545,7 +556,7 @@ impl<'b> Channel<'b> {
 
     /// Look for a record a few times: whether one came.
     fn spin(&self) -> bool {
-        (0..SPINS).any(|_| {
+        (0..SPINS_HERE.load(Ordering::Relaxed)).any(|_| {
             core::hint::spin_loop();
             !self.inbound.is_empty()
         })
