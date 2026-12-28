@@ -18,6 +18,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../../.." && pwd)
 out="$root/target/board/d1"
 mkdir -p "$out"
+# So that run.sh has nothing old to boot if this fails.
+rm -f "$out/fw_payload.bin"
 
 llvm=${LLVM:-$root/toolchain/out/llvm/bin}
 if [ -x "$llvm/clang" ]; then
