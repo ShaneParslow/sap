@@ -24,7 +24,8 @@ struct StoreBootstrap $Component.program("store")
                           hasParts = true)])
     $Component.takesChannels
     $Component.finishes
-    $Component.defaultLimits((memory = (reservation = 8388608, limit = 8388608), priority = 255))
+    $Component.defaultLimits((memory = (reservation = 8388608, limit = 8388608),
+                              priority = Component.servicePriority))
     $Native.parameters(()) {
   # Where the calls on its exports arrive.
   endpoint @0 :UInt32 $Component.serves;

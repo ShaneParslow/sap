@@ -352,6 +352,7 @@ pub fn load(
         timer_hz: parent.timer_hz,
         cpus: parent.cpus,
         flags: parent.flags,
+        priority: launch.priority,
         ipc_buffer: layout.ipc_buffer,
         stack: AddressRange {
             start: layout.stack_bottom,

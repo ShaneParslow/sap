@@ -11,6 +11,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use capnp::message::{Builder, SingleSegmentAllocator};
+use sap_interfaces::component_capnp::SERVICE_PRIORITY;
 use sap_interfaces::rpc::launcher;
 use sap_interfaces::store_capnp::ACCOUNT_COST;
 use sap_interfaces::supervisor_capnp::end;
@@ -77,7 +78,8 @@ impl Launcher {
             reservation: 16 << 20,
             finishes: true,
             stack_pages: 16,
-            max_priority: 255,
+            priority: SERVICE_PRIORITY,
+            max_priority: SERVICE_PRIORITY,
             ..Component::new("launcher", &info.launcher_hash, segments[0])
         };
         let (handle, export) =
@@ -338,7 +340,7 @@ impl OtherThread {
                 to.add(launcher.run(name));
             }
         };
-        let mut threads = Threads::new(8, 255);
+        let mut threads = Threads::new(8);
         threads.start(Box::new(work)).expect("a thread");
         OtherThread { runs, ends, ended }
     }

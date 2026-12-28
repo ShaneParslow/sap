@@ -9,6 +9,7 @@ use crate::{Env, expect, slot, untyped_at_least};
 use alloc::vec;
 use alloc::vec::Vec;
 use capnp::message::{Builder, Reader, ReaderOptions, SegmentArray, SingleSegmentAllocator};
+use sap_interfaces::component_capnp::{DRIVER_PRIORITY, PROGRAM_PRIORITY};
 use sap_interfaces::loader_capnp::StartFailure;
 use sap_interfaces::log_capnp::log::{write_params, write_results};
 use sap_interfaces::methods::restartable;
@@ -25,7 +26,7 @@ use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::abi::{error, fault, object, rights};
 use sap_rt::addresses::Addresses;
 use sap_rt::sys::Error;
-use sap_rt::{account, endpoint, mapping, println, slots, sys, tcb, untyped, vspace};
+use sap_rt::{account, endpoint, mapping, println, slots, startup, sys, tcb, untyped, vspace};
 
 /// The second program, built by this crate's build script.
 pub static PEER: &[u8] = include_bytes!(env!("PEER_ELF"));
@@ -153,7 +154,7 @@ pub fn check_process(info: &Env) {
     let (bootstrap, len) = peer_bootstrap(Mode::Call, 0);
     let imports = [(slot(badged), Give::Copy(rights::WRITE | rights::GRANT))];
     let launch = Launch {
-        priority: 255,
+        priority: startup::priority(),
         spare_bits: Some(16),
         imports: &imports,
         bootstrap: &bootstrap[..len],
@@ -287,7 +288,7 @@ pub fn check_process(info: &Env) {
     message.splice(1..1, core::iter::repeat_n(0, SKIP));
     let far: Vec<u8> = message.iter().flat_map(|w| w.to_le_bytes()).collect();
     let long = Launch {
-        priority: 255,
+        priority: startup::priority(),
         parent_endpoint: Some(badged),
         bootstrap: &far,
         ..LAUNCH
@@ -360,7 +361,8 @@ pub struct Component<'a> {
     /// This many bytes for its loader, instead of what a native program has, if any.
     pub parameters: u32,
     pub stack_pages: u16,
-    /// The highest priority it may give its threads.
+    /// Its priority, and the highest that it may give its threads and what it starts.
+    pub priority: u8,
     pub max_priority: u8,
 }
 
@@ -381,6 +383,7 @@ impl<'a> Component<'a> {
             format: native_capnp::FORMAT,
             parameters: 0,
             stack_pages: 4,
+            priority: PROGRAM_PRIORITY,
             max_priority: 0,
         }
     }
@@ -401,7 +404,7 @@ pub fn fill(mut c: component::Builder, component: &Component) {
     let mut terms = limits.reborrow().init_memory();
     terms.set_reservation(component.reservation);
     terms.set_limit(component.limit.max(component.reservation));
-    limits.set_priority(255);
+    limits.set_priority(component.priority);
     limits.set_max_priority(component.max_priority);
     c.set_format(component.format);
     c.set_finishes(component.finishes);
@@ -1136,6 +1139,15 @@ pub fn check_instances(info: &Env) {
         Some(over_limit()),
         "more than the caller has"
     );
+    // `check` may have programs run at up to the priority of a driver.
+    for (priority, max_priority) in [(DRIVER_PRIORITY + 1, 0), (0, DRIVER_PRIORITY + 1)] {
+        let above = Component {
+            priority,
+            max_priority,
+            ..base
+        };
+        assert_eq!(try_start(&above), bad, "above the caller's highest");
+    }
     // No component at all.
     let mut words = WORDS;
     let mut supervisor = supervisor::Client(Object::new(info.supervisor));
@@ -1331,6 +1343,8 @@ fn check_unstartable(info: &Env) {
         routes: &[To::Supervisor],
         on_end: OnEnd::Restart,
         reservation: 4 << 20,
+        // For what it starts.
+        max_priority: PROGRAM_PRIORITY,
         ..Component::new(
             "starter",
             &info.peer_hash,

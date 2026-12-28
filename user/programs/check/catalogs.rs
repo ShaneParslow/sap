@@ -6,7 +6,7 @@ use alloc::string::String;
 
 use capnp::struct_list;
 use capnp::traits::HasStructSize;
-use sap_interfaces::component_capnp::manifest;
+use sap_interfaces::component_capnp::{PROGRAM_PRIORITY, manifest};
 use sap_interfaces::loader_capnp::StartFailure;
 use sap_interfaces::native_capnp::{self, native};
 use sap_interfaces::resolver_capnp::{catalog_entry, request};
@@ -68,7 +68,7 @@ impl Declares<'_> {
         native.set_stack_pages(4);
 
         let mut limits = manifest.init_limits();
-        limits.set_priority(255);
+        limits.set_priority(PROGRAM_PRIORITY);
         let mut memory = limits.init_memory();
         memory.set_reservation(self.memory);
         memory.set_limit(self.memory);

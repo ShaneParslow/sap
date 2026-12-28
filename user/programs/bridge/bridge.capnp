@@ -22,7 +22,8 @@ using Native = import "/system/native.capnp";
 struct BridgeBootstrap $Component.program("bridge")
     $Component.exports([(name = "remote", interface = "")])
     $Component.defaultLimits((memory = (reservation = 2097152, limit = 8388608),
-                              priority = 255, maxPriority = 255))
+                              priority = Component.servicePriority,
+                              maxPriority = Component.servicePriority))
     $Native.parameters(()) {
   # What the other end is given.
   object @0 :UInt32 $Component.argument("");

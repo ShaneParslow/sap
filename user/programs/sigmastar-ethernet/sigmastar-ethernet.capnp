@@ -13,7 +13,8 @@ using Native = import "/system/native.capnp";
 struct SigmastarEthernetBootstrap $Component.program("sigmastar-ethernet")
     $Component.exports([(name = "device", interface = "system/ethernet.capnp:EthernetDevice")])
     $Component.takesChannels
-    $Component.defaultLimits((memory = (reservation = 2097152, limit = 2097152), priority = 255))
+    $Component.defaultLimits((memory = (reservation = 2097152, limit = 2097152),
+                              priority = Component.driverPriority))
     $Native.parameters(()) {
   # Where the calls on its export arrive.
   endpoint @0 :UInt32 $Component.serves;

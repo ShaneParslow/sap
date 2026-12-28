@@ -28,8 +28,7 @@ pub fn check_threads(cpus: usize) {
     let numbers = Arc::new(Queue::new(added, notification()));
     let squares = Arc::new(Queue::new(answered, notification()));
 
-    // It has the priority of the program, whose maximum is as high.
-    let mut threads = Threads::new(4, 255);
+    let mut threads = Threads::new(4);
     for index in 0..THREADS {
         let (from, to) = (numbers.clone(), squares.clone());
         let work = move || -> ! {

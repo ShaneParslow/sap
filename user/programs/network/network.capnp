@@ -10,7 +10,8 @@ using Native = import "/system/native.capnp";
 struct NetworkBootstrap $Component.program("network")
     $Component.exports([(name = "network", interface = "system/network.capnp:Network")])
     $Component.takesChannels
-    $Component.defaultLimits((memory = (reservation = 2097152, limit = 16777216), priority = 255))
+    $Component.defaultLimits((memory = (reservation = 2097152, limit = 16777216),
+                              priority = Component.servicePriority))
     $Native.parameters(()) {
   # Where the calls on its export arrive.
   endpoint @0 :UInt32 $Component.serves;

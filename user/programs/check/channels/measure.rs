@@ -228,7 +228,7 @@ fn time_thread_calls(info: &Env) -> [u64; SHORT.len()] {
             call = endpoint::reply_recv(ep, reply, 0, &answer[..length], &[], &mut words);
         }
     };
-    let mut threads = Threads::new(4, 255);
+    let mut threads = Threads::new(4);
     threads.start(Box::new(echo)).expect("a thread");
 
     let words: [u64; MAX_MESSAGE_LENGTH] = core::array::from_fn(|i| i as u64 * 3 + 1);

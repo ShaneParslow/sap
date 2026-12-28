@@ -10,7 +10,8 @@ using Native = import "/system/native.capnp";
 # Its bootstrap message. A capability is the index of one of its imports.
 struct RandomBootstrap $Component.program("random")
     $Component.exports([(name = "random", interface = "system/random.capnp:Random")])
-    $Component.defaultLimits((memory = (reservation = 1048576, limit = 1048576), priority = 255))
+    $Component.defaultLimits((memory = (reservation = 1048576, limit = 1048576),
+                              priority = Component.servicePriority))
     $Native.parameters((processBits = 19)) {
   # Where the calls on its export arrive.
   endpoint @0 :UInt32 $Component.serves;

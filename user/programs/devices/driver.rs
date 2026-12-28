@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 
 use capnp::message::{Builder, SingleSegmentAllocator};
 use capnp::traits::Owned;
-use sap_interfaces::component_capnp::limits;
+use sap_interfaces::component_capnp::{DRIVER_PRIORITY, limits};
 use sap_interfaces::native_capnp;
 use sap_interfaces::rpc::supervisor;
 use sap_interfaces::supervisor_capnp::{OnEnd, component};
@@ -444,7 +444,7 @@ impl Driver<'_> {
 }
 
 fn set_limits(mut limits: limits::Builder) {
-    limits.set_priority(255);
+    limits.set_priority(DRIVER_PRIORITY);
     let mut memory = limits.init_memory();
     memory.set_reservation(MEMORY);
     memory.set_limit(MEMORY);

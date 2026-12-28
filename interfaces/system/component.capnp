@@ -73,12 +73,22 @@ struct Limits {
   # instance is ending the account. The image of an installed program is
   # in it too while the instance starts.
   memory @0 :AccountTerms;
-  # Its thread's priority and the highest it may give its own threads,
-  # both held to the loader's own by the kernel.
+  # Its thread's priority and the highest it may give its own threads and what it starts:
+  # neither may be above the latter's own of whoever starts it. A program with several
+  # threads needs both. The highest that is ready to run on a CPU runs, and equal ones take
+  # turns of 50 ms: so whatever others wait for goes above them (the constants below).
   # TODO: a scheduling context, once the kernel has them.
   priority @1 :UInt8;
   maxPriority @2 :UInt8;
 }
+
+# The priorities of what has no reason for others. A driver has the highest, or its device
+# would wait for whatever computes; it does little for each interrupt. Then come programs
+# that serve others, and last all others.
+# Above them all are the memory manager and the supervisor (255), which they depend on.
+const driverPriority :UInt8 = 250;
+const servicePriority :UInt8 = 200;
+const programPriority :UInt8 = 100;
 
 struct AccountTerms {
   # In bytes: what the account is guaranteed, and what it may hold at most.

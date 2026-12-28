@@ -68,8 +68,6 @@ use crate::storage::Storage;
 
 /// How large the stacks of the threads are.
 const STACK_PAGES: usize = 4;
-/// The priority that all threads have, the component's own (`launcher.capnp`).
-const PRIORITY: usize = 255;
 
 /// The longest name of an entry, and of a program, in bytes: two fit in a
 /// request to the resolver, and a component's name in what the supervisor takes.
@@ -124,7 +122,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
             import(bootstrap.get_supervisor()),
             import(bootstrap.get_resolver()),
         ),
-        running: Running::new(shared.clone(), Threads::new(STACK_PAGES, PRIORITY)),
+        running: Running::new(shared.clone(), Threads::new(STACK_PAGES)),
         shared,
         replies: Pool::new(object::REPLY),
         is_finishing: false,

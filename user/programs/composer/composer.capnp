@@ -13,7 +13,8 @@ using Resolver = import "/system/resolver.capnp";
 # carved from it.
 struct ComposerBootstrap $Component.program("composer")
     $Component.defaultLimits((memory = (reservation = 6291456, limit = 8388608),
-                              priority = 255, maxPriority = 255))
+                              priority = Component.programPriority,
+                              maxPriority = Component.programPriority))
     $Native.parameters((cnodeBits = 6, stackPages = 4)) {
   # The Supervisor interface, to compose with.
   supervisor @0 :UInt32 $Component.held("supervisor");

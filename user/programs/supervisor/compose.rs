@@ -108,7 +108,7 @@ impl Supervisor {
         }
 
         check_length(component, length)?;
-        self.check_end_and_memory(scope, &name, component)?;
+        self.check_end_and_limits(scope, &name, component)?;
         for route in routes(component)? {
             if !self.may_route(scope, &name, component, route)? {
                 return Err(StartError::BadComponent);
@@ -160,9 +160,9 @@ impl Supervisor {
         running || pending || member
     }
 
-    /// Check that `component`, `name` in full, may end and be paid for as it
+    /// Check that `component`, `name` in full, may end, run and be paid for as it
     /// says, in `scope`.
-    fn check_end_and_memory(
+    fn check_end_and_limits(
         &self,
         scope: Scope,
         name: &str,
@@ -177,14 +177,30 @@ impl Supervisor {
 
             // The caller gets a capability to each export of a component it
             // starts, in one message with the handle. Memory comes from the
-            // caller's account.
-            Scope::Composed(_) => {
+            // caller's account, and priorities go up to its highest.
+            Scope::Composed(c) => {
                 component.get_on_end()?;
                 component.get_limits()?.get_memory()?;
                 (component.get_exports()?.len() as usize) < MAX_EXTRA_CAPS
+                    && self.has_priorities_of(self.composed(c).caller, component)?
             }
         };
         allowed.then_some(()).ok_or(StartError::BadComponent)
+    }
+
+    /// Whether instance `caller` may start `component` with the priorities that this asks
+    /// for: neither is above the highest of its own.
+    fn has_priorities_of(
+        &self,
+        caller: usize,
+        component: component::Reader,
+    ) -> Result<bool, StartError> {
+        let highest = self
+            .instance(caller)
+            .component
+            .read(|caller| Ok::<_, StartError>(caller.get_limits()?.get_max_priority()))?;
+        let limits = component.get_limits()?;
+        Ok(limits.get_priority() <= highest && limits.get_max_priority() <= highest)
     }
 
     /// Whether `component`, `name` in full, may have the import `route`, in

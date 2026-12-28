@@ -6,6 +6,7 @@
 use alloc::vec;
 
 use capnp::message::{Builder, SingleSegmentAllocator};
+use sap_interfaces::component_capnp::PROGRAM_PRIORITY;
 use sap_interfaces::rpc::{calls, log};
 use sap_interfaces::supervisor_capnp::OnEnd;
 use sap_process::process_slot;
@@ -351,6 +352,8 @@ fn check_orphaned_channel(info: &Env) {
     let starter = Component {
         routes: &[To::Supervisor, To::Client("keeper", "service")],
         reservation: 3 << 20,
+        // For what it starts.
+        max_priority: PROGRAM_PRIORITY,
         ..Component::new(
             "starter",
             &info.peer_hash,

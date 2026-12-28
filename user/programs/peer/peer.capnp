@@ -11,7 +11,8 @@ using Native = import "/system/native.capnp";
 struct PeerBootstrap $Component.program("peer")
     $Component.exports([(name = "service", interface = "test/restartable.capnp:Restartable")])
     $Component.takesChannels
-    $Component.defaultLimits((memory = (reservation = 2097152, limit = 2097152), priority = 255))
+    $Component.defaultLimits((memory = (reservation = 2097152, limit = 2097152),
+                              priority = Component.programPriority))
     $Native.parameters((cnodeBits = 6, stackPages = 4)) {
   # For `call`, the endpoint to call its parent on; for the channel modes,
   # the endpoint page transfers arrive on; for `restartable`, the endpoint

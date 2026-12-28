@@ -78,8 +78,6 @@ use work::Jobs;
 
 /// How large the stacks of the threads are.
 const STACK_PAGES: usize = 6;
-/// The priority that all threads have, the component's own (`bridge.capnp`).
-const PRIORITY: usize = 255;
 
 #[unsafe(no_mangle)]
 fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
@@ -133,7 +131,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
         long_calls: Arc::new(LongCalls::new(notification())),
     });
 
-    let mut threads = Threads::new(STACK_PAGES, PRIORITY);
+    let mut threads = Threads::new(STACK_PAGES);
     let to_call = shared.clone();
     let calling = threads.start(Box::new(move || {
         let shared = &*to_call;

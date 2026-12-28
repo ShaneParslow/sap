@@ -2,6 +2,7 @@
 //! of devices, and for the time that others need on a machine with a watchdog.
 
 use capnp::message::{Builder, SingleSegmentAllocator};
+use sap_interfaces::component_capnp::{DRIVER_PRIORITY, SERVICE_PRIORITY};
 use sap_interfaces::rpc::{devices, watchdog};
 use sap_ring::as_bytes_mut;
 use sap_rpc::{Error, Object, Window};
@@ -70,6 +71,8 @@ impl Manager {
                 Drivers::Watchdog => 4 << 20,
             },
             stack_pages: 16,
+            priority: SERVICE_PRIORITY,
+            max_priority: DRIVER_PRIORITY,
             ..Component::new("devices", &info.devices_hash, &bootstrap)
         };
         let started = start(info, &component, &[info.machine]);

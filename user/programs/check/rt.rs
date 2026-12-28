@@ -9,7 +9,9 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use sap_process::process_slot;
 use sap_rt::abi::{object, reg, rights};
 use sap_rt::addresses::Addresses;
-use sap_rt::{account, heap, mapping, notification, println, slots, sync, sys, tcb, untyped};
+use sap_rt::{
+    account, heap, mapping, notification, println, slots, startup, sync, sys, tcb, untyped,
+};
 
 /// How many slots `spawn` uses.
 pub const SPAWN_SLOTS: usize = 3;
@@ -48,7 +50,7 @@ pub fn spawn(
     );
     expect(
         "spawn: priority",
-        tcb::set_priority(thread, process_slot::TCB, 255),
+        tcb::set_priority(thread, process_slot::TCB, startup::priority()),
         Ok(()),
     );
 

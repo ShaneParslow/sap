@@ -14,7 +14,8 @@ using Native = import "/system/native.capnp";
 struct DevicesBootstrap $Component.program("devices")
     $Component.exports([(name = "devices", interface = "system/devices.capnp:Devices")])
     $Component.defaultLimits((memory = (reservation = 10485760, limit = 33554432),
-                              priority = 255, maxPriority = 255))
+                              priority = Component.servicePriority,
+                              maxPriority = Component.driverPriority))
     $Native.parameters((cnodeBits = 9)) {
   # Where the calls on its export arrive.
   endpoint @0 :UInt32 $Component.serves;

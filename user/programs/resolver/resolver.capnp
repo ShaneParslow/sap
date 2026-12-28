@@ -13,7 +13,8 @@ using Resolver = import "/system/resolver.capnp";
 struct ResolverBootstrap $Component.program("resolver")
     $Component.exports([(name = "resolver", interface = "system/resolver.capnp:Resolver")])
     $Component.takesChannels
-    $Component.defaultLimits((memory = (reservation = 4194304, limit = 4194304), priority = 255))
+    $Component.defaultLimits((memory = (reservation = 4194304, limit = 4194304),
+                              priority = Component.servicePriority))
     $Native.parameters((processBits = 21)) {
   programs @0 :List(Component.Manifest);
   request @1 :Resolver.Request;

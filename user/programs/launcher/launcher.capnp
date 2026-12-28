@@ -21,7 +21,8 @@ struct LauncherBootstrap $Component.program("launcher")
     $Component.exports([(name = "launcher", interface = "system/launcher.capnp:Launcher")])
     $Component.finishes
     $Component.defaultLimits((memory = (reservation = 25165824, limit = 25165824),
-                              priority = 255, maxPriority = 255))
+                              priority = Component.servicePriority,
+                              maxPriority = Component.servicePriority))
     $Native.parameters(()) {
   # Where the calls on its export arrive.
   endpoint @0 :UInt32 $Component.serves;

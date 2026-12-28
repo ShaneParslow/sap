@@ -207,6 +207,8 @@ pub struct Startup {
     pub cpus: usize,
     /// What the machine offers (`startup_flags`).
     pub flags: usize,
+    /// The priority of the process's thread, for others that it starts.
+    pub priority: usize,
     pub ipc_buffer: usize,
     pub stack: AddressRange,
     /// Addresses in whole pages, with nothing mapped at them, for the process to use.

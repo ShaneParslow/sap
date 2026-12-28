@@ -17,8 +17,6 @@ const READY: usize = 2;
 
 /// How large the stacks of the threads are.
 const STACK_PAGES: usize = 8;
-/// The priority that all threads have, which the root task gave the first.
-const PRIORITY: usize = 255;
 
 /// The loader's threads.
 pub struct Pool {
@@ -32,7 +30,7 @@ pub struct Pool {
 impl Pool {
     pub const fn new() -> Pool {
         Pool {
-            threads: Threads::new(STACK_PAGES, PRIORITY),
+            threads: Threads::new(STACK_PAGES),
             count: 0,
             waiting: 0,
         }

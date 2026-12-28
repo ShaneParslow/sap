@@ -13,7 +13,8 @@ using Native = import "/system/native.capnp";
 # them in one frame.
 struct CheckBootstrap $Component.program("check")
     $Component.defaultLimits((memory = (reservation = 41943040, limit = 58720256),
-                              priority = 255, maxPriority = 255))
+                              priority = Component.programPriority,
+                              maxPriority = Component.driverPriority))
     $Native.parameters((processBits = 22, cnodeBits = 12, stackPages = 32)) {
   # The ASID pool, for address spaces of the processes the checks start.
   asidPool @0 :UInt32 $Component.held("asidPool");

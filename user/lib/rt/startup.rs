@@ -2,7 +2,7 @@
 //! bootstrap message, and how it reports its end (the process ABI,
 //! `sap_process`).
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use sap_process::{BOOTSTRAP_OFFSET, Startup, parent, process_slot};
 use sap_sys::abi::syscall::halt;
@@ -11,6 +11,9 @@ use sap_sys::address::mapped;
 /// Whether a parent started this process: all but the root task's do, whose slots
 /// are the kernel's to lay out.
 static HAS_PARENT: AtomicBool = AtomicBool::new(false);
+
+/// The priority that the parent gave this process's thread.
+static PRIORITY: AtomicUsize = AtomicUsize::new(0);
 
 /// The startup record at `address`, which the parent passed.
 ///
@@ -24,7 +27,14 @@ pub unsafe fn record(address: usize) -> &'static Startup {
     // writes it after the process starts.
     let startup = unsafe { &*mapped::<Startup>(address) };
     sap_channel::set_cpus(startup.cpus);
+    PRIORITY.store(startup.priority, Ordering::Relaxed);
     startup
+}
+
+/// The priority that this process was started with (`Startup::priority`), once it has read
+/// its `record`.
+pub fn priority() -> usize {
+    PRIORITY.load(Ordering::Relaxed)
 }
 
 /// The bootstrap message that follows the startup record in its pages, in the

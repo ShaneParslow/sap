@@ -9,7 +9,8 @@ using Native = import "/system/native.capnp";
 struct LogBootstrap $Component.program("log")
     $Component.exports([(name = "log", interface = "system/log.capnp:Log")])
     $Component.takesChannels
-    $Component.defaultLimits((memory = (reservation = 2097152, limit = 2097152), priority = 255))
+    $Component.defaultLimits((memory = (reservation = 2097152, limit = 2097152),
+                              priority = Component.servicePriority))
     $Native.parameters((stackPages = 12)) {
   # Where the calls on its export arrive.
   endpoint @0 :UInt32 $Component.serves;

@@ -16,6 +16,7 @@ use crate::account;
 use crate::addresses::Addresses;
 use crate::mapping;
 use crate::slots::{self, slot};
+use crate::startup;
 
 const PAGE: usize = 4096;
 
@@ -51,17 +52,15 @@ pub struct Threads {
     started: usize,
     /// How large each stack is.
     stack_pages: usize,
-    priority: usize,
 }
 
 impl Threads {
-    /// None yet. Each has a stack of `stack_pages` pages, and runs with `priority`, which
-    /// may be no higher than the `maxPriority` of the program's limits.
-    pub const fn new(stack_pages: usize, priority: usize) -> Self {
+    /// None yet. Each has a stack of `stack_pages` pages, and runs with the priority that
+    /// the program was started with, so its `maxPriority` has to be as high.
+    pub const fn new(stack_pages: usize) -> Self {
         Threads {
             started: 0,
             stack_pages,
-            priority,
         }
     }
 
@@ -137,7 +136,7 @@ impl Threads {
 
         let (cnode, vspace) = (process_slot::CNODE, process_slot::VSPACE);
         tcb::configure(thread, cnode, vspace, Some((buffer, buffer_at)))?;
-        tcb::set_priority(thread, process_slot::TCB, self.priority)?;
+        tcb::set_priority(thread, process_slot::TCB, startup::priority())?;
         if let Some(cpu) = cpu {
             tcb::set_cpu(thread, cpu)?;
         }

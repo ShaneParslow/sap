@@ -41,7 +41,7 @@ use sap_ring::pages::{Frames, MAX_PAGES, Sender};
 use sap_ring::{Layout as RingLayout, PAGE};
 use sap_rt::abi::{object, rights};
 use sap_rt::addresses::Addresses;
-use sap_rt::{endpoint, mapping, notification, slots, tcb, untyped};
+use sap_rt::{endpoint, mapping, notification, slots, startup, tcb, untyped};
 
 use crate::processes::{Mode, PEER, peer_bootstrap};
 use crate::rt::{SPAWN_SLOTS, spawn};
@@ -182,7 +182,7 @@ fn connect_peer<'b>(
         (slot(put_mine), Give::Copy(rights::WRITE)),
     ];
     let launch = Launch {
-        priority: 255,
+        priority: startup::priority(),
         parent_endpoint: Some(parent_ep),
         imports: &imports,
         bootstrap: &bootstrap[..len],

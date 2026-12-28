@@ -29,6 +29,7 @@ mod machine;
 use alloc::vec::Vec;
 use core::iter;
 
+use sap_interfaces::component_capnp::SERVICE_PRIORITY;
 use sap_interfaces::loader_capnp::{LOADERS_PARENT, LOADING};
 use sap_interfaces::memory_capnp::{MEMORY_STATUS, ROOT_ACCOUNT};
 use sap_loader::{self as loader, Give, LAUNCH, Launch, Parent, Slots};
@@ -241,6 +242,7 @@ fn start_memory_manager(parent: &Parent, accounts: usize, ram: &[usize], ends: u
     let given = iter::once(accounts).chain(ram.iter().copied());
     let imports: Vec<(SlotRef, Give)> = given.map(copy).collect();
     let launch = Launch {
+        priority: 255,
         cnode_radix: 12,
         spare_bits: Some(MEMORY_SPARE_BITS),
         imports: &imports,
@@ -287,6 +289,7 @@ fn start_supervisor(
     // As the build numbers them (`tools/manifests`).
     let [status, machine] = holds;
     let launch = Launch {
+        priority: 255,
         // It gives its components their priorities.
         max_priority: 255,
         cnode_radix: 12,
@@ -323,6 +326,8 @@ fn start_loader(parent: &Parent, between: &Between) {
     let loading = new_badged(between.supervisor, CLIENT, LOADING);
     // As the build numbers them (`tools/manifests`).
     let launch = Launch {
+        // It copies and hashes whole images, which drivers mustn't wait for.
+        priority: SERVICE_PRIORITY as usize,
         // It gives components their priorities.
         max_priority: 255,
         cnode_radix: 8,
@@ -340,11 +345,10 @@ fn start_loader(parent: &Parent, between: &Between) {
     start("the loader", LOADER, &parent, launch, end);
 }
 
-/// Build a process from `image` as `launch` says, at the highest priority,
-/// and start it. It reports its exit and its faults with the capability in slot `end`.
+/// Build a process from `image` as `launch` says, and start it. It reports its exit and
+/// its faults with the capability in slot `end`.
 fn start(name: &str, image: &[u8], parent: &Parent, launch: Launch, end: usize) {
     let launch = Launch {
-        priority: 255,
         parent_endpoint: Some(end),
         ..launch
     };
