@@ -423,10 +423,10 @@ fn pages_taken_away(place: &Place) {
 }
 
 /// The machine's instruction that jumps to itself.
-const LOOP: u32 = match cfg!(target_arch = "arm") {
-    true => 0xeaff_fffe,
-    false => 0x0000_006f,
-};
+#[cfg(target_arch = "arm")]
+const LOOP: u32 = 0xeaff_fffe;
+#[cfg(target_arch = "riscv64")]
+const LOOP: u32 = 0x0000_006f;
 
 /// Address spaces deleted while a thread on another CPU runs in them, and the memory of the
 /// root table used for something else at once. The rest of the page tables and the code stay,

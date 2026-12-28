@@ -1,15 +1,16 @@
 //! The order of a thread's registers in `TCB_READ_REGISTERS` and
 //! `TCB_WRITE_REGISTERS` messages. On every machine there are `PC`, `SP`, `TP` (the
 //! thread pointer), `A0` with the registers of a function's further arguments after it,
-//! and `COUNT`, how many there are.
+//! and `COUNT`, how many there are. Each architecture has its own order; there is none
+//! for one that sap doesn't run on.
 
 #[cfg(target_arch = "arm")]
 pub use arm::*;
-#[cfg(not(target_arch = "arm"))]
+#[cfg(target_arch = "riscv64")]
 pub use riscv::*;
 
 /// RISC-V.
-#[cfg(not(target_arch = "arm"))]
+#[cfg(target_arch = "riscv64")]
 mod riscv {
     pub const PC: usize = 0;
     pub const RA: usize = 1;
