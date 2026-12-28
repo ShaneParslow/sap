@@ -3,10 +3,12 @@
 
 use capnp::message::{Builder, SingleSegmentAllocator};
 use sap_interfaces::component_capnp::{DRIVER_PRIORITY, SERVICE_PRIORITY};
-use sap_interfaces::rpc::{devices, watchdog};
+use sap_interfaces::rpc::{block_device, devices, ethernet_device, random, watchdog};
 use sap_ring::as_bytes_mut;
 use sap_rpc::{Error, Object, Window};
+use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::slots::{self, OwnedSlot};
+use sap_rt::{account, println};
 
 use crate::Env;
 use crate::components::devices_capnp::devices_bootstrap;
@@ -160,6 +162,62 @@ impl Manager {
         Ok(device.expect("a watchdog"))
     }
 
+    /// Wait until each driver whose device uses memory by itself has all of it: until it
+    /// answers a call.
+    fn wait_for_memory(&self) {
+        let arrives = OwnedSlot::empty().expect("a slot");
+        let mut devices = devices::Client(Object {
+            capability: self.devices,
+            window: Window {
+                space: sap_process::process_slot::CNODE,
+                first: arrives.number(),
+                count: 1,
+            },
+        });
+        let mut words = [0; MAX_MESSAGE_LENGTH];
+
+        for number in 0..self.count() {
+            let disk = self.disk(number).expect("a disk");
+            let about = block_device::Client(Object::new(disk.number()))
+                .info(&mut words, |_, _| ())
+                .map(drop);
+            about.expect("about the disk");
+        }
+        for number in 0..self.ethernet_devices() {
+            let device = {
+                let reply = devices
+                    .ethernet_device(&mut words, |mut params, _| params.set_number(number))
+                    .expect("an Ethernet device");
+                let results = reply.get().expect("results");
+                let device = results.device_slot(&reply.capabilities());
+                device.and_then(OwnedSlot::take).expect("its capability")
+            };
+            let about = ethernet_device::Client(Object::new(device.number()))
+                .info(&mut words, |_, _| ())
+                .map(drop);
+            about.expect("about the Ethernet device");
+        }
+        let count = {
+            let count = devices.random_devices(&mut words, |_, _| ());
+            let count = count.expect("how many random devices");
+            count.get().expect("results").get_count()
+        };
+        for number in 0..count {
+            let device = {
+                let reply = devices
+                    .random_device(&mut words, |mut params, _| params.set_number(number))
+                    .expect("a random device");
+                let results = reply.get().expect("results");
+                let device = results.device_slot(&reply.capabilities());
+                device.and_then(OwnedSlot::take).expect("its capability")
+            };
+            let bytes = random::Client(Object::new(device.number()))
+                .bytes(&mut words, |mut params, _| params.set_count(8))
+                .map(drop);
+            bytes.expect("random bytes");
+        }
+    }
+
     /// End it, and its drivers with it.
     pub fn stop(self) {
         stop(self.handle);
@@ -175,4 +233,19 @@ fn keep(watchdog: &OwnedSlot, seconds: u32) {
     let mut watchdog = watchdog::Client(Object::new(watchdog.number()));
     let kept = watchdog.keep(&mut words, |mut params, _| params.set_seconds(seconds));
     kept.map(drop).expect("have the watchdog wait");
+}
+
+/// Devices keep the memory that they use by themselves when their drivers end. The next
+/// drivers have it taken back before they get theirs, so the machine never has more of it in
+/// use, however often drivers and device managers end.
+pub fn check_memory_of_devices(info: &Env) {
+    let held = [(); 4].map(|()| {
+        let manager = Manager::start(info);
+        manager.wait_for_memory();
+        manager.stop();
+        let books = account::machine_memory(info.memory_status);
+        books.expect("the status").held
+    });
+    assert_eq!(held, [held[0]; 4], "what the machine holds");
+    println!("devices have no more memory after several device managers than after one");
 }

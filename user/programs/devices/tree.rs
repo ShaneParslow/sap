@@ -10,7 +10,7 @@ use fdt::node::FdtNode;
 use sap_rt::println;
 
 use crate::driver::Kind;
-use crate::machine::{Error, Machine, PAGE, Page};
+use crate::machine::{DeviceMemory, Error, Machine, PAGE, Page};
 
 /// SigmaStar's interrupt controllers, which are between devices and the GIC.
 const SIGMASTAR: &str = "mstar,mst-intc";
@@ -20,6 +20,8 @@ const FIRST_SHARED: usize = 32;
 /// A device found.
 pub struct Found {
     pub kind: Kind,
+    /// What the device tree says about it.
+    pub node: FdtNode<'static, 'static>,
     /// Its registers, in as many places as the device tree says: at least one.
     pub registers: Vec<Registers>,
     /// Its interrupt line, if it has one.
@@ -27,8 +29,10 @@ pub struct Found {
     /// What to add to a physical address, wrapping around, for the address by which the
     /// device reads and writes that memory.
     pub dma_offset: usize,
-    /// The Ethernet address it is to have, if the device tree has one for it.
-    pub ethernet_address: Option<[u8; 6]>,
+    /// The handler of its interrupt line, and the memory it has, once its driver has asked
+    /// for them.
+    pub handler: Option<usize>,
+    pub memory: Option<DeviceMemory>,
 }
 
 /// Registers of a device's that are in one page.
@@ -48,11 +52,6 @@ impl Registers {
     /// Where they start in their page, in bytes.
     pub fn offset(&self) -> usize {
         self.address % PAGE
-    }
-
-    /// Where they are mapped for this program.
-    pub fn mapped(&self) -> usize {
-        self.page.addresses.start() + self.offset()
     }
 }
 
@@ -109,7 +108,7 @@ pub fn interrupt_line(tree: &Fdt, node: &FdtNode) -> Option<usize> {
 
 /// What to add to a physical address, wrapping around, for the address by which the device of
 /// `node` has that memory: the bus that it is on says so, if they differ.
-fn dma_offset(tree: &Fdt, node: &FdtNode) -> usize {
+pub fn dma_offset(tree: &Fdt, node: &FdtNode) -> usize {
     let is_bus = |bus: &FdtNode| bus.children().any(|child| child.name == node.name);
     let bus = tree.all_nodes().find(is_bus);
     let Some(ranges) = bus.and_then(|bus| bus.property("dma-ranges")) else {
@@ -132,11 +131,9 @@ fn words(value: &[u8]) -> impl Iterator<Item = usize> {
 
 /// Every device of `machine` that is one of `kinds`, of those that the device tree names.
 pub fn devices(machine: &mut Machine, kinds: &[Kind]) -> Vec<Found> {
-    let tree = machine.device_tree();
-    if tree.is_empty() {
+    let Some(tree) = machine.device_tree() else {
         return Vec::new();
-    }
-    let tree = &Fdt::new(tree).expect("devices: the device tree");
+    };
 
     let mut pages = Pages(Vec::new());
     let mut found = Vec::new();
@@ -159,13 +156,14 @@ pub fn devices(machine: &mut Machine, kinds: &[Kind]) -> Vec<Found> {
                 }
             };
 
-            let address = node.property("local-mac-address");
             found.push(Found {
                 kind,
+                node,
                 registers,
                 line: interrupt_line(tree, &node),
                 dma_offset: dma_offset(tree, &node),
-                ethernet_address: address.and_then(|address| address.value.try_into().ok()),
+                handler: None,
+                memory: None,
             });
         }
     }

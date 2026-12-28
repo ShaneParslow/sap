@@ -4,15 +4,16 @@
 //!
 //! - `machine` has the capability to all devices, and makes from it what one
 //!   driver needs: a device's registers, its interrupt, and memory for DMA.
+//! - `device` serves that to the driver, when it asks (`interfaces/system/device.capnp`).
 //! - `tree` finds the board's own devices in the device tree.
 //! - `virtio` finds the virtio devices there, and looks at what each is, which only
 //!   the device itself says.
 //! - `driver` starts a driver, through the supervisor.
 //!
 //! What it gives to drivers stays its own, or the machine's. So a driver that
-//! fails is started again with the same, by the supervisor; and when this
-//! program itself is started again, it takes everything back, resets the
-//! devices, and starts over.
+//! fails is started again by the supervisor, and gets the same when it asks. When
+//! this program itself is started again, it takes everything back and starts over,
+//! but for the memory that devices have: their new drivers reset them first.
 //!
 //! TODO: hear of a driver that keeps failing, which the supervisor gives up on:
 //! its device is still given out, and calls on it fail.
@@ -26,63 +27,18 @@
 
 extern crate alloc;
 
+mod device;
 mod driver;
 mod machine;
 mod tree;
 mod virtio;
 
-/// Generated from the component schemas of `devices` and of the drivers
+/// Generated from the component schema of `devices`
 /// (`user/programs/<name>/<name>.capnp`).
 mod components {
     #[allow(clippy::all, dead_code)]
     pub mod devices_capnp {
         include!(concat!(env!("OUT_DIR"), "/devices/devices_capnp.rs"));
-    }
-    #[allow(clippy::all, dead_code)]
-    pub mod sigmastar_ethernet_capnp {
-        include!(concat!(
-            env!("OUT_DIR"),
-            "/sigmastar-ethernet/sigmastar_ethernet_capnp.rs"
-        ));
-    }
-    #[allow(clippy::all, dead_code)]
-    pub mod sigmastar_random_capnp {
-        include!(concat!(
-            env!("OUT_DIR"),
-            "/sigmastar-random/sigmastar_random_capnp.rs"
-        ));
-    }
-    #[allow(clippy::all, dead_code)]
-    pub mod virtio_block_capnp {
-        include!(concat!(
-            env!("OUT_DIR"),
-            "/virtio-block/virtio_block_capnp.rs"
-        ));
-    }
-    #[allow(clippy::all, dead_code)]
-    pub mod virtio_ethernet_capnp {
-        include!(concat!(
-            env!("OUT_DIR"),
-            "/virtio-ethernet/virtio_ethernet_capnp.rs"
-        ));
-    }
-    #[allow(clippy::all, dead_code)]
-    pub mod virtio_random_capnp {
-        include!(concat!(
-            env!("OUT_DIR"),
-            "/virtio-random/virtio_random_capnp.rs"
-        ));
-    }
-    #[allow(clippy::all, dead_code)]
-    pub mod virtio_serial_capnp {
-        include!(concat!(
-            env!("OUT_DIR"),
-            "/virtio-serial/virtio_serial_capnp.rs"
-        ));
-    }
-    #[allow(clippy::all, dead_code)]
-    pub mod watchdog_capnp {
-        include!(concat!(env!("OUT_DIR"), "/watchdog/watchdog_capnp.rs"));
     }
 }
 
@@ -91,7 +47,7 @@ use alloc::vec::Vec;
 use capnp::message::{Reader, ReaderOptions, SegmentArray};
 use components::devices_capnp::devices_bootstrap;
 use sap_interfaces::devices_capnp::devices as methods;
-use sap_interfaces::rpc::devices;
+use sap_interfaces::rpc::{self, devices};
 use sap_interfaces::{block_capnp, ethernet_capnp, random_capnp, serial_capnp, watchdog_capnp};
 use sap_process::process_slot;
 use sap_rpc::{Exception, Give, Gives, Listener, NoChannels, Request, Window};
@@ -101,9 +57,9 @@ use sap_rt::runtime::{self, Resources};
 use sap_rt::slots::{self, slot};
 use sap_rt::{account, print, println, startup, untyped};
 
+use crate::device::Devices;
 use crate::driver::{Driver, Kind};
 use crate::machine::Machine;
-use crate::tree::Found;
 
 #[unsafe(no_mangle)]
 fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
@@ -137,13 +93,17 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     ];
     let watchdogs = driver::watchdogs(watchdog.expect("devices: a driver's hash"));
     let drivers = drivers.into_iter().chain(watchdogs);
-    let drivers: Vec<Driver> = drivers.filter(Driver::is_there).collect();
+    let drivers = drivers.filter(|driver| !driver.image_hash.is_empty());
+    let drivers: Vec<Driver> = drivers.collect();
     let supervisor = import(bootstrap.get_supervisor());
     let machine = import(bootstrap.get_machine());
-    let mut service = Service::start(machine, supervisor, &drivers);
+    let endpoint = import(bootstrap.get_endpoint());
+
+    let mut devices = find(machine, &drivers);
+    let mut service = Service::start(&devices, endpoint, supervisor, &drivers);
 
     let listener = Listener {
-        endpoint: import(bootstrap.get_endpoint()),
+        endpoint,
         reply: new_reply(),
         space: process_slot::CNODE,
         // The devices it gives are the drivers' objects, not its own.
@@ -153,6 +113,9 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     };
     let mut answer = [0; MAX_MESSAGE_LENGTH];
     let error = listener.run(&mut NoChannels, &mut answer, |request, answer| {
+        if let Some(mut called) = devices.called(request.badge) {
+            return rpc::device::serve(&mut called, request, answer);
+        }
         devices::serve(&mut service, request, answer)
     });
     panic!("devices: receive: {error:?}");
@@ -169,7 +132,17 @@ fn new_reply() -> usize {
     reply
 }
 
-/// The capabilities to the devices, by their numbers.
+/// The devices of the machine at `machine` that one of `drivers` is for. One that can't be had
+/// is reported and left out.
+fn find(machine: usize, drivers: &[Driver]) -> Devices {
+    let mut machine = Machine::open(machine).expect("devices: the machine");
+    let kinds: Vec<Kind> = drivers.iter().map(|driver| driver.kind).collect();
+    let mut found = virtio::devices(&mut machine, &kinds);
+    found.extend(tree::devices(&mut machine, &kinds));
+    Devices::new(machine, found)
+}
+
+/// What the drivers serve: the capabilities to it, by the numbers of the devices.
 #[derive(Default)]
 struct Service {
     disks: Vec<usize>,
@@ -180,34 +153,21 @@ struct Service {
 }
 
 impl Service {
-    /// Find the devices of the machine at `machine`, and start for each the one of
-    /// `drivers` that is for its kind, with the supervisor at `supervisor`. A device that
-    /// can't be had is reported and left out.
-    fn start(machine: usize, supervisor: usize, drivers: &[Driver]) -> Self {
-        let mut machine = Machine::open(machine).expect("devices: the machine");
-        let kinds: Vec<Kind> = drivers.iter().map(|driver| driver.kind).collect();
-        let mut found = virtio::devices(&mut machine, &kinds);
-        found.extend(tree::devices(&mut machine, &kinds));
-        let found = found.iter().filter_map(|device| {
+    /// Start for each of `devices` the one of `drivers` that is for its kind, with the
+    /// supervisor at `supervisor`. A driver calls its device, by a capability to `endpoint`,
+    /// and waits until this program listens there. A device whose driver can't be started is
+    /// reported and left out.
+    fn start(devices: &Devices, endpoint: usize, supervisor: usize, drivers: &[Driver]) -> Self {
+        let mut service = Service::default();
+        for (number, device) in devices.found().iter().enumerate() {
             let driver = drivers.iter().find(|driver| driver.kind == device.kind);
             let driver = driver.expect("devices: only kinds with a driver are looked for");
-            if !driver.fits(device) {
-                let (name, address) = (driver.name, device.address());
-                println!("the {name} at {address:#x}: not as its driver needs it");
-                return None;
-            }
-            driver.stop(device);
-            Some((driver, device))
-        });
-        let found: Vec<(&Driver, &Found)> = found.collect();
-        // Each was reset or stopped, so nothing writes to the memory for DMA any more.
-        let mut memory = machine.dma_memory().expect("devices: memory for DMA");
 
-        let mut service = Service::default();
-        for (driver, device) in found {
-            let devices = service.devices(driver.interface);
-            match driver.start(supervisor, &machine, &mut memory, device, devices.len()) {
-                Ok(device) => devices.push(device),
+            let capability = devices.capability(endpoint, number);
+            let capability = capability.expect("devices: a capability for a driver");
+            let served = service.served(driver.interface);
+            match driver.start(supervisor, capability, served.len()) {
+                Ok(device) => served.push(device),
                 Err(error) => {
                     println!("the {} at {:#x}: {error:?}", driver.name, device.address());
                 }
@@ -225,7 +185,7 @@ impl Service {
     }
 
     /// The devices that are served with the interface `interface`.
-    fn devices(&mut self, interface: u64) -> &mut Vec<usize> {
+    fn served(&mut self, interface: u64) -> &mut Vec<usize> {
         match interface {
             block_capnp::block_device::TYPE_ID => &mut self.disks,
             ethernet_capnp::ethernet_device::TYPE_ID => &mut self.ethernet_devices,

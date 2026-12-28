@@ -3,9 +3,9 @@
 
 use core::ptr;
 
-use sap_rt::abi::rights;
+use sap_device::{Device, Memory};
 use sap_rt::address::mapped;
-use sap_rt::{mapping, sys, timers, vspace};
+use sap_rt::timers;
 use sap_virtio::{Error, Interrupts, Offers, Queue, Registers, device};
 
 const PAGE: usize = 4096;
@@ -18,21 +18,6 @@ const BUFFER_LENGTH: usize = PAGE - BUFFER;
 /// some to come together.
 const LONGEST: u64 = 30;
 
-/// The capabilities a source is made of.
-pub struct Parts {
-    /// The frame with its registers, where they are in it, and the handler of its
-    /// interrupt.
-    pub registers: usize,
-    pub registers_offset: usize,
-    pub interrupt: usize,
-    /// A frame of RAM for the device: for the queue, and the buffer.
-    pub queue: usize,
-    /// A notification for its interrupts, which nothing else uses.
-    pub notification: usize,
-    /// Units of time in a second.
-    pub timer_hz: u64,
-}
-
 /// Why the device can't be started.
 #[derive(Debug)]
 #[allow(dead_code, reason = "read by the panic message")]
@@ -41,7 +26,7 @@ pub enum StartError {
     NotASource,
     Device(Error),
     Timer(timers::Error),
-    Kernel(sys::Error),
+    Access(sap_device::Error),
 }
 
 impl From<Error> for StartError {
@@ -56,9 +41,9 @@ impl From<timers::Error> for StartError {
     }
 }
 
-impl From<sys::Error> for StartError {
-    fn from(error: sys::Error) -> Self {
-        StartError::Kernel(error)
+impl From<sap_device::Error> for StartError {
+    fn from(error: sap_device::Error) -> Self {
+        StartError::Access(error)
     }
 }
 
@@ -67,42 +52,38 @@ pub struct Source {
     registers: Registers,
     interrupts: Interrupts,
     offers: Offers,
-    /// Where the buffer is mapped, and in physical memory.
-    buffer: *mut u8,
-    buffer_address: u64,
+    /// The page with the queue and, from `BUFFER` on, the buffer.
+    page: Memory,
 }
 
 impl Source {
-    /// Start the device made of `parts`, whatever state it was left in.
-    pub fn start(parts: Parts) -> Result<Self, StartError> {
-        let granted = rights::READ | rights::WRITE;
-        let registers = mapping::map_for_good(&[parts.registers, parts.queue], granted)?;
-        let queue_at = registers + PAGE;
-
+    /// Start `device`, whatever state it was left in. Its interrupts signal `notification`,
+    /// which nothing else uses. There are `timer_hz` units of time in a second.
+    pub fn start(device: &Device, notification: usize, timer_hz: u64) -> Result<Self, StartError> {
         // SAFETY: the page is mapped for good, and holds a device's registers.
-        let registers = unsafe { Registers::new(registers + parts.registers_offset) };
+        let registers = unsafe { Registers::new(device.registers(0)?) };
         if registers.device() != Some(device::ENTROPY) {
             return Err(StartError::NotASource);
         }
-        // This resets it, so it is done with whatever the last driver asked of it, and with
-        // the page. It has no features of its own.
+        // This resets it. It has no features of its own.
         registers.begin(0)?;
+        // SAFETY: so it is done with whatever the last driver asked of it, and with the
+        // memory. This program has none yet.
+        unsafe { device.release_memory()? };
 
-        let queue_address = vspace::frame_address(parts.queue)?;
+        let page = device.allocate(PAGE)?;
         // SAFETY: the page is mapped for good; this and the device alone use it, and the
         // rest of it is the buffer.
-        let queue = unsafe { Queue::new(queue_at, queue_address) };
+        let queue = unsafe { Queue::new(page.mapped, page.address) };
         registers.start_queue(0, &queue)?;
 
-        let longest = LONGEST * parts.timer_hz;
-        let interrupts = Interrupts::new(parts.interrupt, parts.notification, longest)?;
+        let interrupts = Interrupts::new(device.interrupt()?, notification, LONGEST * timer_hz)?;
         registers.ready();
         Ok(Source {
             registers,
             interrupts,
             offers: Offers::of_room(queue),
-            buffer: mapped(queue_at + BUFFER),
-            buffer_address: (queue_address + BUFFER) as u64,
+            page,
         })
     }
 
@@ -119,9 +100,10 @@ impl Source {
     /// Ask the device for as much as `out` has room for, at most the buffer: how much it
     /// gave, at least a byte.
     fn ask(&mut self, out: &mut [u8]) -> usize {
+        let address = self.page.address + BUFFER as u64;
         // SAFETY: the driver's own page; the buffer is on offer only until the device
         // has filled it, which this waits for.
-        unsafe { self.offers.offer(0, self.buffer_address, out.len() as u32) };
+        unsafe { self.offers.offer(0, address, out.len() as u32) };
         self.registers.notify(0);
         let mut taken = None;
         self.interrupts.wait_until(&self.registers, || {
@@ -137,11 +119,12 @@ impl Source {
             "virtio-random: the device gave {written} bytes of {}",
             out.len()
         );
+        let buffer = mapped::<u8>(self.page.mapped + BUFFER);
         // SAFETY: the buffer is mapped, at least as long as `out`, and the device is done
         // with it. What was given isn't to be found there afterwards.
         unsafe {
-            ptr::copy_nonoverlapping(self.buffer, out.as_mut_ptr(), written);
-            ptr::write_bytes(self.buffer, 0, written);
+            ptr::copy_nonoverlapping(buffer, out.as_mut_ptr(), written);
+            ptr::write_bytes(buffer, 0, written);
         }
         written
     }

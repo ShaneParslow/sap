@@ -3,7 +3,27 @@
 mod allwinner;
 mod sigmastar;
 
-use crate::components::watchdog_capnp::Maker;
+/// Whose watchdog it is, which says what the registers are.
+#[derive(Clone, Copy)]
+pub enum Maker {
+    /// The one in Allwinner's D1 that resets all of the chip.
+    Allwinner,
+    /// The one in SigmaStar's SSD202D and its relatives.
+    SigmaStar,
+}
+
+impl Maker {
+    /// Whose it is by the names in `compatible`, the property of a device tree: texts that
+    /// each end with a zero byte.
+    pub fn of(compatible: &[u8]) -> Option<Maker> {
+        let mut names = compatible.split(|&byte| byte == 0);
+        names.find_map(|name| match name {
+            b"allwinner,sun20i-d1-wdt-reset" => Some(Maker::Allwinner),
+            b"mstar,msc313e-wdt" => Some(Maker::SigmaStar),
+            _ => None,
+        })
+    }
+}
 
 /// How long a watchdog takes to run down.
 #[derive(Clone, Copy)]

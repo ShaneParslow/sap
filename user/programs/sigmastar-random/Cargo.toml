@@ -10,11 +10,8 @@ test = false
 bench = false
 
 [dependencies]
-capnp = { version = "0.27.2", default-features = false }
+sap-device = { path = "../../lib/device" }
 sap-interfaces = { path = "../../lib/interfaces" }
 sap-process = { path = "../../lib/process" }
 sap-rpc = { path = "../../lib/rpc" }
 sap-rt = { path = "../../lib/rt" }
-
-[build-dependencies]
-sap-bindings = { path = "../../../tools/bindings" }

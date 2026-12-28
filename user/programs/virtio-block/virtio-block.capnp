@@ -16,18 +16,8 @@ struct VirtioBlockBootstrap $Component.program("virtio-block")
     $Component.defaultLimits((memory = (reservation = 2097152, limit = 2097152),
                               priority = Component.driverPriority))
     $Native.parameters(()) {
-  # Where the calls on its export arrive.
+  # As every driver (`DriverBootstrap` in `interfaces/system/device.capnp`).
   endpoint @0 :UInt32 $Component.serves;
-  # The page with the device's registers.
-  registers @1 :UInt32 $Component.argument("");
-  # The handler of its interrupt line.
-  interrupt @2 :UInt32 $Component.argument("");
-  # Two pages that the device reads and writes: for its queue, and for the
-  # blocks. They are the device manager's, not this program's, since the device
-  # may go on writing to them when this program has ended.
-  queue @3 :UInt32 $Component.argument("");
-  buffer @4 :UInt32 $Component.argument("");
-  log @5 :UInt32 $Component.interface("system/log.capnp:Log");
-  # Where they start in the page, in bytes. Other devices' may be in it too.
-  registersOffset @6 :UInt32;
+  device @1 :UInt32 $Component.argument("system/device.capnp:Device");
+  log @2 :UInt32 $Component.interface("system/log.capnp:Log");
 }

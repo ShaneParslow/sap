@@ -1,5 +1,5 @@
-//! The driver of a board's watchdog: serves it, whose registers it gets as an argument, as a
-//! `Watchdog` (`interfaces/system/watchdog.capnp`). `registers` talks to the device, of which
+//! The driver of a board's watchdog: serves it, whose registers it gets from the device manager,
+//! as a `Watchdog` (`interfaces/system/watchdog.capnp`). `registers` talks to the device, of which
 //! each maker has its own; this file is the server around it.
 //!
 //! It winds the watchdog every few seconds, for as long as its clients asked for. So the
@@ -15,31 +15,20 @@ extern crate alloc;
 
 mod registers;
 
-/// Generated from the component schema of `watchdog`
-/// (`user/programs/<name>/<name>.capnp`).
-mod components {
-    #[allow(clippy::all, dead_code)]
-    pub mod watchdog_capnp {
-        include!(concat!(env!("OUT_DIR"), "/watchdog/watchdog_capnp.rs"));
-    }
-}
-
 use alloc::vec;
 
-use capnp::message::{Reader, ReaderOptions, SegmentArray};
-use components::watchdog_capnp::watchdog_bootstrap;
+use sap_device::Driver;
 use sap_interfaces::rpc::watchdog;
 use sap_interfaces::watchdog_capnp::watchdog as methods;
 use sap_process::process_slot;
 use sap_rpc::{Answer, Answered, Exception, Gives, Listener, Request, Serve, Window};
-use sap_rt::abi::{object, rights};
+use sap_rt::abi::object;
 use sap_rt::channels::{Acceptor, MAX_ANSWER};
 use sap_rt::objects::Pool;
-use sap_rt::runtime::{self, Resources};
 use sap_rt::timer::Alarm;
-use sap_rt::{mapping, print, println, startup, sys};
+use sap_rt::{println, sys};
 
-use registers::{Period, Registers};
+use registers::{Maker, Period, Registers};
 
 /// Seconds from one winding to the next: well within the 16 that a watchdog takes to run
 /// down, so that a machine which is merely busy isn't reset.
@@ -51,28 +40,17 @@ const OBJECTS: usize = 2;
 
 #[unsafe(no_mangle)]
 fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
-    // SAFETY: the loader started this process with its startup record.
-    let startup = unsafe { startup::record(startup_record) };
-    runtime::start(Resources::of(startup));
+    // SAFETY: the loader started this process with its startup record, and nothing ran yet.
+    let driver = unsafe { Driver::start(startup_record) };
 
-    let segments = [startup::bootstrap(startup)];
-    let reader = Reader::new(SegmentArray::new(&segments), ReaderOptions::new());
-    let bootstrap = reader
-        .get_root::<watchdog_bootstrap::Reader>()
-        .expect("watchdog: bootstrap message");
-    let import = |index| {
-        let import = startup::import(startup, index);
-        import.expect("watchdog: no such import")
-    };
-    print::set_log(import(bootstrap.get_log()));
-
-    let page = import(bootstrap.get_registers());
-    let page = mapping::map_for_good(&[page], rights::READ | rights::WRITE);
-    let page = page.expect("watchdog: map its registers");
-    let address = page + bootstrap.get_registers_offset() as usize;
-    let maker = bootstrap.get_maker().expect("watchdog: a known maker");
+    let maker = driver
+        .device
+        .property("compatible", |names| Maker::of(names?));
+    let maker = maker.expect("watchdog: ask what it is");
+    let maker = maker.expect("watchdog: a known maker");
+    let address = driver.device.registers(0).expect("watchdog: its registers");
     // SAFETY: the page is mapped for good, and the device manager found the registers of
-    // this maker's watchdog at that offset.
+    // this maker's watchdog there.
     let registers = unsafe { Registers::new(address, maker) };
 
     let mut channels = Acceptor::new(OBJECTS);
@@ -80,13 +58,13 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let mut service = Service {
         registers,
         alarm: Alarm::new(timer.number()),
-        timer_hz: startup.timer_hz,
+        timer_hz: driver.startup.timer_hz,
         until: None,
     };
 
     let reply = Pool::new(object::REPLY).take();
     let listener = Listener {
-        endpoint: import(bootstrap.get_endpoint()),
+        endpoint: driver.endpoint,
         reply: reply.expect("watchdog: a reply object"),
         space: process_slot::CNODE,
         // It has no objects to give, and no call brings any.

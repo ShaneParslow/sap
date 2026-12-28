@@ -20,9 +20,9 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use sap_rt::abi::rights;
+use sap_device::{Device, Memory};
 use sap_rt::address::mapped;
-use sap_rt::{interrupt, mapping, sys, vspace};
+use sap_rt::{interrupt, sys};
 use sap_virtio::{Error, Offers, Queue, Registers, device};
 
 const PAGE: usize = 4096;
@@ -77,22 +77,6 @@ const EVENTS: usize = Queue::SIZE as usize;
 /// How many messages may be on their way to the device: more than it is ever told at once.
 const REQUESTS: usize = Queue::SIZE as usize;
 
-/// The capabilities a port is made of.
-pub struct Parts {
-    /// The frame with its registers, where they are in it, and the handler of its
-    /// interrupt.
-    pub registers: usize,
-    pub registers_offset: usize,
-    pub interrupt: usize,
-    /// What the interrupt is to signal.
-    pub signal: usize,
-    /// Four frames of RAM for the device.
-    pub events: usize,
-    pub requests: usize,
-    pub input: usize,
-    pub output: usize,
-}
-
 /// Why a port can't be started.
 #[derive(Debug)]
 #[allow(dead_code, reason = "read by the panic message")]
@@ -100,12 +84,19 @@ pub enum StartError {
     /// The registers aren't those of a virtio serial device.
     NotSerial,
     Device(Error),
+    Access(sap_device::Error),
     Kernel(sys::Error),
 }
 
 impl From<Error> for StartError {
     fn from(error: Error) -> Self {
         StartError::Device(error)
+    }
+}
+
+impl From<sap_device::Error> for StartError {
+    fn from(error: sap_device::Error) -> Self {
+        StartError::Access(error)
     }
 }
 
@@ -118,19 +109,12 @@ impl From<sys::Error> for StartError {
 /// A page of RAM that the device uses too: a queue, and after it, from `Queue::REST` on,
 /// what goes through it.
 #[derive(Clone, Copy)]
-struct Shared {
-    /// Where it is mapped, and in physical memory.
-    mapped: usize,
-    address: u64,
-}
+struct Shared(Memory);
 
 impl Shared {
-    /// The page of `frame`, which it maps.
-    fn map(frame: usize) -> Result<Self, StartError> {
-        Ok(Shared {
-            mapped: mapping::map_for_good(&[frame], rights::READ | rights::WRITE)?,
-            address: vspace::frame_address(frame)? as u64,
-        })
+    /// A new one for `device`.
+    fn new(device: &Device) -> Result<Self, StartError> {
+        Ok(Shared(device.allocate(PAGE)?))
     }
 
     /// A new queue in it.
@@ -138,13 +122,13 @@ impl Shared {
         // SAFETY: the page is mapped for good, and this and the device alone use it, with
         // the rest of it for the buffers. `Port::start` makes one queue in each, once the
         // device is reset.
-        unsafe { Queue::new(self.mapped, self.address as usize) }
+        unsafe { Queue::new(self.0.mapped, self.0.address) }
     }
 
-    /// Where byte `at` of the rest is mapped, and in physical memory.
+    /// Where byte `at` of the rest is mapped, and its address for the device.
     fn rest(&self, at: usize) -> (usize, u64) {
         let at = Queue::REST + at;
-        (self.mapped + at, self.address + at as u64)
+        (self.0.mapped + at, self.0.address + at as u64)
     }
 }
 
@@ -166,27 +150,28 @@ pub struct Port {
 }
 
 impl Port {
-    /// Start the device made of `parts`, whatever state it was left in.
-    pub fn start(parts: Parts) -> Result<Self, StartError> {
-        let granted = rights::READ | rights::WRITE;
-        let registers = mapping::map_for_good(&[parts.registers], granted)?;
+    /// Start `device`, whatever state it was left in. Its interrupts signal the notification
+    /// at `signal`.
+    pub fn start(device: &Device, signal: usize) -> Result<Self, StartError> {
         // SAFETY: the page is mapped for good, and holds a device's registers.
-        let registers = unsafe { Registers::new(registers + parts.registers_offset) };
+        let registers = unsafe { Registers::new(device.registers(0)?) };
         if registers.device() != Some(device::CONSOLE) {
             return Err(StartError::NotSerial);
         }
-        // This resets it, so it is done with the four pages.
+        // This resets it.
         if registers.begin(MULTIPORT)? & MULTIPORT == 0 {
             return Err(Error::Features.into());
         }
+        // SAFETY: so it is done with all memory it had. This program has none yet.
+        unsafe { device.release_memory()? };
 
-        let events = Shared::map(parts.events)?;
-        let requests = Shared::map(parts.requests)?;
-        let input = Shared::map(parts.input)?;
-        let output = Shared::map(parts.output)?;
+        let events = Shared::new(device)?;
+        let requests = Shared::new(device)?;
+        let input = Shared::new(device)?;
+        let output = Shared::new(device)?;
         let mut port = Port {
             registers,
-            interrupt: parts.interrupt,
+            interrupt: device.interrupt()?,
             events: (events, Offers::of_room(events.queue())),
             requests: (
                 requests,
@@ -205,8 +190,8 @@ impl Port {
         registers.start_queue(queue::OUTPUT, port.output.1.queue())?;
 
         // From here on its interrupts arrive.
-        interrupt::set_notification(parts.interrupt, parts.signal)?;
-        interrupt::acknowledge(parts.interrupt)?;
+        interrupt::set_notification(port.interrupt, signal)?;
+        interrupt::acknowledge(port.interrupt)?;
         registers.ready();
 
         for number in 0..EVENTS {

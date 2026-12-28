@@ -1,10 +1,11 @@
 //! The capability to the machine's devices (`interfaces/system/machine.capnp`):
 //! a CNode with what the kernel gives the root task for drivers, which are
-//! device memory, interrupts and the device tree, and with some RAM for DMA.
+//! device memory, interrupts and the device tree, and with a memory account for DMA.
 //! Everything in it is a copy, whose original the root task keeps.
 
 use sap_interfaces::machine_capnp::{
-    DEVICE_MEMORY, DEVICE_TREE, DMA_MEMORY, DMA_MEMORY_BITS, INTERRUPT_CONTROL, SLOT_BITS,
+    ACCOUNT_OWNERS, DEVICE_ACCOUNTS, DEVICE_MEMORY, DEVICE_TREE, DMA_ACCOUNT, INTERRUPT_CONTROL,
+    SLOT_BITS,
 };
 use sap_rt::abi::root_task::{BootInfo, slot};
 use sap_rt::abi::{object, rights};
@@ -12,16 +13,20 @@ use sap_rt::address::mapped;
 use sap_rt::addresses::Addresses;
 use sap_rt::cnode::SlotRef;
 use sap_rt::slots::slot;
-use sap_rt::{mapping, println, vspace};
+use sap_rt::{account, mapping, println, slots, vspace};
 
 use crate::new_object;
 use header::Header;
 
 const PAGE: usize = 4096;
 
-/// A CNode with the machine's devices, made from the untyped memory `from`: the
-/// capability to it.
-pub fn make(info: &BootInfo, from: usize) -> usize {
+/// How much memory there is always for devices to use by themselves, in bytes. They may have
+/// more, as long as the machine has some.
+const DMA_MEMORY: u64 = 1 << 20;
+
+/// A CNode with the machine's devices, made from the untyped memory `from`, with memory for
+/// them from the account `memory`: the capability to it.
+pub fn make(info: &BootInfo, from: usize, memory: usize) -> usize {
     let machine = new_object(from, object::CNODE, SLOT_BITS as usize);
     let place = |index: usize| SlotRef {
         root: machine,
@@ -34,12 +39,15 @@ pub fn make(info: &BootInfo, from: usize) -> usize {
     };
 
     give(slot::INTERRUPT_CONTROL, INTERRUPT_CONTROL as usize);
-    let dma = new_object(from, object::UNTYPED, DMA_MEMORY_BITS as usize);
-    give(dma, DMA_MEMORY as usize);
+    give(
+        new_object(from, object::FRAME_4K, 0),
+        ACCOUNT_OWNERS as usize,
+    );
+    give(dma_account(memory), DMA_ACCOUNT as usize);
 
     let memory = (info.untyped.start..info.untyped.end).zip(&info.untyped_list);
     let devices = memory.filter(|(_, region)| region.is_device != 0);
-    let places = DEVICE_MEMORY as usize..1 << SLOT_BITS;
+    let places = DEVICE_MEMORY as usize..DEVICE_ACCOUNTS as usize;
     if devices.clone().count() > places.len() {
         println!("root task: more device memory than the machine has slots for");
     }
@@ -50,6 +58,19 @@ pub fn make(info: &BootInfo, from: usize) -> usize {
     let places = (DEVICE_TREE as usize..DEVICE_MEMORY as usize).map(place);
     copy_device_tree(info, from, places);
     machine
+}
+
+/// A child of the account `parent`, for the memory that devices use by themselves.
+fn dma_account(parent: usize) -> usize {
+    let limit = account::usage(parent)
+        .expect("root task: the root account")
+        .limit;
+    // The control, in the second slot, isn't used: this account is there as long as the
+    // machine runs.
+    let account = slots::alloc_range(2).expect("root task: slots for an account");
+    let made = account::child(parent, DMA_MEMORY, limit, slot(account));
+    made.expect("root task: an account for DMA");
+    account
 }
 
 /// Of a device tree's header, 32-bit big-endian numbers, those that say how long the

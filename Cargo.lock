@@ -737,6 +737,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sap-device"
+version = "0.1.0"
+dependencies = [
+ "capnp 0.27.2",
+ "sap-interfaces",
+ "sap-process",
+ "sap-rpc",
+ "sap-rt",
+]
+
+[[package]]
 name = "sap-ethernet"
 version = "0.1.0"
 dependencies = [
@@ -953,8 +964,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 name = "sigmastar-ethernet"
 version = "0.1.0"
 dependencies = [
- "capnp 0.27.2",
- "sap-bindings",
+ "sap-device",
  "sap-ethernet",
  "sap-interfaces",
  "sap-rt",
@@ -964,8 +974,7 @@ dependencies = [
 name = "sigmastar-random"
 version = "0.1.0"
 dependencies = [
- "capnp 0.27.2",
- "sap-bindings",
+ "sap-device",
  "sap-interfaces",
  "sap-process",
  "sap-rpc",
@@ -1196,8 +1205,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 name = "virtio-block"
 version = "0.1.0"
 dependencies = [
- "capnp 0.27.2",
- "sap-bindings",
+ "sap-device",
  "sap-interfaces",
  "sap-process",
  "sap-rpc",
@@ -1209,8 +1217,7 @@ dependencies = [
 name = "virtio-ethernet"
 version = "0.1.0"
 dependencies = [
- "capnp 0.27.2",
- "sap-bindings",
+ "sap-device",
  "sap-ethernet",
  "sap-interfaces",
  "sap-rt",
@@ -1221,8 +1228,7 @@ dependencies = [
 name = "virtio-random"
 version = "0.1.0"
 dependencies = [
- "capnp 0.27.2",
- "sap-bindings",
+ "sap-device",
  "sap-interfaces",
  "sap-process",
  "sap-rpc",
@@ -1234,9 +1240,8 @@ dependencies = [
 name = "virtio-serial"
 version = "0.1.0"
 dependencies = [
- "capnp 0.27.2",
- "sap-bindings",
  "sap-channel",
+ "sap-device",
  "sap-interfaces",
  "sap-process",
  "sap-rpc",
@@ -1248,8 +1253,7 @@ dependencies = [
 name = "watchdog"
 version = "0.1.0"
 dependencies = [
- "capnp 0.27.2",
- "sap-bindings",
+ "sap-device",
  "sap-interfaces",
  "sap-process",
  "sap-rpc",

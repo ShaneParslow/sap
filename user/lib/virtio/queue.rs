@@ -97,14 +97,14 @@ impl Queue {
     /// doesn't use.
     pub const REST: usize = 1024;
 
-    /// An empty queue in the `REST` bytes mapped at `at`, whose physical address is
-    /// `address`: a multiple of `REST`, and all in one page.
+    /// An empty queue in the `REST` bytes mapped at `at`, whose address for the device
+    /// is `address`: a multiple of `REST`, and all in one page.
     ///
     /// # Safety
     /// They must stay mapped, readable and writable, while this is used, and be used by
     /// nothing else but the device that gets this queue, which must be reset if it has
     /// another there.
-    pub unsafe fn new(at: usize, address: usize) -> Self {
+    pub unsafe fn new(at: usize, address: u64) -> Self {
         assert!(at.is_multiple_of(Self::REST));
         let shared = NonNull::new(mapped::<Shared>(at)).expect("virtio: a queue at 0");
         // SAFETY: the memory is there and nobody else's (the caller's promise);
@@ -112,7 +112,7 @@ impl Queue {
         unsafe { shared.write_bytes(0, 1) };
         Queue {
             shared,
-            address: address as u64,
+            address,
             submitted: 0,
         }
     }

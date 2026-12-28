@@ -101,7 +101,7 @@ use disk::check_disk;
 use ethernet::check_ethernet;
 use images::check_images;
 use launcher::check_launcher;
-use manager::Manager;
+use manager::{Manager, check_memory_of_devices};
 use network::check_network;
 use processes::{
     check_compose, check_finish, check_instances, check_log, check_process, check_restart,
@@ -342,6 +342,7 @@ fn check_services(mut env: Env) {
     // With managers of their own.
     check_watchdog(&env);
     check_disk(&env);
+    check_memory_of_devices(&env);
     check_random(&env);
     let network = check_ethernet(&env);
     check_network(&env, network);

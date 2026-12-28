@@ -14,20 +14,8 @@ struct WatchdogBootstrap $Component.program("watchdog")
     $Component.defaultLimits((memory = (reservation = 2097152, limit = 2097152),
                               priority = Component.driverPriority))
     $Native.parameters(()) {
-  # Where the calls on its export arrive.
+  # As every driver (`DriverBootstrap` in `interfaces/system/device.capnp`).
   endpoint @0 :UInt32 $Component.serves;
-  # The page with the device's registers, and where they start in it, in bytes. Other
-  # devices may have theirs in it too.
-  registers @1 :UInt32 $Component.argument("");
-  registersOffset @2 :UInt32;
-  log @3 :UInt32 $Component.interface("system/log.capnp:Log");
-  # Whose watchdog it is, which says what the registers are.
-  maker @4 :Maker;
-}
-
-enum Maker {
-  # The one in Allwinner's D1 that resets all of the chip.
-  allwinner @0;
-  # The one in SigmaStar's SSD202D and its relatives.
-  sigmaStar @1;
+  device @1 :UInt32 $Component.argument("system/device.capnp:Device");
+  log @2 :UInt32 $Component.interface("system/log.capnp:Log");
 }

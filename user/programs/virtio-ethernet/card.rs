@@ -6,10 +6,10 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::slice;
 
+use sap_device::{Device, Memory};
 use sap_ethernet::{Card, LONGEST};
-use sap_rt::abi::rights;
 use sap_rt::address::mapped;
-use sap_rt::{interrupt, mapping, sys, vspace};
+use sap_rt::{interrupt, sys};
 use sap_virtio::{Error, Offers, Queue, Registers, device};
 
 const PAGE: usize = 4096;
@@ -29,24 +29,9 @@ const BUFFER: usize = PAGE / 2;
 const _: () = assert!(HEADER + LONGEST <= BUFFER);
 
 /// How many pages of buffers there are for frames that arrive, and for those to send.
-pub const RECEIVED_PAGES: usize = 4;
-pub const SENT_PAGES: usize = 2;
+const RECEIVED_PAGES: usize = 4;
+const SENT_PAGES: usize = 2;
 const _: () = assert!(RECEIVED_PAGES * PAGE / BUFFER <= Queue::SIZE as usize);
-
-/// The capabilities a card is made of.
-pub struct Parts {
-    /// The frame with its registers, where they are in it, and the handler of its
-    /// interrupt.
-    pub registers: usize,
-    pub registers_offset: usize,
-    pub interrupt: usize,
-    /// What the interrupt is to signal.
-    pub signal: usize,
-    /// Frames of RAM for the device: one for its queues, and the others for buffers.
-    pub queues: usize,
-    pub received: [usize; RECEIVED_PAGES],
-    pub sent: [usize; SENT_PAGES],
-}
 
 /// Why a card can't be started.
 #[derive(Debug)]
@@ -55,6 +40,7 @@ pub enum StartError {
     /// The registers aren't those of a virtio network device.
     NotACard,
     Device(Error),
+    Access(sap_device::Error),
     Kernel(sys::Error),
 }
 
@@ -64,13 +50,19 @@ impl From<Error> for StartError {
     }
 }
 
+impl From<sap_device::Error> for StartError {
+    fn from(error: sap_device::Error) -> Self {
+        StartError::Access(error)
+    }
+}
+
 impl From<sys::Error> for StartError {
     fn from(error: sys::Error) -> Self {
         StartError::Kernel(error)
     }
 }
 
-/// A buffer that the device uses too: where it is mapped, and in physical memory.
+/// A buffer that the device uses too: where it is mapped, and its address for the device.
 #[derive(Clone, Copy)]
 struct Buffer {
     mapped: usize,
@@ -95,40 +87,45 @@ pub struct VirtioCard {
 }
 
 impl VirtioCard {
-    /// Start the device made of `parts`, whatever state it was left in.
-    pub fn start(parts: Parts) -> Result<Self, StartError> {
-        let granted = rights::READ | rights::WRITE;
-        let registers = mapping::map_for_good(&[parts.registers], granted)?;
+    /// Start `device`, whatever state it was left in. Its interrupts signal the notification
+    /// at `signal`.
+    pub fn start(device: &Device, signal: usize) -> Result<Self, StartError> {
         // SAFETY: the page is mapped for good, and holds a device's registers.
-        let registers = unsafe { Registers::new(registers + parts.registers_offset) };
+        let registers = unsafe { Registers::new(device.registers(0)?) };
         if registers.device() != Some(device::NETWORK) {
             return Err(StartError::NotACard);
         }
-        // This resets it, so it is done with all of the pages.
+        // This resets it.
         if registers.begin(HAS_ADDRESS)? & HAS_ADDRESS == 0 {
             return Err(Error::Features.into());
         }
+        // SAFETY: so it is done with all memory it had. This program has none yet.
+        unsafe { device.release_memory()? };
+
         let low = registers.configuration(0).to_le_bytes();
         let high = registers.configuration(4).to_le_bytes();
         let address = [low[0], low[1], low[2], low[3], high[0], high[1]];
 
-        let queues = mapping::map_for_good(&[parts.queues], granted)?;
-        let queues_address = vspace::frame_address(parts.queues)?;
+        let queues = device.allocate(PAGE)?;
         let queue = |at| {
             // SAFETY: the page is mapped for good, and this and the device alone use it, each
             // queue another part of it.
-            unsafe { Queue::new(queues + at, queues_address + at) }
+            unsafe { Queue::new(queues.mapped + at, queues.address + at as u64) }
         };
         let receive = Offers::of_room(queue(0));
         let send = Offers::of_content(queue(Queue::REST)).without_interrupts();
         registers.start_queue(RECEIVE, receive.queue())?;
         registers.start_queue(SEND, send.queue())?;
 
-        let received = buffers(&parts.received)?;
-        let sent = buffers(&parts.sent)?;
+        let received = buffers(
+            device.allocate(RECEIVED_PAGES * PAGE)?,
+            RECEIVED_PAGES * PAGE,
+        );
+        let sent = buffers(device.allocate(SENT_PAGES * PAGE)?, SENT_PAGES * PAGE);
+        let interrupt = device.interrupt()?;
         let mut card = VirtioCard {
             registers,
-            interrupt: parts.interrupt,
+            interrupt,
             address,
             receive,
             received,
@@ -139,8 +136,8 @@ impl VirtioCard {
         };
 
         // From here on its interrupts arrive.
-        interrupt::set_notification(parts.interrupt, parts.signal)?;
-        interrupt::acknowledge(parts.interrupt)?;
+        interrupt::set_notification(interrupt, signal)?;
+        interrupt::acknowledge(interrupt)?;
         card.registers.ready();
         for number in 0..card.received.len() {
             card.offer(number);
@@ -242,18 +239,11 @@ impl Card for VirtioCard {
     }
 }
 
-/// The buffers in the pages of `frames`, which it maps.
-fn buffers(frames: &[usize]) -> Result<Vec<Buffer>, StartError> {
-    let mut buffers = Vec::new();
-    for &frame in frames {
-        let page = mapping::map_for_good(&[frame], rights::READ | rights::WRITE)?;
-        let address = vspace::frame_address(frame)?;
-        for at in (0..PAGE).step_by(BUFFER) {
-            buffers.push(Buffer {
-                mapped: page + at,
-                address: (address + at) as u64,
-            });
-        }
-    }
-    Ok(buffers)
+/// The buffers in `memory`, which has `size` bytes.
+fn buffers(memory: Memory, size: usize) -> Vec<Buffer> {
+    let buffer = |at| Buffer {
+        mapped: memory.mapped + at,
+        address: memory.address + at as u64,
+    };
+    (0..size).step_by(BUFFER).map(buffer).collect()
 }

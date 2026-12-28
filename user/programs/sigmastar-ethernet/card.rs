@@ -8,11 +8,11 @@ use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::slice;
 
+use sap_device::Device;
 use sap_ethernet::{Card, LONGEST};
-use sap_rt::abi::rights;
 use sap_rt::address::mapped;
 use sap_rt::timers::Timer;
-use sap_rt::{interrupt, mapping, println, sys, timer, vspace};
+use sap_rt::{interrupt, println, sys, timer};
 
 use crate::registers::{Link, MOST_SENT, Registers, configuration, control, event, offset};
 
@@ -24,8 +24,8 @@ const _: () = assert!(LONGEST + CHECKSUM <= BUFFER);
 const CHECKSUM: usize = 4;
 
 /// How many pages of buffers there are for frames that arrive, and for those to send.
-pub const RECEIVED_PAGES: usize = 4;
-pub const SENT_PAGES: usize = 2;
+const RECEIVED_PAGES: usize = 4;
+const SENT_PAGES: usize = 2;
 const _: () = assert!(SENT_PAGES * PAGE / BUFFER == MOST_SENT);
 
 /// The events that interrupt.
@@ -33,28 +33,24 @@ const EVENTS: u32 = event::RECEIVED | event::NO_ROOM | event::SENDING_FAILED | e
 /// What the control register has while the device runs.
 const RUNNING: u32 = control::RECEIVE | control::SEND | control::MANAGEMENT;
 
-/// The capabilities a card is made of, and what else there is to know about it.
-pub struct Parts {
-    /// The frames with its registers, those that take 16 bits and those that take 32, and
-    /// where they are in them; and the handler of its interrupt.
-    pub setup: usize,
-    pub setup_offset: usize,
-    pub registers: usize,
-    pub registers_offset: usize,
-    pub interrupt: usize,
-    /// What the interrupt is to signal, and a timer that wakes the program as that does.
-    pub signal: usize,
-    pub timer: Timer,
-    /// Units of time in a second.
-    pub timer_hz: u64,
-    /// Frames of RAM for the device: one for the ring, and the others for buffers.
-    pub ring: usize,
-    pub received: [usize; RECEIVED_PAGES],
-    pub sent: [usize; SENT_PAGES],
-    /// What to add to a physical address for the device's.
-    pub dma_offset: u32,
-    /// The Ethernet address it is to have, unless it keeps its own.
-    pub address: Option<[u8; 6]>,
+/// Why a card can't be started.
+#[derive(Debug)]
+#[allow(dead_code, reason = "read by the panic message")]
+pub enum StartError {
+    Access(sap_device::Error),
+    Kernel(sys::Error),
+}
+
+impl From<sap_device::Error> for StartError {
+    fn from(error: sap_device::Error) -> Self {
+        StartError::Access(error)
+    }
+}
+
+impl From<sys::Error> for StartError {
+    fn from(error: sys::Error) -> Self {
+        StartError::Kernel(error)
+    }
 }
 
 /// A buffer that the device uses too: where it is mapped, and its address for the device.
@@ -143,64 +139,73 @@ pub struct SigmastarCard {
 }
 
 impl SigmastarCard {
-    /// Start the device made of `parts`, whatever state it was left in.
-    pub fn start(parts: Parts) -> Result<Self, sys::Error> {
-        let granted = rights::READ | rights::WRITE;
-        let pages = mapping::map_for_good(&[parts.setup, parts.registers], granted)?;
+    /// Start `device`, whatever state it was left in. Its interrupts signal the notification
+    /// at `signal`, and `timer` wakes the program as that does. There are `timer_hz` units of
+    /// time in a second.
+    pub fn start(
+        device: &Device,
+        signal: usize,
+        timer: Timer,
+        timer_hz: u64,
+    ) -> Result<Self, StartError> {
+        // Those that take 16 bits at a time, and those that take 32.
+        let (setup, registers) = (device.registers(0)?, device.registers(1)?);
         // SAFETY: the pages are mapped for good, and the device manager found such a device's
         // registers there.
-        let registers = unsafe {
-            Registers::new(
-                pages + parts.setup_offset,
-                pages + PAGE + parts.registers_offset,
-            )
-        };
+        let registers = unsafe { Registers::new(setup, registers) };
 
-        // Stopped, it is done with all of the memory.
         registers.write(offset::NCR, 0);
+        // SAFETY: stopped, it is done with all memory it had. This program has none yet.
+        unsafe { device.release_memory()? };
         registers.write(offset::IDR, !0);
         registers.read(offset::ISR);
         registers.write(offset::RSR, !0);
         registers.use_ring();
 
-        if let Some([a, b, c, d, e, f]) = parts.address {
+        // The one it is to have, if the device tree says: another length is as none.
+        let address = device.property("local-mac-address", |address| {
+            <[u8; 6]>::try_from(address?).ok()
+        })?;
+        if let Some([a, b, c, d, e, f]) = address {
             registers.write(offset::SA1L, u32::from_le_bytes([a, b, c, d]));
             registers.write(offset::SA1H, u32::from_le_bytes([e, f, 0, 0]));
         }
         let [a, b, c, d] = registers.read(offset::SA1L).to_le_bytes();
         let [e, f, ..] = registers.read(offset::SA1H).to_le_bytes();
 
-        let received = buffers(&parts.received, parts.dma_offset)?;
-        let ring = buffers(&[parts.ring], parts.dma_offset)?[0];
-        let ring_address = ring.address;
+        let received = buffers(device, RECEIVED_PAGES * PAGE)?;
+        let sent = buffers(device, SENT_PAGES * PAGE)?;
+        let ring_memory = device.allocate_uncached(PAGE)?;
         let ring = Ring {
-            words: mapped(ring.mapped),
+            words: mapped(ring_memory.mapped),
         };
         ring.fill(&received);
         sys::drain_writes();
         registers.write(offset::RBCFG, 0);
-        registers.write(offset::RBQP, ring_address);
+        registers.write(offset::RBQP, ring_memory.address as u32);
+
+        let interrupt = device.interrupt()?;
 
         let mut card = SigmastarCard {
             registers,
-            interrupt: parts.interrupt,
+            interrupt,
             address: [a, b, c, d, e, f],
-            timer: parts.timer,
-            timer_hz: parts.timer_hz,
+            timer,
+            timer_hz,
             link: Link::Down,
             look_at_link: 0,
             ring,
             received,
             next_received: 0,
             arrived: VecDeque::new(),
-            sent: buffers(&parts.sent, parts.dma_offset)?,
+            sent,
             next_sent: 0,
             unsent: VecDeque::new(),
         };
 
         // From here on its interrupts arrive.
-        interrupt::set_notification(parts.interrupt, parts.signal)?;
-        interrupt::acknowledge(parts.interrupt)?;
+        interrupt::set_notification(interrupt, signal)?;
+        interrupt::acknowledge(interrupt)?;
         card.registers.write(offset::IER, EVENTS);
         card.registers
             .write(offset::NCR, control::MANAGEMENT | control::CLEAR_COUNTERS);
@@ -355,19 +360,13 @@ impl Card for SigmastarCard {
     }
 }
 
-/// The buffers in the pages of `frames`, which it maps, past the caches. The device's
-/// addresses are the physical ones with `dma_offset` added.
-fn buffers(frames: &[usize], dma_offset: u32) -> Result<Vec<Buffer>, sys::Error> {
-    let mut buffers = Vec::new();
-    for &frame in frames {
-        let page = mapping::map_uncached_for_good(&[frame], rights::READ | rights::WRITE)?;
-        let address = (vspace::frame_address(frame)? as u32).wrapping_add(dma_offset);
-        for at in (0..PAGE).step_by(BUFFER) {
-            buffers.push(Buffer {
-                mapped: page + at,
-                address: address + at as u32,
-            });
-        }
-    }
-    Ok(buffers)
+/// The buffers in `size` bytes of new memory for `device`, which is mapped past the caches.
+/// The device has addresses of 32 bits.
+fn buffers(device: &Device, size: usize) -> Result<Vec<Buffer>, StartError> {
+    let memory = device.allocate_uncached(size)?;
+    let buffer = |at| Buffer {
+        mapped: memory.mapped + at,
+        address: memory.address as u32 + at as u32,
+    };
+    Ok((0..size).step_by(BUFFER).map(buffer).collect())
 }

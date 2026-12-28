@@ -1,15 +1,5 @@
-//! Generates Rust from the component schemas of this program (`devices.capnp`)
-//! and of the drivers it starts.
+//! Generates Rust from this program's component schema (`devices.capnp`).
 
 fn main() {
-    sap_bindings::components(&[
-        "devices",
-        "sigmastar-ethernet",
-        "sigmastar-random",
-        "virtio-block",
-        "virtio-ethernet",
-        "virtio-random",
-        "virtio-serial",
-        "watchdog",
-    ]);
+    sap_bindings::components(&["devices"]);
 }

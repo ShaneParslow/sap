@@ -89,6 +89,11 @@ pub mod component_capnp {
 }
 
 #[allow(clippy::all)]
+pub mod device_capnp {
+    include!(concat!(env!("OUT_DIR"), "/system/device_capnp.rs"));
+}
+
+#[allow(clippy::all, dead_code)]
 pub mod devices_capnp {
     include!(concat!(env!("OUT_DIR"), "/system/devices_capnp.rs"));
 }

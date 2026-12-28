@@ -2,10 +2,10 @@
 //! header that says what to do and where, the blocks, and a byte in which the
 //! device says how it went.
 
+use sap_device::{Device, Memory};
 use sap_rpc::Exception;
-use sap_rt::abi::rights;
 use sap_rt::address::mapped;
-use sap_rt::{account, mapping, timers, vspace};
+use sap_rt::timers;
 use sap_virtio::{Buffer, Error, Interrupts, Queue, Registers, device};
 
 /// The unit in which the device counts.
@@ -56,23 +56,6 @@ const DONE: u8 = 0;
 const UNSUPPORTED: u8 = 2;
 const UNWRITTEN: u8 = 0xff;
 
-/// The capabilities a disk is made of.
-pub struct Parts {
-    /// The frame with its registers, where they are in it, and the handler of its
-    /// interrupt.
-    pub registers: usize,
-    pub registers_offset: usize,
-    pub interrupt: usize,
-    /// Two frames of RAM for the device: for the queue, the header and the
-    /// status; and for blocks.
-    pub queue: usize,
-    pub buffer: usize,
-    /// A notification for its interrupts, which nothing else uses.
-    pub notification: usize,
-    /// Units of time in a second.
-    pub timer_hz: u64,
-}
-
 /// Why a disk can't be started.
 #[derive(Debug)]
 #[allow(dead_code, reason = "read by the panic message")]
@@ -80,9 +63,8 @@ pub enum StartError {
     /// The registers aren't those of a virtio block device.
     NotADisk,
     Device(Error),
-    Account(account::Error),
     Timer(timers::Error),
-    Kernel(sap_rt::sys::Error),
+    Access(sap_device::Error),
 }
 
 impl From<Error> for StartError {
@@ -91,15 +73,15 @@ impl From<Error> for StartError {
     }
 }
 
-impl From<account::Error> for StartError {
-    fn from(error: account::Error) -> Self {
-        StartError::Account(error)
+impl From<timers::Error> for StartError {
+    fn from(error: timers::Error) -> Self {
+        StartError::Timer(error)
     }
 }
 
-impl From<sap_rt::sys::Error> for StartError {
-    fn from(error: sap_rt::sys::Error) -> Self {
-        StartError::Kernel(error)
+impl From<sap_device::Error> for StartError {
+    fn from(error: sap_device::Error) -> Self {
+        StartError::Access(error)
     }
 }
 
@@ -108,11 +90,9 @@ pub struct Disk {
     registers: Registers,
     queue: Queue,
     interrupts: Interrupts,
-    /// Where the two pages of RAM are mapped, and in physical memory.
-    queue_at: usize,
-    queue_address: u64,
-    buffer_at: usize,
-    buffer_address: u64,
+    /// A page for the queue, the header and the status, and one for blocks.
+    control: Memory,
+    buffer: Memory,
     /// How many blocks it has.
     count: u64,
     /// The features chosen (`feature`).
@@ -120,32 +100,28 @@ pub struct Disk {
 }
 
 impl Disk {
-    /// Start the device made of `parts`, whatever state it was left in.
-    pub fn start(parts: Parts) -> Result<Self, StartError> {
-        let granted = rights::READ | rights::WRITE;
-        let pages = [parts.registers, parts.queue, parts.buffer];
-        let registers = mapping::map_for_good(&pages, granted)?;
-        let queue_at = registers + PAGE;
-        let buffer_at = queue_at + PAGE;
-
+    /// Start `device`, whatever state it was left in. Its interrupts signal `notification`,
+    /// which nothing else uses. There are `timer_hz` units of time in a second.
+    pub fn start(device: &Device, notification: usize, timer_hz: u64) -> Result<Self, StartError> {
         // SAFETY: the page is mapped for good, and holds a device's registers.
-        let registers = unsafe { Registers::new(registers + parts.registers_offset) };
+        let registers = unsafe { Registers::new(device.registers(0)?) };
         if registers.device() != Some(device::BLOCK) {
             return Err(StartError::NotADisk);
         }
-        // This resets it, so it is done with whatever the last driver asked of
-        // it, and with the two pages.
+        // This resets it.
         let features = registers.begin(feature::READ_ONLY | feature::FLUSH)?;
+        // SAFETY: so it is done with whatever the last driver asked of it, and with the
+        // memory. This program has none yet.
+        unsafe { device.release_memory()? };
 
-        let queue_address = vspace::frame_address(parts.queue)?;
+        let control = device.allocate(PAGE)?;
+        let buffer = device.allocate(PAGE)?;
         // SAFETY: the page is mapped for good; this and the device alone use it,
         // and the rest of it is for the header and the status.
-        let queue = unsafe { Queue::new(queue_at, queue_address) };
+        let queue = unsafe { Queue::new(control.mapped, control.address) };
         registers.start_queue(0, &queue)?;
 
-        let longest = LONGEST * parts.timer_hz;
-        let interrupts = Interrupts::new(parts.interrupt, parts.notification, longest);
-        let interrupts = interrupts.map_err(StartError::Timer)?;
+        let interrupts = Interrupts::new(device.interrupt()?, notification, LONGEST * timer_hz)?;
         registers.ready();
 
         let [low, high] = [COUNT, COUNT + 4].map(|at| u64::from(registers.configuration(at)));
@@ -153,10 +129,8 @@ impl Disk {
             registers,
             queue,
             interrupts,
-            queue_at,
-            queue_address: queue_address as u64,
-            buffer_at,
-            buffer_address: vspace::frame_address(parts.buffer)? as u64,
+            control,
+            buffer,
             count: high << 32 | low,
             features,
         })
@@ -177,7 +151,9 @@ impl Disk {
         self.request(Kind::Read, first, out.len())?;
         // SAFETY: the buffer is mapped, a page long, and the device is done
         // with it.
-        unsafe { mapped::<u8>(self.buffer_at).copy_to_nonoverlapping(out.as_mut_ptr(), out.len()) };
+        unsafe {
+            mapped::<u8>(self.buffer.mapped).copy_to_nonoverlapping(out.as_mut_ptr(), out.len())
+        };
         Ok(())
     }
 
@@ -188,7 +164,9 @@ impl Disk {
             return Err(Exception::failed("a read-only disk"));
         }
         // SAFETY: as in `read`: there is no request under way.
-        unsafe { mapped::<u8>(self.buffer_at).copy_from_nonoverlapping(data.as_ptr(), data.len()) };
+        unsafe {
+            mapped::<u8>(self.buffer.mapped).copy_from_nonoverlapping(data.as_ptr(), data.len())
+        };
         self.request(Kind::Write, first, data.len())
     }
 
@@ -208,26 +186,26 @@ impl Disk {
             reserved: 0,
             first,
         };
-        let status = mapped::<u8>(self.queue_at + STATUS);
+        let status = mapped::<u8>(self.control.mapped + STATUS);
         // SAFETY: both are in the queue's page, past what the queue uses, and
         // the device is done with them.
         unsafe {
-            mapped::<Header>(self.queue_at + HEADER).write_volatile(header);
+            mapped::<Header>(self.control.mapped + HEADER).write_volatile(header);
             status.write_volatile(UNWRITTEN);
         }
 
         let to_do = Buffer {
-            address: self.queue_address + HEADER as u64,
+            address: self.control.address + HEADER as u64,
             length: size_of::<Header>() as u32,
             device_writes: false,
         };
         let blocks = Buffer {
-            address: self.buffer_address,
+            address: self.buffer.address,
             length: length as u32,
             device_writes: kind == Kind::Read,
         };
         let outcome = Buffer {
-            address: self.queue_address + STATUS as u64,
+            address: self.control.address + STATUS as u64,
             length: 1,
             device_writes: true,
         };

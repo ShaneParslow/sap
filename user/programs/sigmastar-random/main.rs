@@ -1,5 +1,6 @@
 //! The driver of the random number generator in SigmaStar's SSD202D: serves its bytes, whose
-//! registers it gets as an argument, as `Random` (`interfaces/system/random.capnp`).
+//! registers it gets from the device manager, as `Random`
+//! (`interfaces/system/random.capnp`).
 //! `source` talks to the device; this file is the server around it.
 //!
 //! It does one call at a time, and waits for the device meanwhile. When the device breaks,
@@ -13,57 +14,31 @@
 
 mod source;
 
-/// Generated from the component schema of `sigmastar-random`
-/// (`user/programs/<name>/<name>.capnp`).
-mod components {
-    #[allow(clippy::all, dead_code)]
-    pub mod sigmastar_random_capnp {
-        include!(concat!(
-            env!("OUT_DIR"),
-            "/sigmastar-random/sigmastar_random_capnp.rs"
-        ));
-    }
-}
-
-use capnp::message::{Reader, ReaderOptions, SegmentArray};
-use components::sigmastar_random_capnp::sigmastar_random_bootstrap;
+use sap_device::Driver;
 use sap_interfaces::random_capnp::random as methods;
 use sap_interfaces::rpc::random;
 use sap_process::process_slot;
 use sap_rpc::{Exception, Gives, Listener, NoChannels, RETURN_WORDS, Request, Window};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
-use sap_rt::abi::{object, rights};
+use sap_rt::abi::object;
 use sap_rt::objects::Pool;
-use sap_rt::runtime::{self, Resources};
-use sap_rt::{mapping, print, startup};
 
 use source::Source;
 
 #[unsafe(no_mangle)]
 fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
-    // SAFETY: the loader started this process with its startup record.
-    let startup = unsafe { startup::record(startup_record) };
-    runtime::start(Resources::of(startup));
+    // SAFETY: the loader started this process with its startup record, and nothing ran yet.
+    let driver = unsafe { Driver::start(startup_record) };
 
-    let segments = [startup::bootstrap(startup)];
-    let reader = Reader::new(SegmentArray::new(&segments), ReaderOptions::new());
-    let bootstrap = reader
-        .get_root::<sigmastar_random_bootstrap::Reader>()
-        .expect("sigmastar-random: bootstrap message");
-    let import = |index| startup::import(startup, index).expect("sigmastar-random: no such import");
-    print::set_log(import(bootstrap.get_log()));
-
-    let page = import(bootstrap.get_registers());
-    let page = mapping::map_for_good(&[page], rights::READ | rights::WRITE);
-    let page = page.expect("sigmastar-random: map its registers");
-    let registers = page + bootstrap.get_registers_offset() as usize;
+    let registers = driver.device.registers(0);
+    let registers = registers.expect("sigmastar-random: its registers");
     // SAFETY: the page is mapped for good, and the device manager found such a device's
-    // registers at that offset.
-    let source = unsafe { Source::start(registers, startup.timer_hz) };
+    // registers there.
+    let source = unsafe { Source::start(registers, driver.startup.timer_hz) };
 
     let reply = Pool::new(object::REPLY).take();
     let listener = Listener {
-        endpoint: import(bootstrap.get_endpoint()),
+        endpoint: driver.endpoint,
         reply: reply.expect("sigmastar-random: a reply object"),
         space: process_slot::CNODE,
         // It has no objects to give, and no call brings any.

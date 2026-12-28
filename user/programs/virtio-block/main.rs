@@ -1,5 +1,5 @@
 //! The driver of a virtio block device: serves one disk, whose registers,
-//! interrupt and memory it gets as arguments, as a `BlockDevice`
+//! interrupt and memory it gets from the device manager, as a `BlockDevice`
 //! (`interfaces/system/block.capnp`). `disk` talks to the device; this file is
 //! the server around it.
 //!
@@ -17,33 +17,19 @@ extern crate alloc;
 
 mod disk;
 
-/// Generated from the component schema of `virtio-block`
-/// (`user/programs/<name>/<name>.capnp`).
-mod components {
-    #[allow(clippy::all, dead_code)]
-    pub mod virtio_block_capnp {
-        include!(concat!(
-            env!("OUT_DIR"),
-            "/virtio-block/virtio_block_capnp.rs"
-        ));
-    }
-}
-
 use alloc::vec;
 
-use capnp::message::{Reader, ReaderOptions, SegmentArray};
-use components::virtio_block_capnp::virtio_block_bootstrap;
+use sap_device::Driver;
 use sap_interfaces::block_capnp::block_device as methods;
 use sap_interfaces::rpc::block_device;
 use sap_process::process_slot;
 use sap_rpc::{Exception, Gives, Listener, MAX_CAPABILITIES, RETURN_WORDS, Request, Window};
 use sap_rt::abi::object;
 use sap_rt::channels::{Acceptor, MAX_ANSWER, MAX_CALL};
-use sap_rt::runtime::{self, Resources};
 use sap_rt::slots::{self, slot};
-use sap_rt::{account, print, println, startup, untyped};
+use sap_rt::{account, println, untyped};
 
-use disk::{BLOCK_SIZE, Disk, MAX_COUNT, Parts};
+use disk::{BLOCK_SIZE, Disk, MAX_COUNT};
 
 /// How many capabilities to the disk a client uses on its channel: it is one disk,
 /// whichever it calls through.
@@ -54,28 +40,11 @@ const _: () = assert!(MAX_COUNT * BLOCK_SIZE / 8 + 32 <= MAX_CALL);
 
 #[unsafe(no_mangle)]
 fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
-    // SAFETY: the loader started this process with its startup record.
-    let startup = unsafe { startup::record(startup_record) };
-    runtime::start(Resources::of(startup));
-
-    let segments = [startup::bootstrap(startup)];
-    let reader = Reader::new(SegmentArray::new(&segments), ReaderOptions::new());
-    let bootstrap = reader
-        .get_root::<virtio_block_bootstrap::Reader>()
-        .expect("virtio-block: bootstrap message");
-    let import = |index| startup::import(startup, index).expect("virtio-block: no such import");
-    print::set_log(import(bootstrap.get_log()));
+    // SAFETY: the loader started this process with its startup record, and nothing ran yet.
+    let driver = unsafe { Driver::start(startup_record) };
 
     let (reply, notification) = new_objects();
-    let disk = Disk::start(Parts {
-        registers: import(bootstrap.get_registers()),
-        registers_offset: bootstrap.get_registers_offset() as usize,
-        interrupt: import(bootstrap.get_interrupt()),
-        queue: import(bootstrap.get_queue()),
-        buffer: import(bootstrap.get_buffer()),
-        notification,
-        timer_hz: startup.timer_hz,
-    });
+    let disk = Disk::start(&driver.device, notification, driver.startup.timer_hz);
     let disk = disk.expect("virtio-block: start the device");
     let kind = if disk.is_read_only() {
         "read-only disk"
@@ -85,7 +54,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     println!("a {kind} of {} blocks of {BLOCK_SIZE} bytes", disk.count());
 
     let listener = Listener {
-        endpoint: import(bootstrap.get_endpoint()),
+        endpoint: driver.endpoint,
         reply,
         space: process_slot::CNODE,
         // It has no objects to give.

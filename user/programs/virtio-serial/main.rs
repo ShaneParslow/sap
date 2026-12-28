@@ -1,5 +1,5 @@
 //! The driver of a virtio serial port: serves it, whose registers, interrupt and memory
-//! it gets as arguments, as a `SerialPort` (`interfaces/system/serial.capnp`). `port`
+//! it gets from the device manager, as a `SerialPort` (`interfaces/system/serial.capnp`). `port`
 //! talks to the device; this file is the server around it.
 //!
 //! Nothing here waits for the device: a read is answered once there are bytes, and a write
@@ -16,23 +16,10 @@ extern crate alloc;
 
 mod port;
 
-/// Generated from the component schema of `virtio-serial`
-/// (`user/programs/<name>/<name>.capnp`).
-mod components {
-    #[allow(clippy::all, dead_code)]
-    pub mod virtio_serial_capnp {
-        include!(concat!(
-            env!("OUT_DIR"),
-            "/virtio-serial/virtio_serial_capnp.rs"
-        ));
-    }
-}
-
 use alloc::vec;
 use alloc::vec::Vec;
 
-use capnp::message::{Reader, ReaderOptions, SegmentArray};
-use components::virtio_serial_capnp::virtio_serial_bootstrap;
+use sap_device::Driver;
 use sap_interfaces::methods::serial_port as ordinals;
 use sap_interfaces::rpc::serial_port;
 use sap_interfaces::serial_capnp::serial_port as methods;
@@ -45,10 +32,9 @@ use sap_rt::abi::object;
 use sap_rt::channels::{Acceptor, MAX_ANSWER};
 use sap_rt::objects::Pool;
 use sap_rt::queue::server_signal;
-use sap_rt::runtime::{self, Resources};
-use sap_rt::{print, println, slots, startup};
+use sap_rt::{println, slots};
 
-use port::{Parts, Port};
+use port::Port;
 
 /// How many objects a client may use on its channel: the port, and it may bring that more
 /// than once.
@@ -56,17 +42,8 @@ const OBJECTS: usize = 2;
 
 #[unsafe(no_mangle)]
 fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
-    // SAFETY: the loader started this process with its startup record.
-    let startup = unsafe { startup::record(startup_record) };
-    runtime::start(Resources::of(startup));
-
-    let segments = [startup::bootstrap(startup)];
-    let reader = Reader::new(SegmentArray::new(&segments), ReaderOptions::new());
-    let bootstrap = reader
-        .get_root::<virtio_serial_bootstrap::Reader>()
-        .expect("virtio-serial: bootstrap message");
-    let import = |index| startup::import(startup, index).expect("virtio-serial: no such import");
-    print::set_log(import(bootstrap.get_log()));
+    // SAFETY: the loader started this process with its startup record, and nothing ran yet.
+    let driver = unsafe { Driver::start(startup_record) };
 
     // The device's interrupts signal the notification that clients' channels do.
     let mut channels = Acceptor::new(OBJECTS);
@@ -74,16 +51,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let own = own.expect("virtio-serial: its notification");
     let signal = server_signal(own.number()).expect("virtio-serial: a signal for interrupts");
 
-    let port = Port::start(Parts {
-        registers: import(bootstrap.get_registers()),
-        registers_offset: bootstrap.get_registers_offset() as usize,
-        interrupt: import(bootstrap.get_interrupt()),
-        signal,
-        events: import(bootstrap.get_events()),
-        requests: import(bootstrap.get_requests()),
-        input: import(bootstrap.get_input()),
-        output: import(bootstrap.get_output()),
-    });
+    let port = Port::start(&driver.device, signal);
     let port = port.expect("virtio-serial: start the device");
     println!("a serial port");
 
@@ -95,7 +63,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     };
     let window = slots::alloc_range(MAX_CAPABILITIES).expect("virtio-serial: slots");
     let listener = Listener {
-        endpoint: import(bootstrap.get_endpoint()),
+        endpoint: driver.endpoint,
         reply: service.next_reply(),
         space: process_slot::CNODE,
         // It has no objects to give.

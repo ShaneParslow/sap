@@ -2,25 +2,43 @@
 //! (`interfaces/system/machine.capnp`): the device tree to read, and pages of
 //! registers, interrupt handlers and memory for DMA to take out one by one.
 //!
-//! What is taken is made from copies of the capabilities in the machine, and
-//! `Machine::open` revokes those first, so it ends the use of everything that an
+//! Registers and interrupts are made from copies of the capabilities in the machine, and
+//! `Machine::open` revokes those first, so it ends the use of all of them that an
 //! earlier device manager took and gave to its drivers.
+//!
+//! Memory isn't taken back then, as the devices may still write to it. Each device has a
+//! memory account that stays in the machine (`Machine::memory_of`), so a device manager
+//! that starts again finds it, and empties it once the device was reset.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
+use fdt::Fdt;
 use sap_interfaces::machine_capnp::{
-    DEVICE_MEMORY, DEVICE_TREE, DMA_MEMORY, INTERRUPT_CONTROL, SLOT_BITS,
+    ACCOUNT_OWNERS, DEVICE_ACCOUNTS, DEVICE_MEMORY, DEVICE_TREE, DMA_ACCOUNT, INTERRUPT_CONTROL,
+    SLOT_BITS,
 };
 use sap_rt::abi::{object, rights};
 use sap_rt::address::mapped;
 use sap_rt::addresses::Addresses;
 use sap_rt::cnode::SlotRef;
-use sap_rt::slots::{self, slot};
+use sap_rt::slots::{self, OwnedSlot, slot};
 use sap_rt::sys;
 use sap_rt::{account, interrupt, mapping, untyped};
 
 pub const PAGE: usize = 4096;
 const PAGE_BITS: usize = 12;
+
+/// How many devices can have memory for DMA: as many as the machine has pairs of slots for.
+/// TODO: more, once there is a machine with that many.
+const MOST_WITH_MEMORY: usize = ((1 << SLOT_BITS) - DEVICE_ACCOUNTS as usize) / 2;
+const _: () = assert!(MOST_WITH_MEMORY * size_of::<u64>() <= PAGE);
+
+/// How much memory a device is sure to get, if there is as much set aside for all of them,
+/// and how much it may have, in bytes.
+/// TODO: take these from the manifest of its driver.
+const RESERVED: u64 = 64 << 10;
+const LIMIT: u64 = 2 << 20;
 
 /// Why something of the machine's can't be had.
 #[derive(Clone, Copy, Debug)]
@@ -75,9 +93,11 @@ pub struct Machine {
     blocks: Vec<Block>,
     /// This program's copy of the interrupt control capability.
     control: usize,
-    /// Where the device tree is mapped, and its length in pages.
-    tree: usize,
-    tree_pages: usize,
+    /// The device tree, if there is one.
+    tree: Option<&'static Fdt<'static>>,
+    /// The account for DMA, and where the page is mapped that says whose its children are.
+    account: usize,
+    owners: usize,
 }
 
 /// Slot `index` of the machine at `cnode`.
@@ -101,9 +121,35 @@ fn new_slot() -> Result<usize, Error> {
     slots::alloc().ok_or(Error::Slots)
 }
 
+/// A copy of the capability at `from` with `granted` rights, in a slot of this program's.
+fn copy_of(from: SlotRef, granted: usize) -> Result<usize, Error> {
+    let copy = new_slot()?;
+    slot(copy).copy_from(from, granted)?;
+    Ok(copy)
+}
+
+/// The device tree in the machine at `cnode`, if there is one, mapped for as long as this
+/// program runs.
+fn device_tree(cnode: usize) -> Result<Option<&'static Fdt<'static>>, Error> {
+    let mut frames = Vec::new();
+    let most = DEVICE_MEMORY - DEVICE_TREE;
+    for (place, _) in filled(cnode, DEVICE_TREE).take(most as usize) {
+        frames.push(copy_of(place, rights::READ)?);
+    }
+    if frames.is_empty() {
+        return Ok(None);
+    }
+
+    let tree = mapping::map_for_good(&frames, rights::READ)?;
+    // SAFETY: mapped for as long as the program runs, and nobody can write to it.
+    let tree = unsafe { core::slice::from_raw_parts(mapped(tree), frames.len() * PAGE) };
+    let tree = Fdt::new(tree).expect("devices: the device tree");
+    Ok(Some(Box::leak(Box::new(tree))))
+}
+
 impl Machine {
-    /// The machine at the capability `cnode`, with nothing taken from it, except
-    /// the memory for DMA (`dma_memory`).
+    /// The machine at the capability `cnode`, with nothing taken from it, except the memory
+    /// that devices have.
     pub fn open(cnode: usize) -> Result<Self, Error> {
         let mut blocks = Vec::new();
         for (place, identity) in filled(cnode, DEVICE_MEMORY) {
@@ -117,30 +163,23 @@ impl Machine {
 
         let original = place(cnode, INTERRUPT_CONTROL as usize);
         original.revoke()?;
-        let control = new_slot()?;
-        slot(control).copy_from(original, rights::ALL)?;
+        let control = copy_of(original, rights::ALL)?;
 
-        let mut frames = Vec::new();
-        let most = DEVICE_MEMORY - DEVICE_TREE;
-        for (place, _) in filled(cnode, DEVICE_TREE).take(most as usize) {
-            let frame = new_slot()?;
-            slot(frame).copy_from(place, rights::READ)?;
-            frames.push(frame);
-        }
+        let granted = rights::READ | rights::WRITE;
+        let owners = copy_of(place(cnode, ACCOUNT_OWNERS as usize), granted)?;
         Ok(Machine {
             cnode,
             blocks,
             control,
-            tree: mapping::map_for_good(&frames, rights::READ)?,
-            tree_pages: frames.len(),
+            tree: device_tree(cnode)?,
+            account: copy_of(place(cnode, DMA_ACCOUNT as usize), rights::ALL)?,
+            owners: mapping::map_for_good(&[owners], granted)?,
         })
     }
 
-    /// The device tree, in whole pages; empty if there is none.
-    pub fn device_tree(&self) -> &'static [u8] {
-        // SAFETY: mapped by `open` for as long as the program runs, and nobody
-        // can write to it.
-        unsafe { core::slice::from_raw_parts(mapped(self.tree), self.tree_pages * PAGE) }
+    /// The device tree, if there is one.
+    pub fn device_tree(&self) -> Option<&'static Fdt<'static>> {
+        self.tree
     }
 
     /// The page of device memory at physical address `address`.
@@ -206,29 +245,60 @@ impl Machine {
         Ok(handler)
     }
 
-    /// The memory for DMA, all of it unused. Only once every device that an
-    /// earlier driver may have started is reset: this takes it from them, and a
-    /// device would go on writing.
-    pub fn dma_memory(&self) -> Result<DmaMemory, Error> {
-        let original = place(self.cnode, DMA_MEMORY as usize);
-        original.revoke()?;
-        let copy = new_slot()?;
-        slot(copy).copy_from(original, rights::ALL)?;
-        Ok(DmaMemory { untyped: copy })
+    /// The memory that the device has whose first registers are at `address`: that which it
+    /// had from an earlier driver, or none yet.
+    pub fn memory_of(&self, address: usize) -> Result<DeviceMemory, Error> {
+        let owners = mapped::<u64>(self.owners);
+        for pair in 0..MOST_WITH_MEMORY {
+            // SAFETY: the page is mapped for good, only this program has it, and `pair` is
+            // in it.
+            let owner = unsafe { &mut *owners.add(pair) };
+            if *owner != 0 && *owner != address as u64 {
+                continue;
+            }
+
+            // Written first: if this program ends before there is an account, the next one
+            // finds the device here and makes it.
+            *owner = address as u64;
+            let account = DEVICE_ACCOUNTS as usize + 2 * pair;
+            let first = place(self.cnode, account);
+            if first.identify().is_err() {
+                // What is set aside may be promised to others already.
+                account::child(self.account, RESERVED, LIMIT, first)
+                    .or_else(|_| account::child(self.account, 0, LIMIT, first))?;
+            }
+            return Ok(DeviceMemory {
+                account: copy_of(first, rights::ALL)?,
+                control: copy_of(place(self.cnode, account + 1), rights::ALL)?,
+            });
+        }
+        Err(Error::Missing)
     }
 }
 
-/// Memory that devices may read and write by themselves.
-pub struct DmaMemory {
-    untyped: usize,
+/// Memory that a device may read and write by itself. As it is the machine's and not a
+/// driver's or this program's, it isn't used for anything else when they end.
+pub struct DeviceMemory {
+    /// The account it comes from, and that account's control.
+    account: usize,
+    control: usize,
 }
 
-impl DmaMemory {
-    /// A page of it, zeroed: a frame. As it is the machine's and not a driver's
-    /// or this program's, it isn't used for anything else when they end.
-    pub fn frame(&mut self) -> Result<usize, Error> {
-        let frame = new_slot()?;
-        untyped::retype(self.untyped, object::FRAME_4K, 0, slot(frame), 1)?;
-        Ok(frame)
+impl DeviceMemory {
+    /// Take all of it back. Only once the device was reset, as it would go on writing.
+    pub fn release(&self) -> Result<(), Error> {
+        Ok(account::revoke(self.control)?)
+    }
+
+    /// `count` pages of it more, one after the other and zeroed: frames, in the slots from
+    /// `first` on, and the physical address of the first.
+    pub fn allocate(&self, count: usize, first: usize) -> Result<u64, Error> {
+        let memory = OwnedSlot::empty().ok_or(Error::Slots)?;
+        let bits = PAGE_BITS as u32 + count.next_power_of_two().trailing_zeros();
+        let chunk = account::allocate(self.account, bits as u8, slot(memory.number()))?;
+        // The capability to the chunk isn't needed after this: the memory manager has its
+        // own, to take it back by.
+        untyped::retype(memory.number(), object::FRAME_4K, 0, slot(first), count)?;
+        Ok(chunk.paddr)
     }
 }

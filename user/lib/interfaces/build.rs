@@ -8,6 +8,7 @@ const SCHEMAS: &[&str] = &[
     "system/block.capnp",
     "system/blob.capnp",
     "system/component.capnp",
+    "system/device.capnp",
     "system/devices.capnp",
     "system/launcher.capnp",
     "system/loader.capnp",

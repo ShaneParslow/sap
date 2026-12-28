@@ -143,7 +143,7 @@ fn sap_main(boot_info: usize, _: usize, _: usize) -> ! {
     let holder_rights = rights::WRITE | rights::GRANT_REPLY;
     let account = new_badged(accounts, holder_rights, ROOT_ACCOUNT);
     let status = new_badged(accounts, holder_rights, MEMORY_STATUS);
-    let machine = machine::make(info, own);
+    let machine = machine::make(info, own, account);
 
     // What the supervisor and the loader reach each other by.
     let between = Between {

@@ -12,17 +12,21 @@
 # there, so a device manager that starts again finds the machine as new.
 
 # log2 of its slots.
-const slotBits :UInt8 = 8;
+const slotBits :UInt8 = 9;
 
 # The interrupt control capability, which makes the handlers of the machine's
 # interrupt lines.
 const interruptControl :UInt32 = 1;
 
-# Untyped RAM for the memory that devices read and write by themselves, and
-# log2 of its size. It never goes back to the memory manager, since a device
-# whose driver is gone may still write to it.
-const dmaMemory :UInt32 = 2;
-const dmaMemoryBits :UInt8 = 18;
+# The memory account for the memory that devices read and write by themselves
+# (DMA). Each device has a child of it, kept in this CNode (`deviceAccounts`), as it
+# may still write to its memory when its driver and the device manager are gone.
+const dmaAccount :UInt32 = 2;
+
+# A page of RAM that says whose the accounts from `deviceAccounts` on are: in the
+# 64-bit word with the number of a pair of them, the address of the device's first
+# registers, or 0 for no device's. The device manager keeps it.
+const accountOwners :UInt32 = 3;
 
 # The firmware's description of the machine, a flattened device tree: the
 # read-only frames that hold it, in consecutive slots from this one, up to the
@@ -32,3 +36,7 @@ const deviceTree :UInt32 = 16;
 # Device memory, untyped, in consecutive slots from this one, up to the first
 # empty slot: every physical address that isn't RAM or a device of the kernel's.
 const deviceMemory :UInt32 = 64;
+
+# The memory accounts of the devices that were given memory, from this slot on: pairs of
+# an account and its control.
+const deviceAccounts :UInt32 = 256;
