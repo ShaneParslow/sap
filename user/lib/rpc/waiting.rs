@@ -65,7 +65,12 @@ impl Answers<'_, '_, '_> {
             (_, Some(_)) if has_room => self.memory.words.len(),
             // What the kernel's REPLY takes.
             (Some(_), _) => MAX_MESSAGE_LENGTH,
-            (None, Some(_)) => return Err(waiting),
+            (None, Some(_)) => {
+                if let Some(client) = client {
+                    client.is_owed_answer = true;
+                }
+                return Err(waiting);
+            }
             (None, None) => return Ok(None),
         };
 

@@ -218,6 +218,7 @@ impl<E: Ends> Acceptor<E> {
             object: None,
             objects: Objects::new(entries, process_slot::CNODE, first + ADOPTED),
             hang_up: taken.hang_up,
+            is_owed_answer: false,
         };
         Some((taken, client))
     }

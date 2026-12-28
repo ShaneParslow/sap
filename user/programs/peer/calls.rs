@@ -67,6 +67,7 @@ pub fn serve(peer: Peer) {
         object: Some(calls_capnp::BADGE),
         objects: Objects::none(),
         hang_up: signal::HANG_UP,
+        is_owed_answer: false,
     }));
 
     let answer = &mut answer[..ANSWER_WORDS];

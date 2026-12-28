@@ -64,6 +64,9 @@ pub struct ClientChannel<'b> {
     /// gone. Its doorbell may be any other: the server looks at every channel
     /// when it wakes.
     pub hang_up: u64,
+    /// Whether the ring had no room for an answer that is ready (`Answers::give`), since the
+    /// server last woke.
+    pub is_owed_answer: bool,
 }
 
 /// A server's channels, and where they come from and go to.
@@ -301,6 +304,8 @@ impl Listener {
             let mut is_idle = true;
             for client in channels.clients().iter_mut().flatten() {
                 is_idle &= client.channel.prepare_to_sleep(len);
+                // There may be room since: then no signal comes to say so.
+                is_idle &= !(client.is_owed_answer && client.channel.has_room(len));
             }
             let has_own = !serve.sleeps();
             is_idle &= !has_own;
@@ -321,6 +326,7 @@ impl Listener {
             };
             for client in channels.clients().iter_mut().flatten() {
                 client.channel.woke();
+                client.is_owed_answer = false;
             }
             serve.woke(match &received {
                 Ok(message) if message.source == recv_source::NOTIFICATION => message.badge,
