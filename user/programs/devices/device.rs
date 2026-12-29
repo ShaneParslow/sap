@@ -144,6 +144,7 @@ impl device::Server for Device<'_> {
 
         let offset = self.found.dma_offset as u64;
         results.set_address(address.wrapping_add(offset));
+        results.set_coherent(self.found.is_coherent);
         let mut frames = results.init_frames(count as u32);
         for index in 0..count {
             let mut frame = frames.reborrow().get(index as u32);

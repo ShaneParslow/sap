@@ -181,22 +181,9 @@ impl Device {
     }
 
     /// `size` bytes of memory for the device, in one piece and all zero. It starts with a
-    /// page.
+    /// page. It is mapped past the CPU's caches if the device, on this machine, doesn't look
+    /// into them.
     pub fn allocate(&self, size: usize) -> Result<Memory, Error> {
-        self.allocate_as(size, mapping::map_for_good)
-    }
-
-    /// `allocate`, but past the caches, for a device that doesn't look into them.
-    pub fn allocate_uncached(&self, size: usize) -> Result<Memory, Error> {
-        self.allocate_as(size, mapping::map_uncached_for_good)
-    }
-
-    /// `allocate`, mapped by `map`.
-    fn allocate_as(
-        &self,
-        size: usize,
-        map: fn(&[usize], usize) -> Result<usize, sys::Error>,
-    ) -> Result<Memory, Error> {
         let arrivals = Arrivals::new()?;
         let mut words = [0; MAX_MESSAGE_LENGTH];
         let mut client = self.client(&arrivals);
@@ -210,6 +197,12 @@ impl Device {
             frames[count] = keep(arrived.capability_slot(&capabilities))?;
             count += 1;
         }
+
+        let map = if results.get_coherent() {
+            mapping::map_for_good
+        } else {
+            mapping::map_uncached_for_good
+        };
         Ok(Memory {
             mapped: map(&frames[..count], rights::READ | rights::WRITE)?,
             address: results.get_address(),

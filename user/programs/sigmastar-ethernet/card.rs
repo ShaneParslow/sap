@@ -1,8 +1,8 @@
 //! The Ethernet device as a card (`sap_ethernet::Card`). A ring in memory says where frames
 //! may arrive; those to send are handed over one by one, through registers.
 //!
-//! The device doesn't look into the CPU's caches, so all memory that it uses is mapped past
-//! them, and `sys::drain_writes` comes before anything that has it read some.
+//! What the CPU writes may wait in a buffer on its way to memory, even past the caches, so
+//! `sys::drain_writes` comes before anything that has the device read some.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -175,7 +175,7 @@ impl SigmastarCard {
 
         let received = buffers(device, RECEIVED_PAGES * PAGE)?;
         let sent = buffers(device, SENT_PAGES * PAGE)?;
-        let ring_memory = device.allocate_uncached(PAGE)?;
+        let ring_memory = device.allocate(PAGE)?;
         let ring = Ring {
             words: mapped(ring_memory.mapped),
         };
@@ -360,10 +360,10 @@ impl Card for SigmastarCard {
     }
 }
 
-/// The buffers in `size` bytes of new memory for `device`, which is mapped past the caches.
+/// The buffers in `size` bytes of new memory for `device`.
 /// The device has addresses of 32 bits.
 fn buffers(device: &Device, size: usize) -> Result<Vec<Buffer>, StartError> {
-    let memory = device.allocate_uncached(size)?;
+    let memory = device.allocate(size)?;
     let buffer = |at| Buffer {
         mapped: memory.mapped + at,
         address: memory.address as u32 + at as u32,

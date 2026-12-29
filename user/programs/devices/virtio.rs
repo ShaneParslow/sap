@@ -40,6 +40,8 @@ struct Place {
     address: usize,
     /// Its interrupt line.
     line: usize,
+    /// As in `Found`.
+    is_coherent: bool,
 }
 
 /// Each place in the device tree of `machine`.
@@ -53,6 +55,7 @@ fn places(machine: &Machine) -> Vec<Place> {
             node,
             address: tree::address(&node)?,
             line: tree::interrupt_line(tree, &node)?,
+            is_coherent: tree::is_coherent(tree, &node),
         })
     });
     places.collect()
@@ -93,6 +96,7 @@ fn devices_in_page(
         line: Some(place.line),
         // They have the same addresses as the CPU.
         dma_offset: 0,
+        is_coherent: place.is_coherent,
         handler: None,
         memory: None,
     });

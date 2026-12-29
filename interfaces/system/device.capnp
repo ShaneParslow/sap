@@ -32,9 +32,12 @@ interface Device {
   # At least `size` bytes of memory in one piece, all zero, for the device to use: its pages,
   # in order, and the address of the first as the device has it. Overloaded if there isn't
   # that much, or the device has as much as it may.
+  # `coherent` says whether the device and the CPUs' caches agree on what is in it. If not,
+  # the pages may only be mapped past the caches: the device reads and writes behind them.
+  # That depends on the machine, not on the kind of device.
   # TODO: larger pages, for more than a message has capabilities (64 KiB).
   # TODO: say what addresses the device can use, on machines with memory above 4 GiB.
-  allocate @3 (size :UInt64) -> (frames :List(Cap), address :UInt64);
+  allocate @3 (size :UInt64) -> (frames :List(Cap), address :UInt64, coherent :Bool);
 
   # What the machine's description, a device tree, has under `name` for the device, as it is
   # there; `found` is false if it has nothing.

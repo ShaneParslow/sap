@@ -29,6 +29,8 @@ pub struct Found {
     /// What to add to a physical address, wrapping around, for the address by which the
     /// device reads and writes that memory.
     pub dma_offset: usize,
+    /// Whether it and the CPUs' caches agree on what is in memory (`is_coherent`).
+    pub is_coherent: bool,
     /// The handler of its interrupt line, and the memory it has, once its driver has asked
     /// for them.
     pub handler: Option<usize>,
@@ -106,11 +108,32 @@ pub fn interrupt_line(tree: &Fdt, node: &FdtNode) -> Option<usize> {
     }
 }
 
+/// The node that `node` is in: the bus that the device is on. None for the root.
+fn bus_of<'t>(tree: &'t Fdt<'t>, node: &FdtNode) -> Option<FdtNode<'t, 't>> {
+    let is_bus = |bus: &FdtNode| bus.children().any(|child| child.name == node.name);
+    tree.all_nodes().find(is_bus)
+}
+
+/// Whether the device of `node` and the CPUs' caches agree on what is in memory: it sees what
+/// a CPU wrote that is still in a cache, and a CPU what the device wrote. Its node says so, or
+/// else the nearest around it that does.
+pub fn is_coherent<'t>(tree: &'t Fdt<'t>, node: &FdtNode<'t, 't>) -> bool {
+    let mut nodes = core::iter::successors(Some(*node), |node| bus_of(tree, node));
+    let said = nodes.find_map(|node| {
+        if node.property("dma-coherent").is_some() {
+            return Some(true);
+        }
+        node.property("dma-noncoherent").map(|_| false)
+    });
+    // What it means if none does is up to the architecture: they agree on RISC-V, and not
+    // on Arm.
+    said.unwrap_or(cfg!(target_arch = "riscv64"))
+}
+
 /// What to add to a physical address, wrapping around, for the address by which the device of
 /// `node` has that memory: the bus that it is on says so, if they differ.
 pub fn dma_offset(tree: &Fdt, node: &FdtNode) -> usize {
-    let is_bus = |bus: &FdtNode| bus.children().any(|child| child.name == node.name);
-    let bus = tree.all_nodes().find(is_bus);
+    let bus = bus_of(tree, node);
     let Some(ranges) = bus.and_then(|bus| bus.property("dma-ranges")) else {
         return 0;
     };
@@ -162,6 +185,7 @@ pub fn devices(machine: &mut Machine, kinds: &[Kind]) -> Vec<Found> {
                 registers,
                 line: interrupt_line(tree, &node),
                 dma_offset: dma_offset(tree, &node),
+                is_coherent: is_coherent(tree, &node),
                 handler: None,
                 memory: None,
             });
