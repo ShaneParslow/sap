@@ -17,7 +17,8 @@
 # SAP_PORT is a port of this computer's: who connects to it from here is connected to the
 # machine's port 7270, by TCP (boot/session.capnp).
 # SAP_QEMU_MEMORY gives the machine that much memory (QEMU's -m, e.g. 1G);
-# the default is 128 MiB, and 1 GiB for CHERI-QEMU.
+# the default is 256 MiB for RISC-V, whose debug image and checks need more than 128, as
+# much as the smallest board has for 32-bit Arm, 128 MiB, and 1 GiB for CHERI-QEMU.
 # SAP_QEMU_CPUS gives it that many CPUs; the default is 1.
 set -euo pipefail
 
@@ -34,12 +35,11 @@ if [ $# != 1 ]; then
 fi
 
 if [ -z "${qemu:-}" ]; then
-  memory=${SAP_QEMU_MEMORY:-128M}
   # The machine an ELF file is for: 2 bytes from byte 18 on.
   case $(od -An -tu2 -j18 -N2 "$1" | tr -d ' ') in
-    40) qemu=(qemu-system-arm -cpu cortex-a7 -m "$memory") ;;
+    40) qemu=(qemu-system-arm -cpu cortex-a7 -m "${SAP_QEMU_MEMORY:-128M}") ;;
     # QEMU's bundled OpenSBI runs in M-mode and enters the kernel in S-mode.
-    243) qemu=(qemu-system-riscv64 -m "$memory" -bios default) ;;
+    243) qemu=(qemu-system-riscv64 -m "${SAP_QEMU_MEMORY:-256M}" -bios default) ;;
     *)
       echo "$0: $1 is for no machine that sap runs on" >&2
       exit 2
