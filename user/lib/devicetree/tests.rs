@@ -106,11 +106,8 @@ fn nodes_come_in_order_and_know_their_path() {
     });
     let bytes = writer.finish();
     let tree = Fdt::new(&bytes).unwrap();
-    let paths = nodes(&tree).into_iter().map(|node| {
-        let names: Vec<&str> = node.path.iter().map(|node| node.name).collect();
-        names[1..].join("/")
-    });
-    assert_eq!(paths.collect::<Vec<_>>(), ["", "a", "a/b", "a/c", "d"]);
+    let paths: Vec<String> = nodes(&tree).iter().map(Node::path).collect();
+    assert_eq!(paths, ["/", "/a", "/a/b", "/a/c", "/d"]);
 }
 
 #[test]

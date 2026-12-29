@@ -14,7 +14,11 @@ use crate::flat;
 use crate::native_capnp::native;
 
 /// What the display names of declarations start with: the annotations of these files.
-const ANNOTATIONS: [&str; 2] = ["system/component.capnp:", "system/native.capnp:"];
+const ANNOTATIONS: [&str; 3] = [
+    "system/component.capnp:",
+    "system/devicetree.capnp:",
+    "system/native.capnp:",
+];
 
 /// What the schema compiler knows: every declaration of the schemas it was
 /// given.
@@ -214,14 +218,20 @@ fn manifest(
     }
     write_fields(schemas, display, structure, manifest.reborrow());
     if manifest.has_drives() {
-        check_driver(schemas, display, manifest.into_reader());
+        check_driver(schemas, display, structure, manifest.into_reader());
     }
     flat(&message, display)
 }
 
-/// Check that the program with `manifest` can be started as every driver is: with the imports
-/// of `DriverBootstrap` (`interfaces/system/device.capnp`), and an export for its device.
-fn check_driver(schemas: &Schemas, display: &str, manifest: manifest::Reader) {
+/// Check that the program with `manifest` can be started as every driver is: that its bootstrap
+/// struct, `structure`, starts as `DriverBootstrap` (`interfaces/system/device.capnp`), and that
+/// it has an export for its device.
+fn check_driver(
+    schemas: &Schemas,
+    display: &str,
+    structure: node::struct_::Reader,
+    manifest: manifest::Reader,
+) {
     let device = schemas.interface("system/device.capnp:Device");
     let log = schemas.interface("system/log.capnp:Log");
     let imports: Vec<import::Reader> = manifest.get_imports().unwrap().iter().collect();
@@ -239,6 +249,17 @@ fn check_driver(schemas: &Schemas, display: &str, manifest: manifest::Reader) {
         is_driver && is_in_order,
         "{display}: not a driver's imports"
     );
+
+    let has_matched = structure.get_fields().unwrap().iter().any(|field| {
+        let is_matched = field.get_name().unwrap() == "matched";
+        let Ok(field::Slot(slot)) = field.which() else {
+            return false;
+        };
+        let kind = slot.get_type().unwrap().which().unwrap();
+        is_matched && matches!(kind, type_::Text(())) && slot.get_offset() == 0
+    });
+    assert!(has_matched, "{display}: its first pointer isn't `matched`");
+
     let has_export = !manifest.get_exports().unwrap().is_empty();
     assert!(has_export, "{display}: it serves no device");
 }
@@ -282,6 +303,7 @@ fn write_fields(
     let mut imports = Vec::new();
     let mut hashes = Vec::new();
     let mut driver_lists = Vec::new();
+    let mut properties = Vec::new();
     for field in fields {
         let name = field.get_name().unwrap().to_str().unwrap();
         let Ok(field::Slot(slot)) = field.which() else {
@@ -305,6 +327,10 @@ fn write_fields(
                     "{display}.{name}: drivers are a List(Manifest)"
                 );
                 driver_lists.push(slot.get_offset() as u16);
+            } else if annotation == "property" {
+                let is_data = matches!(kind, type_::Data(()));
+                assert!(is_data, "{display}.{name}: a property is Data");
+                properties.push((slot.get_offset(), text(value)));
             } else {
                 let is_index = matches!(kind, type_::Uint32(()));
                 assert!(is_index, "{display}.{name}: an import is a UInt32");
@@ -342,6 +368,13 @@ fn write_fields(
     if !driver_lists.is_empty() {
         manifest.set_driver_lists(&driver_lists[..]).unwrap();
     }
+    let mut list = manifest.reborrow().init_properties(properties.len() as u32);
+    for (i, (pointer, property)) in properties.iter().enumerate() {
+        let mut out = list.reborrow().get(i as u32);
+        out.set_pointer(*pointer as u16);
+        out.set_property(property.as_str());
+    }
+
     let mut list = manifest.init_image_hashes(hashes.len() as u32);
     for (i, (pointer, program)) in hashes.iter().enumerate() {
         let mut out = list.reborrow().get(i as u32);

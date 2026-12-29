@@ -143,9 +143,10 @@ pub struct SigmastarCard {
 impl SigmastarCard {
     /// Start `device`, whatever state it was left in. Its interrupts signal the notification
     /// at `signal`, and `timer` wakes the program as that does. There are `timer_hz` units of
-    /// time in a second.
+    /// time in a second. It gets the Ethernet address `address`, or keeps the one it has.
     pub fn start(
         device: &Device,
+        address: Option<[u8; 6]>,
         signal: usize,
         timer: Timer,
         timer_hz: u64,
@@ -164,10 +165,6 @@ impl SigmastarCard {
         registers.write(offset::RSR, !0);
         registers.use_ring();
 
-        // The one it is to have, if the device tree says: another length is as none.
-        let address = device.property("local-mac-address", |address| {
-            <[u8; 6]>::try_from(address?).ok()
-        })?;
         if let Some([a, b, c, d, e, f]) = address {
             registers.write(offset::SA1L, u32::from_le_bytes([a, b, c, d]));
             registers.write(offset::SA1H, u32::from_le_bytes([e, f, 0, 0]));

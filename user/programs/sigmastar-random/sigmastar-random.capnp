@@ -19,4 +19,5 @@ struct SigmastarRandomBootstrap $Component.program("sigmastar-random")
   endpoint @0 :UInt32 $Component.serves;
   device @1 :UInt32 $Component.argument("system/device.capnp:Device");
   log @2 :UInt32 $Component.interface("system/log.capnp:Log");
+  matched @3 :Text;
 }

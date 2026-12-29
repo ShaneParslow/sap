@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use sap_devicetree::{Interrupt, Node, Reach, cells};
 use sap_rt::println;
 
-use crate::driver::{self, Drivers};
+use crate::driver::{self, Drivers, Match};
 use crate::machine::{DeviceMemory, Error, Machine, PAGE, Page};
 
 /// RISC-V's interrupt controller, by its names. A number says which line it is.
@@ -33,8 +33,8 @@ const FIRST_SHARED: u32 = 32;
 
 /// A device found.
 pub struct Found {
-    /// The number of its driver (`Drivers::get`).
-    pub driver: usize,
+    /// Its driver.
+    pub matched: Match,
     /// What the device tree says about it.
     pub node: Node<'static>,
     /// Its registers, in as many places as the device tree says: at least one.
@@ -73,18 +73,18 @@ impl Registers {
 }
 
 impl Found {
-    /// The device of `node`, which has `registers`, for the driver with number `driver`; or
-    /// why it can't be driven.
+    /// The device of `node`, which has `registers` and the driver `matched`; or why it can't
+    /// be driven.
     pub fn new(
         node: Node<'static>,
         registers: Vec<Registers>,
-        driver: usize,
+        matched: Match,
     ) -> Result<Self, sap_devicetree::Error> {
         // What it means if nothing says so is up to the architecture: they agree on RISC-V,
         // and not on Arm.
         let is_coherent = node.is_coherent().unwrap_or(cfg!(target_arch = "riscv64"));
         Ok(Found {
-            driver,
+            matched,
             registers,
             line: node.interrupts().first().and_then(line),
             reach: node.reach()?,
@@ -148,7 +148,7 @@ pub fn devices(machine: &mut Machine, drivers: &Drivers) -> Vec<Found> {
     for node in sap_devicetree::nodes(tree) {
         // The device tree has the most exact name first.
         let names = node.compatible().map(driver::compatible);
-        let Some(driver) = drivers.for_device(names) else {
+        let Some(matched) = drivers.for_device(names) else {
             continue;
         };
         if !node.is_available() {
@@ -156,7 +156,7 @@ pub fn devices(machine: &mut Machine, drivers: &Drivers) -> Vec<Found> {
         }
 
         let name = node.node().name;
-        match device(machine, &mut pages, node, driver) {
+        match device(machine, &mut pages, node, matched) {
             Ok(device) => found.push(device),
             Err(error) => println!("the device {name}: {error:?}"),
         }
@@ -164,13 +164,12 @@ pub fn devices(machine: &mut Machine, drivers: &Drivers) -> Vec<Found> {
     found
 }
 
-/// The device of `node`, which the driver with number `driver` is for, with its registers from
-/// `machine`.
+/// The device of `node`, which has the driver `matched`, with its registers from `machine`.
 fn device(
     machine: &mut Machine,
     pages: &mut Pages,
     node: Node<'static>,
-    driver: usize,
+    matched: Match,
 ) -> Result<Found, Error> {
     let registers = addresses(&node)?.into_iter().map(|address| {
         let page = pages.page(machine, address / PAGE * PAGE)?;
@@ -180,7 +179,7 @@ fn device(
     if registers.is_empty() {
         return Err(Error::Missing);
     }
-    Found::new(node, registers, driver).map_err(Error::Described)
+    Found::new(node, registers, matched).map_err(Error::Described)
 }
 
 /// The pages taken from the machine, by their addresses: several devices may have their

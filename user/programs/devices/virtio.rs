@@ -76,8 +76,8 @@ fn devices_in_page(
         // of this; and a virtio device's registers are there, as the device tree says.
         let registers = unsafe { VirtioRegisters::new(registers) };
         let name = registers.device().map(driver::virtio);
-        if let Some(driver) = drivers.for_device(name) {
-            devices.push((driver, place));
+        if let Some(matched) = drivers.for_device(name) {
+            devices.push((matched, place));
         }
     }
 
@@ -86,12 +86,12 @@ fn devices_in_page(
         return Ok(Vec::new());
     }
     let page = Rc::new(page);
-    let found = devices.into_iter().map(|(driver, place)| {
+    let found = devices.into_iter().map(|(matched, place)| {
         let registers = vec![Registers {
             address: place.address,
             page: page.clone(),
         }];
-        Found::new(place.node.clone(), registers, driver).map_err(Error::Described)
+        Found::new(place.node.clone(), registers, matched).map_err(Error::Described)
     });
     found.collect()
 }

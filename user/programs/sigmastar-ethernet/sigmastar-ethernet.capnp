@@ -7,6 +7,7 @@
 # fails: it stops the device first, and sets it up anew.
 
 using Component = import "/system/component.capnp";
+using Devicetree = import "/system/devicetree.capnp";
 using Native = import "/system/native.capnp";
 
 # Its bootstrap message. A capability is the index of one of its imports.
@@ -21,4 +22,7 @@ struct SigmastarEthernetBootstrap $Component.program("sigmastar-ethernet")
   endpoint @0 :UInt32 $Component.serves;
   device @1 :UInt32 $Component.argument("system/device.capnp:Device");
   log @2 :UInt32 $Component.interface("system/log.capnp:Log");
+  matched @3 :Text;
+  # The Ethernet address it is to have, of 6 bytes; without one, that which it has already.
+  address @4 :Data $Devicetree.property("local-mac-address");
 }

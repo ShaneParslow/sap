@@ -10,19 +10,19 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use capnp::message::{Builder, SingleSegmentAllocator};
 use capnp::{ErrorKind, struct_list};
+use sap_bootstrap::Message;
 use sap_interfaces::component_capnp::manifest;
-use sap_interfaces::device_capnp::driver_bootstrap;
 use sap_interfaces::log_capnp;
 use sap_interfaces::rpc::supervisor;
 use sap_interfaces::supervisor_capnp::{OnEnd, component};
 use sap_process::process_slot;
-use sap_ring::as_bytes_mut;
 use sap_rpc::{Object, Window};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::endpoint::Give;
 use sap_rt::slots::{self, slot};
+
+use crate::tree::Found;
 
 /// The name of virtio devices of the kind with number `kind` (`sap_virtio::device`).
 pub fn virtio(kind: u32) -> String {
@@ -62,6 +62,15 @@ impl<'a> Driver<'a> {
     }
 }
 
+/// Which driver a device has.
+#[derive(Clone)]
+pub struct Match {
+    /// The driver's number (`Drivers::get`).
+    pub driver: usize,
+    /// By which of the names that it drives.
+    pub name: String,
+}
+
 /// All that this program can start, in the order in which they are asked.
 pub struct Drivers<'a>(Vec<Driver<'a>>);
 
@@ -72,12 +81,13 @@ impl<'a> Drivers<'a> {
         Ok(Drivers(drivers.collect::<capnp::Result<_>>()?))
     }
 
-    /// The number of the driver for a device that has `names`, the most exact one first.
-    pub fn for_device(&self, names: impl IntoIterator<Item = String>) -> Option<usize> {
+    /// The driver for a device that has `names`, the most exact one first.
+    pub fn for_device(&self, names: impl IntoIterator<Item = String>) -> Option<Match> {
         let mut names = names.into_iter();
         names.find_map(|name| {
             let drives = |driver: &Driver| driver.drives.contains(&name.as_str());
-            self.0.iter().position(drives)
+            let driver = self.0.iter().position(drives)?;
+            Some(Match { driver, name })
         })
     }
 
@@ -87,17 +97,10 @@ impl<'a> Drivers<'a> {
     }
 }
 
-/// The bootstrap message of every driver, for the imports that `Driver::describe` gives it.
-fn bootstrap() -> Vec<u8> {
-    let mut scratch = [0u64; 16];
-    let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
-    let mut message = Builder::new(&mut allocator);
-    let mut root = message.init_root::<driver_bootstrap::Builder>();
-    root.set_endpoint(0);
-    root.set_device(1);
-    root.set_log(2);
-    message.get_segments_for_output()[0].to_vec()
-}
+/// The most bytes of a bootstrap message: with the rest of what is said about a driver, they
+/// fit a call by the kernel.
+/// TODO: start one with more on a channel to the supervisor, once a driver has such settings.
+const LONGEST_BOOTSTRAP: usize = 256;
 
 /// Why a driver couldn't be started.
 #[derive(Debug)]
@@ -111,13 +114,65 @@ pub enum Error {
     Missing,
     /// The driver's manifest can't be read.
     Manifest(capnp::Error),
+    /// What its settings are.
+    Settings(sap_bootstrap::Error),
+}
+
+impl From<capnp::Error> for Error {
+    fn from(error: capnp::Error) -> Self {
+        Error::Manifest(error)
+    }
+}
+
+impl From<sap_bootstrap::Error> for Error {
+    fn from(error: sap_bootstrap::Error) -> Self {
+        Error::Settings(error)
+    }
 }
 
 impl Driver<'_> {
-    /// Start it with the supervisor at `supervisor`, for the device that `device` is the
-    /// capability to (`crate::device`), as its instance number `number`: the capability to
-    /// what it serves.
-    pub fn start(&self, supervisor: usize, device: usize, number: usize) -> Result<usize, Error> {
+    /// The bootstrap message for the device `found`: `settings`, a message in canonical form or
+    /// nothing, with what the device tree has for those that aren't given.
+    pub fn bootstrap(&self, found: &Found, settings: &[u8]) -> Result<Vec<u8>, Error> {
+        let manifest = self.manifest;
+        let (data, pointers) = (manifest.get_data_words(), manifest.get_pointers());
+        let mut message = Message::new(data.into(), pointers.into(), settings)?;
+
+        // As every driver's starts (`DriverBootstrap`), by the build's check; the imports are
+        // those of `describe`.
+        for import in 0..3 {
+            message.set_number(import, import as u32)?;
+        }
+        message.set_text(0, &found.matched.name)?;
+
+        for field in manifest.get_properties()? {
+            let pointer = field.get_pointer().into();
+            if message.has(pointer)? {
+                continue;
+            }
+            let name = field.get_property()?.to_str().map_err(capnp::Error::from)?;
+            if let Some(value) = found.node.property(name) {
+                message.set_data(pointer, value)?;
+            }
+        }
+
+        let message = message.into_bytes();
+        if message.len() > LONGEST_BOOTSTRAP {
+            return Err(Error::Settings("that are too long"));
+        }
+        Ok(message)
+    }
+
+    /// Start it with the supervisor at `supervisor` and with `bootstrap`, for the device that
+    /// `device` is the capability to (`crate::device`), as its instance number `number`: the
+    /// capability to what it serves.
+    pub fn start(
+        &self,
+        supervisor: usize,
+        bootstrap: &[u8],
+        device: usize,
+        number: usize,
+    ) -> Result<usize, Error> {
         // The handle, to stop it or wait for its end, isn't used: it ends with this
         // program.
         const COUNT: usize = 2;
@@ -134,7 +189,7 @@ impl Driver<'_> {
         let mut described = Ok(());
         let started = supervisor.start(&mut words, |mut params, gives| {
             let component = params.reborrow().init_component();
-            described = self.describe(component, number);
+            described = self.describe(component, bootstrap, number);
             let mut passed = params.init_passed(1).get(0);
             passed.give_capability(gives, Give::copy(device));
         });
@@ -157,8 +212,14 @@ impl Driver<'_> {
         device
     }
 
-    /// Write into `component` instance `number` of this driver, for the device that is passed.
-    fn describe(&self, mut component: component::Builder, number: usize) -> capnp::Result<()> {
+    /// Write into `component` instance `number` of this driver, which starts with `bootstrap`,
+    /// for the device that is passed.
+    fn describe(
+        &self,
+        mut component: component::Builder,
+        bootstrap: &[u8],
+        number: usize,
+    ) -> capnp::Result<()> {
         let manifest = self.manifest;
         component.set_name(format!("{}{number}", self.name));
         component.set_image_hash(manifest.get_image_hash()?);
@@ -171,8 +232,8 @@ impl Driver<'_> {
         let mut parameters = component.reborrow().init_parameters();
         parameters.set_as(manifest.get_parameters())?;
 
+        component.set_bootstrap(bootstrap);
         // As `bootstrap` numbers them.
-        component.set_bootstrap(&bootstrap());
         let mut imports = component.init_imports(3);
         imports.reborrow().get(0).set_serve(());
         imports.reborrow().get(1).set_passed(0);

@@ -1,11 +1,11 @@
 @0xd59c3e8b7f20a416;
 # A device, as its driver gets it from the device manager (`user/programs/devices`): its
-# registers, its interrupt, memory that it can use by itself (DMA), and what the machine's
-# description says about it. A driver asks for what it needs when it starts, and uses it
-# directly from then on.
+# registers, its interrupt, and memory that it can use by itself (DMA). A driver asks for what
+# it needs when it starts, and uses it directly from then on.
 #
-# Every driver is started with the same bootstrap message, whatever it drives
-# (`DriverBootstrap`), so the device manager needs to know nothing else about it.
+# The bootstrap struct of every driver starts with the same fields, whatever it drives
+# (`DriverBootstrap`), so the device manager needs to know nothing else about it. What else
+# there is to know about a device, a driver has as settings of its own (`devicetree.capnp`).
 #
 # When a driver ends, its device may go on, and so write to memory that it was given. So that
 # memory isn't the driver's: it stays with the device until the next driver has reset it and
@@ -40,10 +40,6 @@ interface Device {
   # TODO: larger pages, for more than a message has capabilities (64 KiB).
   allocate @3 (size :UInt64, addressBits :UInt8 = 64)
       -> (frames :List(Cap), address :UInt64, coherent :Bool);
-
-  # What the machine's description, a device tree, has under `name` for the device, as it is
-  # there; `found` is false if it has nothing.
-  property @4 (name :Text) -> (found :Bool, value :Data);
 }
 
 # How the bootstrap message of every driver starts. A capability is the index of one of its
@@ -54,4 +50,7 @@ struct DriverBootstrap {
   # The `Device` that it drives.
   device @1 :UInt32;
   log @2 :UInt32;
+  # By which of the names that the program drives (`drives` in `component.capnp`) the device
+  # was found.
+  matched @3 :Text;
 }

@@ -155,29 +155,7 @@ impl device::Server for Device<'_> {
         }
         Ok(())
     }
-
-    fn property(
-        &mut self,
-        _: &Request,
-        params: methods::property_params::Reader,
-        mut results: methods::property_results::Builder,
-        _: &mut Gives,
-    ) -> Result<(), Exception> {
-        let name = params.get_name()?.to_str();
-        let name = name.map_err(|_| Exception::failed("a name that isn't text"))?;
-        if let Some(value) = self.found.node.property(name) {
-            if value.len() > MAX_PROPERTY {
-                return Err(Exception::failed("too long for an answer"));
-            }
-            results.set_found(true);
-            results.set_value(value);
-        }
-        Ok(())
-    }
 }
-
-/// The longest property that fits an answer by the kernel, in bytes.
-const MAX_PROPERTY: usize = 512;
 
 impl Device<'_> {
     /// Do `with` with the memory of the device and the slots for pages, which are empty.

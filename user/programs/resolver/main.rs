@@ -112,7 +112,7 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     runtime::start(Resources::of(startup));
 
     // The bootstrap message, copied to the heap: aligned words to read.
-    let bootstrap = bootstrap::to_words(startup::bootstrap(startup));
+    let bootstrap = sap_bootstrap::to_words(startup::bootstrap(startup));
     let segment = [sap_ring::as_bytes(&bootstrap)];
     let mut options = ReaderOptions::new();
     options.traversal_limit_in_words(Some(BOOTSTRAP_LIMIT));

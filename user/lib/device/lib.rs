@@ -17,6 +17,7 @@
 #![deny(implicit_provenance_casts, integer_to_ptr_transmutes)]
 
 use capnp::message::{Reader, ReaderOptions, SegmentArray};
+use capnp::traits::Owned;
 use sap_interfaces::device_capnp::driver_bootstrap;
 use sap_interfaces::rpc::device;
 use sap_process::{Startup, process_slot};
@@ -56,6 +57,8 @@ pub struct Driver {
     /// Where the calls on its export arrive.
     pub endpoint: usize,
     pub device: Device,
+    /// The bootstrap message.
+    message: &'static [u8],
 }
 
 impl Driver {
@@ -84,7 +87,16 @@ impl Driver {
             device: Device {
                 capability: import(bootstrap.get_device()),
             },
+            message: startup::bootstrap(startup),
         }
+    }
+
+    /// Do `with` with the driver's bootstrap struct, which is a `T`: `driver_bootstrap`, or
+    /// that of the driver's own schema, with its settings.
+    pub fn bootstrap<T: Owned, R>(&self, with: impl FnOnce(T::Reader<'_>) -> R) -> R {
+        let segments = [self.message];
+        let reader = Reader::new(SegmentArray::new(&segments), ReaderOptions::new());
+        with(reader.get_root().expect("driver: bootstrap message"))
     }
 }
 
@@ -210,20 +222,5 @@ impl Device {
             mapped: map(&frames[..count], rights::READ | rights::WRITE)?,
             address: results.get_address(),
         })
-    }
-
-    /// Call `with` with what the machine's description has under `name` for the device, if it
-    /// has something.
-    pub fn property<T>(
-        &self,
-        name: &str,
-        with: impl FnOnce(Option<&[u8]>) -> T,
-    ) -> Result<T, Error> {
-        let mut words = [0; MAX_MESSAGE_LENGTH];
-        let mut client = device::Client(Object::new(self.capability));
-        let reply = client.property(&mut words, |mut params, _| params.set_name(name))?;
-        let results = reply.get()?;
-        let value = results.get_value().map_err(malformed)?;
-        Ok(with(results.get_found().then_some(value)))
     }
 }

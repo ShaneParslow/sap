@@ -8,6 +8,7 @@
 //! - `tree` finds the board's own devices in the device tree.
 //! - `virtio` finds the virtio devices there, and looks at what each is, which only
 //!   the device itself says.
+//! - `settings` has what drivers get for single devices from whoever started this.
 //! - `driver` knows which program drives what, and starts one, through the supervisor.
 //!
 //! What it gives to drivers stays its own, or the machine's. So a driver that
@@ -30,6 +31,7 @@ extern crate alloc;
 mod device;
 mod driver;
 mod machine;
+mod settings;
 mod tree;
 mod virtio;
 
@@ -60,6 +62,7 @@ use sap_rt::{account, print, println, startup, untyped};
 use crate::device::Devices;
 use crate::driver::Drivers;
 use crate::machine::Machine;
+use crate::settings::Settings;
 use crate::tree::Found;
 
 #[unsafe(no_mangle)]
@@ -84,7 +87,10 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let endpoint = import(bootstrap.get_endpoint());
 
     let mut devices = find(machine, &drivers);
-    let mut service = Service::start(&devices, endpoint, supervisor, &drivers);
+    let settings = bootstrap.get_settings().and_then(Settings::new);
+    let settings = settings.expect("devices: the settings of devices");
+    settings.report_unknown(&devices);
+    let mut service = Service::start(&devices, endpoint, supervisor, &drivers, &settings);
 
     let listener = Listener {
         endpoint,
@@ -140,10 +146,16 @@ impl Service {
     /// supervisor at `supervisor`. A driver calls its device, by a capability to `endpoint`,
     /// and waits until this program listens there. A device whose driver can't be started is
     /// reported and left out.
-    fn start(devices: &Devices, endpoint: usize, supervisor: usize, drivers: &Drivers) -> Self {
+    fn start(
+        devices: &Devices,
+        endpoint: usize,
+        supervisor: usize,
+        drivers: &Drivers,
+        settings: &Settings,
+    ) -> Self {
         let mut service = Service::default();
         for (number, device) in devices.found().iter().enumerate() {
-            let driver = drivers.get(device.driver);
+            let driver = drivers.get(device.matched.driver);
             let Some(served) = service.served(driver.interface) else {
                 println!("{} serves what nobody can ask this for", driver.name);
                 continue;
@@ -153,9 +165,13 @@ impl Service {
             let capability = capability.expect("devices: a capability for a driver");
             // Among the devices that have the same driver.
             let earlier = &devices.found()[..number];
-            let has_same = |other: &&Found| other.driver == device.driver;
+            let has_same = |other: &&Found| other.matched.driver == device.matched.driver;
             let instance = earlier.iter().filter(has_same).count();
-            match driver.start(supervisor, capability, instance) {
+            let started = settings.of(device).and_then(|settings| {
+                let bootstrap = driver.bootstrap(device, &settings)?;
+                driver.start(supervisor, &bootstrap, capability, instance)
+            });
+            match started {
                 Ok(device) => served.push(device),
                 Err(error) => {
                     println!("{} for {:#x}: {error:?}", driver.name, device.address());

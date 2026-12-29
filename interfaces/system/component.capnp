@@ -33,8 +33,9 @@ annotation defaultLimits(struct) :Limits;
 # each that it finds with one of these names:
 # - "virtio:<number>", a virtio device of the kind with that number;
 # - "compatible:<name>", one that the device tree says is compatible with that.
-# Its bootstrap message is as every driver's (`DriverBootstrap` in `device.capnp`), and the
-# device is what its first export serves.
+# Its bootstrap struct starts as every driver's (`DriverBootstrap` in `device.capnp`), and may
+# have settings after that, which are the request's or the device tree's (`devicetree.capnp`).
+# The device is what its first export serves.
 annotation drives(struct) :List(Text);
 
 # On a `UInt32` field, an import: a capability to the export of another
@@ -148,12 +149,21 @@ struct Manifest {
   # `List(Manifest)` fields to fill with the programs that drive devices, by their pointer
   # indexes in the struct.
   driverLists @13 :List(UInt16);
+  # `Data` fields to fill from the device tree, for a program that drives devices.
+  properties @14 :List(PropertyField);
 }
 
 struct HashField {
   # The field's pointer index in the struct.
   pointer @0 :UInt16;
   program @1 :Text;
+}
+
+struct PropertyField {
+  # The field's pointer index in the struct.
+  pointer @0 :UInt16;
+  # The name of the device's property.
+  property @1 :Text;
 }
 
 struct Import {

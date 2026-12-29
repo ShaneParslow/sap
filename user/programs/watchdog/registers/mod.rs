@@ -13,15 +13,14 @@ pub enum Maker {
 }
 
 impl Maker {
-    /// Whose it is by the names in `compatible`, the property of a device tree: texts that
-    /// each end with a zero byte.
-    pub fn of(compatible: &[u8]) -> Option<Maker> {
-        let mut names = compatible.split(|&byte| byte == 0);
-        names.find_map(|name| match name {
-            b"allwinner,sun20i-d1-wdt-reset" => Some(Maker::Allwinner),
-            b"mstar,msc313e-wdt" => Some(Maker::SigmaStar),
+    /// Whose it is by the name that the device was found by, one of those in the program's
+    /// schema (`watchdog.capnp`).
+    pub fn of(matched: &str) -> Option<Maker> {
+        match matched {
+            "compatible:allwinner,sun20i-d1-wdt-reset" => Some(Maker::Allwinner),
+            "compatible:mstar,msc313e-wdt" => Some(Maker::SigmaStar),
             _ => None,
-        })
+        }
     }
 }
 

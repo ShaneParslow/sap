@@ -37,6 +37,7 @@ mod ranges;
 #[cfg(test)]
 mod tests;
 
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -133,6 +134,16 @@ impl<'t> Node<'t> {
     /// The node itself.
     pub fn node(&self) -> FdtNode<'t, 't> {
         self.path[self.path.len() - 1]
+    }
+
+    /// Its path, by which device trees name a node: "/soc/ethernet@1f2a2000".
+    pub fn path(&self) -> String {
+        let names: Vec<&str> = self.path.iter().map(|node| node.name).collect();
+        // The root has no name.
+        match names[1..] {
+            [] => "/".into(),
+            _ => names[1..].iter().flat_map(|name| ["/", name]).collect(),
+        }
     }
 
     /// The value of its property `name`, if it has one.

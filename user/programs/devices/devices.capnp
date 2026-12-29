@@ -27,4 +27,16 @@ struct DevicesBootstrap $Component.program("devices")
   # What it can start, for the devices that each says it drives: the first that drives a
   # device gets it. Devices that none does are left alone.
   drivers @4 :List(Component.Manifest) $Component.drivers;
+  # What drivers get for single devices, whatever the device tree says.
+  settings @5 :List(DeviceSettings);
+}
+
+# The settings of the driver of one device.
+struct DeviceSettings {
+  # The device, by its path in the device tree: "/soc/ethernet@1f2a2000".
+  device @0 :Text;
+  # The bootstrap struct of its driver, with only what is to be set. A field that is empty here
+  # is as the device tree has it, or else up to the driver. In a request file, a constant
+  # (`(device = "...", settings = .ethernet)`).
+  settings @1 :AnyPointer;
 }

@@ -123,6 +123,12 @@ pub mod memory_capnp {
     include!(concat!(env!("OUT_DIR"), "/system/memory_capnp.rs"));
 }
 
+/// Where a device tree has the settings of drivers.
+#[allow(clippy::all)]
+pub mod devicetree_capnp {
+    include!(concat!(env!("OUT_DIR"), "/system/devicetree_capnp.rs"));
+}
+
 /// Native programs, the format of the images that `user/programs/loader` starts.
 #[allow(clippy::all)]
 pub mod native_capnp {

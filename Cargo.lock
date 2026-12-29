@@ -315,6 +315,7 @@ dependencies = [
  "capnp 0.27.2",
  "fdt",
  "sap-bindings",
+ "sap-bootstrap",
  "sap-devicetree",
  "sap-interfaces",
  "sap-process",
@@ -672,6 +673,7 @@ version = "0.1.0"
 dependencies = [
  "capnp 0.27.2",
  "sap-bindings",
+ "sap-bootstrap",
  "sap-interfaces",
  "sap-process",
  "sap-ring",
@@ -727,6 +729,13 @@ version = "0.1.0"
 dependencies = [
  "capnp 0.27.2",
  "capnpc",
+]
+
+[[package]]
+name = "sap-bootstrap"
+version = "0.1.0"
+dependencies = [
+ "capnp 0.27.2",
 ]
 
 [[package]]
@@ -972,6 +981,8 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 name = "sigmastar-ethernet"
 version = "0.1.0"
 dependencies = [
+ "capnp 0.27.2",
+ "sap-bindings",
  "sap-device",
  "sap-ethernet",
  "sap-interfaces",

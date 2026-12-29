@@ -18,6 +18,7 @@ mod registers;
 use alloc::vec;
 
 use sap_device::Driver;
+use sap_interfaces::device_capnp::driver_bootstrap;
 use sap_interfaces::rpc::watchdog;
 use sap_interfaces::watchdog_capnp::watchdog as methods;
 use sap_process::process_slot;
@@ -43,10 +44,10 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     // SAFETY: the loader started this process with its startup record, and nothing ran yet.
     let driver = unsafe { Driver::start(startup_record) };
 
-    let maker = driver
-        .device
-        .property("compatible", |names| Maker::of(names?));
-    let maker = maker.expect("watchdog: ask what it is");
+    let maker = driver.bootstrap::<driver_bootstrap::Owned, _>(|bootstrap| {
+        let matched = bootstrap.get_matched().ok()?;
+        Maker::of(matched.to_str().ok()?)
+    });
     let maker = maker.expect("watchdog: a known maker");
     let address = driver.device.registers(0).expect("watchdog: its registers");
     // SAFETY: the page is mapped for good, and the device manager found the registers of
