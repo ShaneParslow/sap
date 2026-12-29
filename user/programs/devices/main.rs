@@ -8,7 +8,7 @@
 //! - `tree` finds the board's own devices in the device tree.
 //! - `virtio` finds the virtio devices there, and looks at what each is, which only
 //!   the device itself says.
-//! - `driver` starts a driver, through the supervisor.
+//! - `driver` knows which program drives what, and starts one, through the supervisor.
 //!
 //! What it gives to drivers stays its own, or the machine's. So a driver that
 //! fails is started again by the supervisor, and gets the same when it asks. When
@@ -58,7 +58,7 @@ use sap_rt::slots::{self, slot};
 use sap_rt::{account, print, println, startup, untyped};
 
 use crate::device::Devices;
-use crate::driver::{Driver, Kind};
+use crate::driver::Drivers;
 use crate::machine::Machine;
 
 #[unsafe(no_mangle)]
@@ -75,26 +75,9 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let import = |index| startup::import(startup, index).expect("devices: no such import");
     print::set_log(import(bootstrap.get_log()));
 
-    let block = bootstrap.get_virtio_block();
-    let ethernet = bootstrap.get_virtio_ethernet();
-    let serial = bootstrap.get_virtio_serial();
-    let random = bootstrap.get_virtio_random();
-    let watchdog = bootstrap.get_watchdog();
-    let sigmastar_ethernet = bootstrap.get_sigmastar_ethernet();
-    let sigmastar_random = bootstrap.get_sigmastar_random();
     // Whoever starts this may leave some out, and those devices are left alone.
-    let drivers = [
-        driver::block(block.expect("devices: a driver's hash")),
-        driver::ethernet(ethernet.expect("devices: a driver's hash")),
-        driver::serial(serial.expect("devices: a driver's hash")),
-        driver::random(random.expect("devices: a driver's hash")),
-        driver::sigmastar_ethernet(sigmastar_ethernet.expect("devices: a driver's hash")),
-        driver::sigmastar_random(sigmastar_random.expect("devices: a driver's hash")),
-    ];
-    let watchdogs = driver::watchdogs(watchdog.expect("devices: a driver's hash"));
-    let drivers = drivers.into_iter().chain(watchdogs);
-    let drivers = drivers.filter(|driver| !driver.image_hash.is_empty());
-    let drivers: Vec<Driver> = drivers.collect();
+    let drivers = bootstrap.get_drivers().and_then(Drivers::new);
+    let drivers = drivers.expect("devices: the drivers' manifests");
     let supervisor = import(bootstrap.get_supervisor());
     let machine = import(bootstrap.get_machine());
     let endpoint = import(bootstrap.get_endpoint());
@@ -134,11 +117,10 @@ fn new_reply() -> usize {
 
 /// The devices of the machine at `machine` that one of `drivers` is for. One that can't be had
 /// is reported and left out.
-fn find(machine: usize, drivers: &[Driver]) -> Devices {
+fn find(machine: usize, drivers: &Drivers) -> Devices {
     let mut machine = Machine::open(machine).expect("devices: the machine");
-    let kinds: Vec<Kind> = drivers.iter().map(|driver| driver.kind).collect();
-    let mut found = virtio::devices(&mut machine, &kinds);
-    found.extend(tree::devices(&mut machine, &kinds));
+    let mut found = virtio::devices(&mut machine, drivers);
+    found.extend(tree::devices(&mut machine, drivers));
     Devices::new(machine, found)
 }
 
@@ -153,23 +135,28 @@ struct Service {
 }
 
 impl Service {
-    /// Start for each of `devices` the one of `drivers` that is for its kind, with the
+    /// Start for each of `devices` the one of `drivers` that is for it, with the
     /// supervisor at `supervisor`. A driver calls its device, by a capability to `endpoint`,
     /// and waits until this program listens there. A device whose driver can't be started is
     /// reported and left out.
-    fn start(devices: &Devices, endpoint: usize, supervisor: usize, drivers: &[Driver]) -> Self {
+    fn start(devices: &Devices, endpoint: usize, supervisor: usize, drivers: &Drivers) -> Self {
         let mut service = Service::default();
         for (number, device) in devices.found().iter().enumerate() {
-            let driver = drivers.iter().find(|driver| driver.kind == device.kind);
-            let driver = driver.expect("devices: only kinds with a driver are looked for");
+            let driver = drivers.get(device.driver);
+            let Some(served) = service.served(driver.interface) else {
+                println!("{} serves what nobody can ask this for", driver.name);
+                continue;
+            };
 
             let capability = devices.capability(endpoint, number);
             let capability = capability.expect("devices: a capability for a driver");
-            let served = service.served(driver.interface);
-            match driver.start(supervisor, capability, served.len()) {
+            // Among the devices that have the same driver.
+            let earlier = devices.found()[..number].iter();
+            let instance = earlier.filter(|other| other.driver == device.driver).count();
+            match driver.start(supervisor, capability, instance) {
                 Ok(device) => served.push(device),
                 Err(error) => {
-                    println!("the {} at {:#x}: {error:?}", driver.name, device.address());
+                    println!("{} for {:#x}: {error:?}", driver.name, device.address());
                 }
             }
         }
@@ -184,16 +171,16 @@ impl Service {
         service
     }
 
-    /// The devices that are served with the interface `interface`.
-    fn served(&mut self, interface: u64) -> &mut Vec<usize> {
-        match interface {
+    /// The devices that are served with the interface `interface`, if this gives such out.
+    fn served(&mut self, interface: u64) -> Option<&mut Vec<usize>> {
+        Some(match interface {
             block_capnp::block_device::TYPE_ID => &mut self.disks,
             ethernet_capnp::ethernet_device::TYPE_ID => &mut self.ethernet_devices,
             serial_capnp::serial_port::TYPE_ID => &mut self.serial_ports,
             random_capnp::random::TYPE_ID => &mut self.random_devices,
             watchdog_capnp::watchdog::TYPE_ID => &mut self.watchdogs,
-            _ => unreachable!("a driver of a kind of devices that this doesn't serve"),
-        }
+            _ => return None,
+        })
     }
 }
 

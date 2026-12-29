@@ -9,7 +9,7 @@ use fdt::Fdt;
 use fdt::node::FdtNode;
 use sap_rt::println;
 
-use crate::driver::Kind;
+use crate::driver::{self, Drivers};
 use crate::machine::{DeviceMemory, Error, Machine, PAGE, Page};
 
 /// SigmaStar's interrupt controllers, which are between devices and the GIC.
@@ -19,7 +19,8 @@ const FIRST_SHARED: usize = 32;
 
 /// A device found.
 pub struct Found {
-    pub kind: Kind,
+    /// The number of its driver (`Drivers::get`).
+    pub driver: usize,
     /// What the device tree says about it.
     pub node: FdtNode<'static, 'static>,
     /// Its registers, in as many places as the device tree says: at least one.
@@ -152,44 +153,46 @@ fn words(value: &[u8]) -> impl Iterator<Item = usize> {
     words.map(|word| u32::from_be_bytes([word[0], word[1], word[2], word[3]]) as usize)
 }
 
-/// Every device of `machine` that is one of `kinds`, of those that the device tree names.
-pub fn devices(machine: &mut Machine, kinds: &[Kind]) -> Vec<Found> {
+/// Every device of `machine` that one of `drivers` is for by a name in the device tree, in its
+/// order.
+pub fn devices(machine: &mut Machine, drivers: &Drivers) -> Vec<Found> {
     let Some(tree) = machine.device_tree() else {
         return Vec::new();
     };
 
     let mut pages = Pages(Vec::new());
     let mut found = Vec::new();
-    for &kind in kinds {
-        let Kind::Named(name) = kind else {
+    for node in tree.all_nodes() {
+        // The device tree has the most exact name first.
+        let names = node.compatible().into_iter().flat_map(|names| names.all());
+        let Some(driver) = drivers.for_device(names.map(driver::compatible)) else {
             continue;
         };
-        for node in nodes(tree, name) {
-            let addresses = node.reg().into_iter().flatten();
-            let addresses = addresses.map(|registers| registers.starting_address.addr());
-            let registers = addresses.map(|address| {
-                let page = pages.page(machine, address / PAGE * PAGE)?;
-                Ok(Registers { address, page })
-            });
-            let registers = match registers.collect::<Result<Vec<_>, Error>>() {
-                Ok(registers) if !registers.is_empty() => registers,
-                other => {
-                    println!("the device {}: {:?}", node.name, other.err());
-                    continue;
-                }
-            };
 
-            found.push(Found {
-                kind,
-                node,
-                registers,
-                line: interrupt_line(tree, &node),
-                dma_offset: dma_offset(tree, &node),
-                is_coherent: is_coherent(tree, &node),
-                handler: None,
-                memory: None,
-            });
-        }
+        let addresses = node.reg().into_iter().flatten();
+        let addresses = addresses.map(|registers| registers.starting_address.addr());
+        let registers = addresses.map(|address| {
+            let page = pages.page(machine, address / PAGE * PAGE)?;
+            Ok(Registers { address, page })
+        });
+        let registers = match registers.collect::<Result<Vec<_>, Error>>() {
+            Ok(registers) if !registers.is_empty() => registers,
+            other => {
+                println!("the device {}: {:?}", node.name, other.err());
+                continue;
+            }
+        };
+
+        found.push(Found {
+            driver,
+            node,
+            registers,
+            line: interrupt_line(tree, &node),
+            dma_offset: dma_offset(tree, &node),
+            is_coherent: is_coherent(tree, &node),
+            handler: None,
+            memory: None,
+        });
     }
     found
 }

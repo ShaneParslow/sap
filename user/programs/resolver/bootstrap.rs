@@ -1,9 +1,10 @@
 //! Building a component's bootstrap message: the Cap'n Proto struct a
 //! program starts from, with the settings the request gives it, the index of
-//! each of its imports, and the hashes of the images of the programs it names.
+//! each of its imports, the hashes of the images of the programs it names, and the
+//! manifests of those that drive devices, if it wants them.
 //!
 //! The resolver knows a program's bootstrap struct only from its manifest
-//! (sizes, and which fields are imports and hashes), not from generated
+//! (sizes, and which fields are which of these), not from generated
 //! code, so it writes the encoding itself. A message here is one segment of
 //! 64-bit words:
 //!
@@ -22,7 +23,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use capnp::message::{Reader, ReaderOptions, SegmentArray};
+use capnp::message::{Builder, Reader, ReaderOptions, SegmentArray, SingleSegmentAllocator};
+use capnp::traits::HasStructSize;
+use capnp::{any_pointer, struct_list};
 use sap_interfaces::component_capnp::{NO_IMPORT, manifest};
 use sap_rt::channels::MAX_CALL;
 
@@ -41,9 +44,10 @@ const LIST_OF_BYTES: u64 = 2 << 32;
 const LIST_LENGTH_SHIFT: u32 = 35;
 
 /// The bootstrap message of `planned`: its settings, with every import field
-/// set to the import's index and every image-hash field to the hash of that
-/// program's image. Its imports are the routes the resolver gives it, in the manifest's
-/// order, without those that are none.
+/// set to the import's index, every image-hash field to the hash of that
+/// program's image, and every field for drivers to their manifests. Its
+/// imports are the routes the resolver gives it, in the manifest's order,
+/// without those that are none.
 pub fn build(planned: &Planned, programs: &Programs) -> Result<Vec<u8>, Refused> {
     let manifest = planned.program.manifest;
     let size = StructSize {
@@ -88,6 +92,18 @@ pub fn build(planned: &Planned, programs: &Programs) -> Result<Vec<u8>, Refused>
             return Err(bad("with a hash outside the struct"));
         }
         append_bytes(&mut message, 1 + size.data + pointer, hash);
+    }
+
+    let lists = manifest
+        .get_driver_lists()
+        .map_err(|_| bad("with a malformed manifest"))?;
+    for pointer in lists {
+        let pointer = pointer as usize;
+        if pointer >= size.pointers {
+            return Err(bad("with drivers outside the struct"));
+        }
+        let drivers = drivers(programs).map_err(|_| bad("with a malformed driver"))?;
+        append_message(&mut message, 1 + size.data + pointer, &drivers);
     }
 
     Ok(message.iter().flat_map(|word| word.to_le_bytes()).collect())
@@ -228,4 +244,39 @@ fn append_bytes(message: &mut Vec<u64>, pointer: usize, bytes: &[u8]) {
     let offset = (start - pointer - 1) as u64;
     let length = (bytes.len() as u64) << LIST_LENGTH_SHIFT;
     message[pointer] = LIST | (offset << 2) | LIST_OF_BYTES | length;
+}
+
+/// The manifests of those of `programs` that drive devices, as a message of its own whose
+/// root is the list.
+fn drivers(programs: &Programs) -> capnp::Result<Vec<u64>> {
+    let drivers: Vec<manifest::Reader> = programs.drivers().collect();
+    // The root pointer and the list's tag; and each manifest, which the list may have a
+    // larger struct for.
+    let mut length = 2;
+    for driver in &drivers {
+        let struct_size = manifest::Builder::STRUCT_SIZE.total();
+        length += driver.total_size()?.word_count as usize + struct_size as usize;
+    }
+
+    let mut scratch = vec![0; length];
+    let mut allocator = SingleSegmentAllocator::new(sap_ring::as_bytes_mut(&mut scratch));
+    let mut message = Builder::new(&mut allocator);
+    let root = message.init_root::<any_pointer::Builder>();
+    let mut list: struct_list::Builder<manifest::Owned> = root.initn_as(drivers.len() as u32);
+    for (index, driver) in drivers.into_iter().enumerate() {
+        list.set_with_caveats(index as u32, driver)?;
+    }
+
+    // Copied, as the allocator clears its memory in the end.
+    Ok(to_words(message.get_segments_for_output()[0]))
+}
+
+/// Add what `other` has to the end of `message`, and point the pointer at word `pointer` at
+/// what the root pointer of `other` points to. Pointers in between name places by distances,
+/// which stay the same.
+fn append_message(message: &mut Vec<u64>, pointer: usize, other: &[u64]) {
+    // The root pointer counts from the word after itself, which is the first one added.
+    let growth = message.len() - pointer - 1;
+    message[pointer] = retarget(other[0], growth);
+    message.extend_from_slice(&other[1..]);
 }

@@ -11,6 +11,7 @@ using Native = import "/system/native.capnp";
 
 # Its bootstrap message. A capability is the index of one of its imports.
 struct SigmastarEthernetBootstrap $Component.program("sigmastar-ethernet")
+    $Component.drives(["compatible:mstar,msc313-emac"])
     $Component.exports([(name = "device", interface = "system/ethernet.capnp:EthernetDevice")])
     $Component.takesChannels
     $Component.defaultLimits((memory = (reservation = 2097152, limit = 2097152),

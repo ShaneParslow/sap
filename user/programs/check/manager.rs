@@ -1,9 +1,13 @@
 //! The device manager (`user/programs/devices`) as check starts and stops it, for the checks
 //! of devices, and for the time that others need on a machine with a watchdog.
 
-use capnp::message::{Builder, SingleSegmentAllocator};
-use sap_interfaces::component_capnp::{DRIVER_PRIORITY, SERVICE_PRIORITY};
+use alloc::vec;
+use alloc::vec::Vec;
+
+use capnp::message::{Builder, Reader, ReaderOptions, SegmentArray, SingleSegmentAllocator};
+use sap_interfaces::component_capnp::{DRIVER_PRIORITY, SERVICE_PRIORITY, manifest};
 use sap_interfaces::rpc::{block_device, devices, ethernet_device, random, watchdog};
+use sap_interfaces::{serial_capnp, watchdog_capnp};
 use sap_ring::as_bytes_mut;
 use sap_rpc::{Error, Object, Window};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
@@ -11,6 +15,7 @@ use sap_rt::slots::{self, OwnedSlot};
 use sap_rt::{account, println};
 
 use crate::Env;
+use crate::components::check_capnp::check_bootstrap;
 use crate::components::devices_capnp::devices_bootstrap;
 use crate::processes::{Component, Ended, To, start, stop, wait};
 
@@ -27,6 +32,43 @@ enum Drivers {
     Watchdog,
 }
 
+impl Drivers {
+    /// Whether the driver that declares `manifest` is among them.
+    fn has(self, manifest: manifest::Reader) -> bool {
+        let export = manifest.get_exports().expect("a driver's exports").get(0);
+        match export.get_interface() {
+            watchdog_capnp::watchdog::TYPE_ID => true,
+            serial_capnp::serial_port::TYPE_ID => false,
+            _ => self == Drivers::Most,
+        }
+    }
+}
+
+/// The bootstrap message of a device manager that has `drivers`, for the imports that
+/// `Manager::start_with` gives it.
+fn bootstrap(info: &Env, drivers: Drivers) -> capnp::Result<Vec<u8>> {
+    let segments = [info.bootstrap];
+    let reader = Reader::new(SegmentArray::new(&segments), ReaderOptions::new());
+    let checks = reader.get_root::<check_bootstrap::Reader>()?;
+    let known = checks.get_drivers()?;
+    let given: Vec<manifest::Reader> = known.iter().filter(|known| drivers.has(*known)).collect();
+
+    // It has little else than what check's has too.
+    let mut words = vec![0u64; info.bootstrap.len() / size_of::<u64>() + 64];
+    let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut words));
+    let mut message = Builder::new(&mut allocator);
+    let mut root = message.init_root::<devices_bootstrap::Builder>();
+    root.set_endpoint(0);
+    root.set_machine(1);
+    root.set_supervisor(2);
+    root.set_log(3);
+    let mut list = root.init_drivers(given.len() as u32);
+    for (index, manifest) in given.into_iter().enumerate() {
+        list.set_with_caveats(index as u32, manifest)?;
+    }
+    Ok(message.get_segments_for_output()[0].to_vec())
+}
+
 /// A device manager that runs: the capability to end it, and to call it.
 pub struct Manager {
     handle: usize,
@@ -41,24 +83,7 @@ impl Manager {
     }
 
     fn start_with(info: &Env, drivers: Drivers) -> Self {
-        let mut scratch = [0u64; 64];
-        let mut allocator = SingleSegmentAllocator::new(as_bytes_mut(&mut scratch));
-        let mut message = Builder::new(&mut allocator);
-        let mut root = message.init_root::<devices_bootstrap::Builder>();
-        root.set_endpoint(0);
-        root.set_machine(1);
-        root.set_supervisor(2);
-        root.set_log(3);
-        if drivers == Drivers::Most {
-            root.set_virtio_block(&info.virtio_block_hash);
-            root.set_virtio_random(&info.virtio_random_hash);
-            root.set_virtio_ethernet(&info.virtio_ethernet_hash);
-            root.set_sigmastar_ethernet(&info.sigmastar_ethernet_hash);
-            root.set_sigmastar_random(&info.sigmastar_random_hash);
-        }
-        root.set_watchdog(&info.watchdog_hash);
-
-        let bootstrap = message.get_segments_for_output()[0].to_vec();
+        let bootstrap = bootstrap(info, drivers).expect("the device manager's bootstrap message");
         let component = Component {
             routes: &[
                 To::Serve,

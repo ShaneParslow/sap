@@ -11,7 +11,9 @@ using Native = import "/system/native.capnp";
 
 # Its bootstrap message. A capability is the index of one of its imports.
 struct VirtioSerialBootstrap $Component.program("virtio-serial")
+    $Component.drives(["virtio:3"])
     $Component.exports([(name = "device", interface = "system/serial.capnp:SerialPort")])
+    $Component.takesChannels
     $Component.defaultLimits((memory = (reservation = 2097152, limit = 2097152),
                               priority = Component.driverPriority))
     $Native.parameters(()) {

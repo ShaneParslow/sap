@@ -24,18 +24,7 @@ struct DevicesBootstrap $Component.program("devices")
   # What it starts the drivers with.
   supervisor @2 :UInt32 $Component.held("supervisor");
   log @3 :UInt32 $Component.interface("system/log.capnp:Log");
-  # The driver of virtio block devices.
-  virtioBlock @4 :Data $Component.imageHash("virtio-block");
-  # And of virtio serial ports.
-  virtioSerial @5 :Data $Component.imageHash("virtio-serial");
-  # And of virtio entropy devices.
-  virtioRandom @6 :Data $Component.imageHash("virtio-random");
-  # And of virtio network devices.
-  virtioEthernet @7 :Data $Component.imageHash("virtio-ethernet");
-  # The driver of the boards' watchdogs.
-  watchdog @8 :Data $Component.imageHash("watchdog");
-  # The driver of the Ethernet device in SigmaStar's SSD202D.
-  sigmastarEthernet @9 :Data $Component.imageHash("sigmastar-ethernet");
-  # And of its random number generator.
-  sigmastarRandom @10 :Data $Component.imageHash("sigmastar-random");
+  # What it can start, for the devices that each says it drives: the first that drives a
+  # device gets it. Devices that none does are left alone.
+  drivers @4 :List(Component.Manifest) $Component.drivers;
 }

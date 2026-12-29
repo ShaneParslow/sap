@@ -9,7 +9,7 @@ use capnp::message::{Builder, HeapAllocator, ReaderOptions};
 use capnp::schema_capnp::{code_generator_request, field, node, type_, value};
 use capnp::traits::HasTypeId;
 
-use crate::component_capnp::{declared_export, limits, manifest};
+use crate::component_capnp::{declared_export, import, limits, manifest};
 use crate::flat;
 use crate::native_capnp::native;
 
@@ -198,6 +198,13 @@ fn manifest(
                 let mut to = manifest.reborrow().init_parameters();
                 to.set_as(parameters).unwrap();
             }
+            "drives" => {
+                let Ok(value::List(names)) = value.which() else {
+                    panic!("{display}: what it drives")
+                };
+                let names = names.get_as::<capnp::text_list::Reader>().unwrap();
+                manifest.set_drives(names).unwrap();
+            }
             "exports" => write_exports(schemas, display, *value, manifest.reborrow()),
             "takesChannels" => manifest.set_takes_channels(true),
             "finishes" => manifest.set_finishes(true),
@@ -205,8 +212,35 @@ fn manifest(
             _ => panic!("{display}: ${name} isn't for a program"),
         }
     }
-    write_fields(schemas, display, structure, manifest);
+    write_fields(schemas, display, structure, manifest.reborrow());
+    if manifest.has_drives() {
+        check_driver(schemas, display, manifest.into_reader());
+    }
     flat(&message, display)
+}
+
+/// Check that the program with `manifest` can be started as every driver is: with the imports
+/// of `DriverBootstrap` (`interfaces/system/device.capnp`), and an export for its device.
+fn check_driver(schemas: &Schemas, display: &str, manifest: manifest::Reader) {
+    let device = schemas.interface("system/device.capnp:Device");
+    let log = schemas.interface("system/log.capnp:Log");
+    let imports: Vec<import::Reader> = manifest.get_imports().unwrap().iter().collect();
+    let is_driver = match &imports[..] {
+        [first, second, third] => {
+            matches!(first.which(), Ok(import::Serves(())))
+                && matches!(second.which(), Ok(import::Argument(id)) if id == device)
+                && matches!(third.which(), Ok(import::Interface(id)) if id == log)
+        }
+        _ => false,
+    };
+    let offsets = imports.iter().map(|import| import.get_offset());
+    let is_in_order = offsets.eq(0..3);
+    assert!(
+        is_driver && is_in_order,
+        "{display}: not a driver's imports"
+    );
+    let has_export = !manifest.get_exports().unwrap().is_empty();
+    assert!(has_export, "{display}: it serves no device");
 }
 
 /// Write the exports `value` declares into `manifest`, each interface by
@@ -235,7 +269,7 @@ fn write_exports(
 }
 
 /// Write what the fields of `structure` declare into `manifest`: its imports,
-/// in field order, and the settings that are the hash of a program's image.
+/// in field order, and the settings that the resolver fills in.
 fn write_fields(
     schemas: &Schemas,
     display: &str,
@@ -247,6 +281,7 @@ fn write_fields(
 
     let mut imports = Vec::new();
     let mut hashes = Vec::new();
+    let mut driver_lists = Vec::new();
     for field in fields {
         let name = field.get_name().unwrap().to_str().unwrap();
         let Ok(field::Slot(slot)) = field.which() else {
@@ -263,6 +298,13 @@ fn write_fields(
                 let is_data = matches!(kind, type_::Data(()));
                 assert!(is_data, "{display}.{name}: an image's hash is Data");
                 hashes.push((slot.get_offset(), text(value)));
+            } else if annotation == "drivers" {
+                let is_manifests = matches!(kind, type_::List(list) if is_manifest(list));
+                assert!(
+                    is_manifests,
+                    "{display}.{name}: drivers are a List(Manifest)"
+                );
+                driver_lists.push(slot.get_offset() as u16);
             } else {
                 let is_index = matches!(kind, type_::Uint32(()));
                 assert!(is_index, "{display}.{name}: an import is a UInt32");
@@ -297,10 +339,21 @@ fn write_fields(
         }
     }
 
+    if !driver_lists.is_empty() {
+        manifest.set_driver_lists(&driver_lists[..]).unwrap();
+    }
     let mut list = manifest.init_image_hashes(hashes.len() as u32);
     for (i, (pointer, program)) in hashes.iter().enumerate() {
         let mut out = list.reborrow().get(i as u32);
         out.set_pointer(*pointer as u16);
         out.set_program(program.as_str());
+    }
+}
+
+/// Whether the elements of `list` are manifests.
+fn is_manifest(list: type_::list::Reader) -> bool {
+    match list.get_element_type().unwrap().which() {
+        Ok(type_::Struct(element)) => element.get_type_id() == manifest::Reader::TYPE_ID,
+        _ => false,
     }
 }

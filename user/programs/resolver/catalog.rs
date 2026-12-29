@@ -116,6 +116,13 @@ impl<'a> Programs<'a> {
             .ok_or_else(|| refused(alloc::format!("no program {name}")))
     }
 
+    /// What those that drive devices declare, of those that came with the boot image.
+    /// TODO: the call's too, once whoever starts one gets its image with it.
+    pub fn drivers(&self) -> impl Iterator<Item = manifest::Reader<'a>> {
+        let manifests = self.boot.iter().map(|program| program.manifest);
+        manifests.filter(|manifest| manifest.get_drives().is_ok_and(|names| !names.is_empty()))
+    }
+
     /// The one program of the call's that serves `interface` and needs no arguments, and
     /// the name of its export that does. None if there is none, and an error if there are
     /// several.

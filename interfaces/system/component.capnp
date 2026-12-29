@@ -29,6 +29,13 @@ annotation takesChannels(struct) :Void;
 annotation finishes(struct) :Void;
 # The limits it runs with unless the request says otherwise.
 annotation defaultLimits(struct) :Limits;
+# The program drives devices, and the device manager (`user/programs/devices`) starts it for
+# each that it finds with one of these names:
+# - "virtio:<number>", a virtio device of the kind with that number;
+# - "compatible:<name>", one that the device tree says is compatible with that.
+# Its bootstrap message is as every driver's (`DriverBootstrap` in `device.capnp`), and the
+# device is what its first export serves.
+annotation drives(struct) :List(Text);
 
 # On a `UInt32` field, an import: a capability to the export of another
 # component with this interface ("system/log.capnp:Log");
@@ -51,6 +58,10 @@ const noImport :UInt32 = 0xffffffff;
 # On a `Data` field, a setting: the hash of the image of the program with this name,
 # which the resolver fills in from the programs it knows.
 annotation imageHash(field) :Text;
+# On a `List(Manifest)` field, a setting: the manifests of all programs that drive devices,
+# which the resolver fills in from those that came with the boot image.
+# TODO: installed ones too, with their images.
+annotation drivers(field) :Void;
 
 # Something a component serves.
 struct Export {
@@ -132,6 +143,11 @@ struct Manifest {
   finishes @10 :Bool;
   # The BLAKE3 hash of its image.
   imageHash @11 :Data;
+  # The names of the devices it drives.
+  drives @12 :List(Text);
+  # `List(Manifest)` fields to fill with the programs that drive devices, by their pointer
+  # indexes in the struct.
+  driverLists @13 :List(UInt16);
 }
 
 struct HashField {

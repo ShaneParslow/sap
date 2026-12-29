@@ -144,14 +144,10 @@ struct Env {
     store_hash: [u8; 32],
     launcher_hash: [u8; 32],
     devices_hash: [u8; 32],
-    virtio_block_hash: [u8; 32],
-    virtio_random_hash: [u8; 32],
-    virtio_ethernet_hash: [u8; 32],
     network_hash: [u8; 32],
-    watchdog_hash: [u8; 32],
-    sigmastar_ethernet_hash: [u8; 32],
-    sigmastar_random_hash: [u8; 32],
     random_hash: [u8; 32],
+    /// The bootstrap message, which has the manifests of the machine's drivers.
+    bootstrap: &'static [u8],
     resolver: usize,
     /// Whether user mode may use CHERI capabilities.
     #[cfg(target_arch = "riscv64")]
@@ -232,14 +228,9 @@ fn env(startup: &'static Startup) -> Result<Env, capnp::Error> {
         store_hash: hash(imports.get_store_hash()?),
         launcher_hash: hash(imports.get_launcher_hash()?),
         devices_hash: hash(imports.get_devices_hash()?),
-        virtio_block_hash: hash(imports.get_virtio_block_hash()?),
-        virtio_random_hash: hash(imports.get_virtio_random_hash()?),
-        virtio_ethernet_hash: hash(imports.get_virtio_ethernet_hash()?),
         network_hash: hash(imports.get_network_hash()?),
-        watchdog_hash: hash(imports.get_watchdog_hash()?),
-        sigmastar_ethernet_hash: hash(imports.get_sigmastar_ethernet_hash()?),
-        sigmastar_random_hash: hash(imports.get_sigmastar_random_hash()?),
         random_hash: hash(imports.get_random_hash()?),
+        bootstrap: startup::bootstrap(startup),
         resolver: import(imports.get_resolver()),
         #[cfg(target_arch = "riscv64")]
         cheri: startup.flags & startup_flags::CHERI != 0,

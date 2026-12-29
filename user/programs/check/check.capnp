@@ -39,26 +39,17 @@ struct CheckBootstrap $Component.program("check")
   storeHash @9 :Data $Component.imageHash("store");
   # The hash of `launcher`, to start it with a state of check's.
   launcherHash @10 :Data $Component.imageHash("launcher");
-  # The machine's devices, for a device manager that check starts and stops, and
-  # its hash and that of the driver it starts.
+  # The machine's devices, for a device manager that check starts and stops, its hash, and
+  # the drivers that check chooses from for it.
   machine @11 :UInt32 $Component.held("machine");
   devicesHash @12 :Data $Component.imageHash("devices");
-  virtioBlockHash @13 :Data $Component.imageHash("virtio-block");
+  drivers @13 :List(Component.Manifest) $Component.drivers;
   # Which of the checks to run.
   part @14 :Part;
-  # The hashes of the driver of random devices, and of `random`.
-  virtioRandomHash @15 :Data $Component.imageHash("virtio-random");
-  randomHash @16 :Data $Component.imageHash("random");
-  # And of the driver of Ethernet devices.
-  virtioEthernetHash @17 :Data $Component.imageHash("virtio-ethernet");
+  # The hash of `random`.
+  randomHash @15 :Data $Component.imageHash("random");
   # And of the program that speaks TCP/IP.
-  networkHash @18 :Data $Component.imageHash("network");
-  # And of the driver of the D1's watchdog.
-  watchdogHash @19 :Data $Component.imageHash("watchdog");
-  # And of the driver of the Ethernet device in SigmaStar's SSD202D.
-  sigmastarEthernetHash @20 :Data $Component.imageHash("sigmastar-ethernet");
-  # And of its random number generator.
-  sigmastarRandomHash @21 :Data $Component.imageHash("sigmastar-random");
+  networkHash @16 :Data $Component.imageHash("network");
 }
 
 enum Part {

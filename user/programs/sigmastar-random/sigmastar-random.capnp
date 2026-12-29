@@ -10,6 +10,7 @@ using Native = import "/system/native.capnp";
 
 # Its bootstrap message. A capability is the index of one of its imports.
 struct SigmastarRandomBootstrap $Component.program("sigmastar-random")
+    $Component.drives(["compatible:mstar,msc313-rng"])
     $Component.exports([(name = "device", interface = "system/random.capnp:Random")])
     $Component.defaultLimits((memory = (reservation = 2097152, limit = 2097152),
                               priority = Component.driverPriority))

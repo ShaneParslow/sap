@@ -8,9 +8,13 @@
 using Component = import "/system/component.capnp";
 using Native = import "/system/native.capnp";
 
-# Its bootstrap message. A capability is the index of one of its imports.
+# Its bootstrap message. A capability is the index of one of its imports. Of the D1's
+# watchdogs it drives the one that resets all of it: there are two more, for one of its
+# processors each.
 struct WatchdogBootstrap $Component.program("watchdog")
+    $Component.drives(["compatible:allwinner,sun20i-d1-wdt-reset", "compatible:mstar,msc313e-wdt"])
     $Component.exports([(name = "device", interface = "system/watchdog.capnp:Watchdog")])
+    $Component.takesChannels
     $Component.defaultLimits((memory = (reservation = 2097152, limit = 2097152),
                               priority = Component.driverPriority))
     $Native.parameters(()) {
