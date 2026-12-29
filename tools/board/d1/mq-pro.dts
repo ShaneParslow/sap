@@ -28,3 +28,9 @@
 		sap,restart-instead-of-off;
 	};
 };
+
+// Linux leaves this watchdog to the firmware, which restarts the machine with it. That works
+// all the same while sap has it, and there is no other that restarts all of the machine.
+&wdt {
+	status = "okay";
+};

@@ -25,11 +25,18 @@ interface MemoryAccount {
   # to this account until released. `id` names it for `release`; `paddr`
   # is where it is, for DMA. Everything made from the chunk is destroyed
   # with it.
+  # All of it is at physical addresses from `from` on and before `to`, for a
+  # device that can't use others: anywhere, unless they are given.
+  # TODO: a reservation is of bytes, wherever they are, so it doesn't
+  # promise memory in a range; and who gives none may get what others need.
+  # Once there is a machine whose devices don't reach all of its RAM.
   # Capabilities out: `untyped`.
   # Status: `badRequest` (size out of range), `overLimit` (this account or
   # one above it would exceed its limit), `outOfMemory` (no free chunk that
-  # large outside others' reservations), `full` (the manager's tables).
-  allocate @0 (sizeBits :UInt8) -> (id :UInt64, paddr :UInt64, untyped :Capability);
+  # large in the range and outside others' reservations), `full` (the
+  # manager's tables).
+  allocate @0 (sizeBits :UInt8, from :UInt64, to :UInt64 = 0xffffffffffffffff) ->
+      (id :UInt64, paddr :UInt64, untyped :Capability);
 
   # Give back chunk `id`: it and everything made from it are destroyed.
   # Status: `noSuchChunk` unless this account holds it.

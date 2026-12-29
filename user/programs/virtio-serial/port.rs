@@ -114,7 +114,7 @@ struct Shared(Memory);
 impl Shared {
     /// A new one for `device`.
     fn new(device: &Device) -> Result<Self, StartError> {
-        Ok(Shared(device.allocate(PAGE)?))
+        Ok(Shared(device.allocate(PAGE, sap_virtio::ADDRESS_BITS)?))
     }
 
     /// A new queue in it.

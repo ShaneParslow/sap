@@ -60,7 +60,8 @@ fn serve_account(
             let params = reader
                 .get_root::<allocate_params::Reader>()
                 .map_err(malformed)?;
-            let (block, id) = accounts.allocate(index, params.get_size_bits())?;
+            let within = params.get_from()..params.get_to();
+            let (block, id) = accounts.allocate(index, params.get_size_bits(), within)?;
             let copy = accounts.give([accounts.pool.slot(block)]);
             let copy = copy.inspect_err(|_| {
                 let _ = accounts.release(index, id);

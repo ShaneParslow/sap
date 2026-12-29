@@ -315,6 +315,7 @@ dependencies = [
  "capnp 0.27.2",
  "fdt",
  "sap-bindings",
+ "sap-devicetree",
  "sap-interfaces",
  "sap-process",
  "sap-ring",
@@ -745,6 +746,13 @@ dependencies = [
  "sap-process",
  "sap-rpc",
  "sap-rt",
+]
+
+[[package]]
+name = "sap-devicetree"
+version = "0.1.0"
+dependencies = [
+ "fdt",
 ]
 
 [[package]]

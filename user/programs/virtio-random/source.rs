@@ -71,7 +71,7 @@ impl Source {
         // memory. This program has none yet.
         unsafe { device.release_memory()? };
 
-        let page = device.allocate(PAGE)?;
+        let page = device.allocate(PAGE, sap_virtio::ADDRESS_BITS)?;
         // SAFETY: the page is mapped for good; this and the device alone use it, and the
         // rest of it is the buffer.
         let queue = unsafe { Queue::new(page.mapped, page.address) };

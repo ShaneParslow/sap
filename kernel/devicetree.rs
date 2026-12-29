@@ -2,6 +2,23 @@
 //!
 //! The kernel reads only what it needs to run; finding devices belongs to
 //! userspace, which gets the blob itself (`sap_abi::root_task::BootInfo`).
+//!
+//! # What isn't obeyed
+//!
+//! Here, and in `crate::arch`, where the architectures find the devices that are the kernel's.
+//! Userspace goes by the rules in `user/lib/devicetree`, which has a list like this. None of it
+//! matters on the machines there are so far.
+//!
+//! - TODO: `ranges`: the kernel takes the addresses of its own devices as they are written, so
+//!   it is wrong about one on a bus that translates them.
+//! - TODO: `status`, but for CPUs: the first node that is compatible is used, also if it is
+//!   turned off.
+//! - TODO: more than one `memory` node. RAM of the others isn't used, and nobody is told.
+//! - TODO: `no-map` in `/reserved-memory`: nothing uses that memory, but it is in the kernel's
+//!   direct map, so a CPU may read it ahead.
+//! - TODO: `/chosen/stdout-path`: on Arm, the console is the first serial port of a known kind.
+//! - TODO: how an interrupt signals: all of them count as signalled by level (Arm's GIC), also
+//!   those that a device tree has as raised for a moment.
 
 use fdt::Fdt;
 use fdt::standard_nodes::Cpu;

@@ -17,6 +17,8 @@ use sap_rt::{interrupt, println, sys, timer};
 use crate::registers::{Link, MOST_SENT, Registers, configuration, control, event, offset};
 
 const PAGE: usize = 4096;
+/// How long the addresses are that the device takes.
+const ADDRESS_BITS: u8 = 32;
 /// The length of a buffer, for a frame and the checksum behind it.
 const BUFFER: usize = PAGE / 2;
 const _: () = assert!(LONGEST + CHECKSUM <= BUFFER);
@@ -175,7 +177,7 @@ impl SigmastarCard {
 
         let received = buffers(device, RECEIVED_PAGES * PAGE)?;
         let sent = buffers(device, SENT_PAGES * PAGE)?;
-        let ring_memory = device.allocate(PAGE)?;
+        let ring_memory = device.allocate(PAGE, ADDRESS_BITS)?;
         let ring = Ring {
             words: mapped(ring_memory.mapped),
         };
@@ -361,9 +363,8 @@ impl Card for SigmastarCard {
 }
 
 /// The buffers in `size` bytes of new memory for `device`.
-/// The device has addresses of 32 bits.
 fn buffers(device: &Device, size: usize) -> Result<Vec<Buffer>, StartError> {
-    let memory = device.allocate(size)?;
+    let memory = device.allocate(size, ADDRESS_BITS)?;
     let buffer = |at| Buffer {
         mapped: memory.mapped + at,
         address: memory.address as u32 + at as u32,

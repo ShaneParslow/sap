@@ -6,7 +6,7 @@ use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use fdt::node::FdtNode;
+use sap_devicetree::Node;
 use sap_rt::println;
 use sap_virtio::Registers as VirtioRegisters;
 
@@ -35,13 +35,9 @@ pub fn devices(machine: &mut Machine, drivers: &Drivers) -> Vec<Found> {
 
 /// A place where there may be a device.
 struct Place {
-    node: FdtNode<'static, 'static>,
+    node: Node<'static>,
     /// Of its registers.
     address: usize,
-    /// Its interrupt line.
-    line: usize,
-    /// As in `Found`.
-    is_coherent: bool,
 }
 
 /// Each place in the device tree of `machine`.
@@ -50,13 +46,18 @@ fn places(machine: &Machine) -> Vec<Place> {
         println!("no device tree, so no devices");
         return Vec::new();
     };
-    let places = tree::nodes(tree, COMPATIBLE).filter_map(|node| {
-        Some(Place {
-            node,
-            address: tree::address(&node)?,
-            line: tree::interrupt_line(tree, &node)?,
-            is_coherent: tree::is_coherent(tree, &node),
-        })
+    let nodes = sap_devicetree::nodes(tree).into_iter();
+    let is_place = |node: &Node| node.compatible().any(|name| name == COMPATIBLE);
+    let nodes = nodes.filter(|node| is_place(node) && node.is_available());
+    let places = nodes.filter_map(|node| match tree::addresses(&node) {
+        Ok(addresses) => {
+            let address = *addresses.first()?;
+            Some(Place { node, address })
+        }
+        Err(error) => {
+            println!("the place {}: {error:?}", node.node().name);
+            None
+        }
     });
     places.collect()
 }
@@ -85,19 +86,12 @@ fn devices_in_page(
         return Ok(Vec::new());
     }
     let page = Rc::new(page);
-    let found = devices.into_iter().map(|(driver, place)| Found {
-        driver,
-        node: place.node,
-        registers: vec![Registers {
+    let found = devices.into_iter().map(|(driver, place)| {
+        let registers = vec![Registers {
             address: place.address,
             page: page.clone(),
-        }],
-        line: Some(place.line),
-        // They have the same addresses as the CPU.
-        dma_offset: 0,
-        is_coherent: place.is_coherent,
-        handler: None,
-        memory: None,
+        }];
+        Found::new(place.node.clone(), registers, driver).map_err(Error::Described)
     });
-    Ok(found.collect())
+    found.collect()
 }

@@ -12,6 +12,7 @@ bench = false
 [dependencies]
 capnp = { version = "0.27.2", default-features = false }
 fdt = "=0.1.5"
+sap-devicetree = { path = "../../lib/devicetree" }
 sap-interfaces = { path = "../../lib/interfaces" }
 sap-process = { path = "../../lib/process" }
 sap-ring = { path = "../../lib/ring" }

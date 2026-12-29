@@ -3,6 +3,7 @@
 //! and ending an account.
 
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use crate::{Env, slot};
 use sap_rt::abi::{error, identify, object};
@@ -135,6 +136,8 @@ pub fn check_accounts(info: &Env) {
         Err(refused(Status::NoSuchChunk)),
         "a parent can't release a child's chunk"
     );
+    let [free, held] = [a, b].map(|chunk| chunk.paddr..chunk.paddr + MIB);
+    check_places(child, free, held, base + 5);
 
     // A limit below usage refuses allocation until enough is released.
     assert_eq!(account::set_limit(control, 512 * KIB), Ok(()));
@@ -203,6 +206,28 @@ pub fn check_accounts(info: &Env) {
     check_controllers_children(info);
     check_deep_accounts(info);
     check_records(info);
+}
+
+/// Chunks at the addresses that `account` wants them at: `free`, of which something is free,
+/// and `held`, of which nothing is. The slot `to` is empty.
+fn check_places(account: usize, free: Range<u64>, held: Range<u64>, to: usize) {
+    let allocate = |within| account::allocate_within(account, 13, within, slot(to));
+
+    // Not from the start of a page: the next place for a chunk is meant.
+    let within = free.start + 1..free.end;
+    for _ in 0..2 {
+        let chunk = allocate(within.clone()).expect("a chunk in a range");
+        let is_in = within.contains(&chunk.paddr) && chunk.paddr + (2 << 12) <= within.end;
+        assert!(is_in, "{:#x} isn't in {within:#x?}", chunk.paddr);
+        assert_eq!(account::release(account, chunk.id), Ok(()));
+    }
+
+    let none = Err(refused(Status::OutOfMemory));
+    let too_short = free.start..free.start + (1 << 12);
+    for within in [held, too_short, free.end..free.start] {
+        let chunk = allocate(within.clone()).map(drop);
+        assert_eq!(chunk, none, "a chunk in {within:#x?}");
+    }
 }
 
 /// Children made through an account's control: they outlive the account being

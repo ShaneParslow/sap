@@ -18,7 +18,7 @@ use sap_process::process_slot;
 use sap_rt::untyped;
 
 use crate::accounts::{Accounts, OWN};
-use crate::pool::Block;
+use crate::pool::{ANYWHERE, Block};
 use crate::table::{CNODE_BITS, ENTRIES, Objects, PAGE_BITS, Table};
 
 /// How many pairs of blocks there is always room for, if there is memory: more
@@ -99,8 +99,8 @@ impl Accounts {
 
     /// The chunks for the two objects of a shelf, the CNode's first.
     fn own_chunks(&mut self) -> Result<[(Block, u64); 2], Status> {
-        let cnode = self.allocate(OWN, CNODE_BITS)?;
-        match self.allocate(OWN, PAGE_BITS) {
+        let cnode = self.allocate(OWN, CNODE_BITS, ANYWHERE)?;
+        match self.allocate(OWN, PAGE_BITS, ANYWHERE) {
             Ok(page) => Ok([cnode, page]),
             Err(status) => {
                 self.release(OWN, cnode.1)?;

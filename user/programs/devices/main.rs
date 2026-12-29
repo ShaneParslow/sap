@@ -60,6 +60,7 @@ use sap_rt::{account, print, println, startup, untyped};
 use crate::device::Devices;
 use crate::driver::Drivers;
 use crate::machine::Machine;
+use crate::tree::Found;
 
 #[unsafe(no_mangle)]
 fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
@@ -151,8 +152,9 @@ impl Service {
             let capability = devices.capability(endpoint, number);
             let capability = capability.expect("devices: a capability for a driver");
             // Among the devices that have the same driver.
-            let earlier = devices.found()[..number].iter();
-            let instance = earlier.filter(|other| other.driver == device.driver).count();
+            let earlier = &devices.found()[..number];
+            let has_same = |other: &&Found| other.driver == device.driver;
+            let instance = earlier.iter().filter(has_same).count();
             match driver.start(supervisor, capability, instance) {
                 Ok(device) => served.push(device),
                 Err(error) => {

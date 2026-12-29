@@ -21,6 +21,7 @@
 //! TODO: limit how deep accounts nest: allocating visits every account above.
 
 use alloc::vec::Vec;
+use core::ops::Range;
 
 use sap_interfaces::memory_capnp::{ACCOUNT_COST, Status};
 use sap_rt::abi::rights;
@@ -214,8 +215,9 @@ impl Accounts {
         }
     }
 
-    /// A chunk of 2^`bits` bytes for account `index`: its block and its id.
-    pub fn allocate(&mut self, index: usize, bits: u8) -> Result<(Block, u64)> {
+    /// A chunk of 2^`bits` bytes for account `index`, all at physical addresses in `within`:
+    /// its block and its id.
+    pub fn allocate(&mut self, index: usize, bits: u8, within: Range<u64>) -> Result<(Block, u64)> {
         if !(MIN_BITS..=MAX_BITS).contains(&bits) {
             return Err(Status::BadRequest);
         }
@@ -234,7 +236,7 @@ impl Accounts {
             return Err(Status::OutOfMemory);
         }
 
-        let block = self.pool.take(bits)?;
+        let block = self.pool.take(bits, &within)?;
         let id = self.next_id;
         self.next_id += 1;
         let first = self.accounts[index].first_chunk.replace(block);

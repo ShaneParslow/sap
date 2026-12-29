@@ -24,3 +24,6 @@ mod registers;
 pub use interrupts::Interrupts;
 pub use queue::{Buffer, Offers, Queue};
 pub use registers::{Error, Registers, device, feature};
+
+/// How long the addresses are that a device takes, of queues and of buffers.
+pub const ADDRESS_BITS: u8 = 64;

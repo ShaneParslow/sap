@@ -182,12 +182,15 @@ impl Device {
 
     /// `size` bytes of memory for the device, in one piece and all zero. It starts with a
     /// page. It is mapped past the CPU's caches if the device, on this machine, doesn't look
-    /// into them.
-    pub fn allocate(&self, size: usize) -> Result<Memory, Error> {
+    /// into them. The device can use it by an address of `address_bits` bits.
+    pub fn allocate(&self, size: usize, address_bits: u8) -> Result<Memory, Error> {
         let arrivals = Arrivals::new()?;
         let mut words = [0; MAX_MESSAGE_LENGTH];
         let mut client = self.client(&arrivals);
-        let reply = client.allocate(&mut words, |mut params, _| params.set_size(size as u64))?;
+        let reply = client.allocate(&mut words, |mut params, _| {
+            params.set_size(size as u64);
+            params.set_address_bits(address_bits);
+        })?;
         let results = reply.get()?;
 
         let capabilities = reply.capabilities();

@@ -11,6 +11,8 @@
 //! TODO: finding a free block looks at every block. Keep the free ones in a list
 //! per size once machines have so many that it shows (more than ~10,000).
 
+use core::ops::Range;
+
 use sap_interfaces::memory_capnp::Status;
 use sap_rt::abi::object;
 use sap_rt::cnode::SlotRef;
@@ -19,6 +21,9 @@ use sap_rt::untyped;
 
 use crate::hand::Hand;
 use crate::table::{Key, Table};
+
+/// For a chunk whose place doesn't matter: all addresses.
+pub const ANYWHERE: Range<u64> = 0..u64::MAX;
 
 /// A block of RAM, by the pair it is in and which half of it it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,13 +138,19 @@ impl Pool {
         self.pairs.slot(block.pair(), block.half())
     }
 
-    /// Take a free block of exactly `bits` out of the pool, splitting a larger one
-    /// if need be. The caller says what it is then.
-    pub fn take(&mut self, bits: u8) -> Result<Block, Status> {
-        let mut block = self.smallest_free(bits).ok_or(Status::OutOfMemory)?;
+    /// Take a free block of exactly `bits`, all of it at addresses in `within`, out of the
+    /// pool, splitting a larger one if need be. The caller says what it is then.
+    pub fn take(&mut self, bits: u8, within: &Range<u64>) -> Result<Block, Status> {
+        let mut block = self
+            .smallest_free(bits, within)
+            .ok_or(Status::OutOfMemory)?;
         while self.pairs[block.pair()].bits > bits {
             match self.split(block) {
-                Ok(half) => block = half,
+                Ok(halves) => {
+                    let mut halves = halves.into_iter();
+                    let half = halves.find(|&half| self.has_part(half, bits, within));
+                    block = half.expect("memory: a part is in one of the halves");
+                }
                 Err(status) => {
                     self.merge(block);
                     return Err(status);
@@ -150,18 +161,33 @@ impl Pool {
         Ok(block)
     }
 
-    /// The smallest free block of at least `bits`.
-    fn smallest_free(&self, bits: u8) -> Option<Block> {
-        let fits = self.pairs.iter().filter(|(_, pair)| pair.bits >= bits);
-        let free = fits.filter_map(|(index, pair)| {
+    /// The smallest free block that has a part of `bits` in `within`.
+    fn smallest_free(&self, bits: u8, within: &Range<u64>) -> Option<Block> {
+        let large = self.pairs.iter().filter(|(_, pair)| pair.bits >= bits);
+        let fits = large.filter_map(|(index, pair)| {
+            // One at most is free, or they would be merged.
             let half = pair.halves.iter().position(|&half| half == State::Free)?;
-            Some((pair.bits, Block::new(index, half)))
+            let block = Block::new(index, half);
+            let has_part = self.has_part(block, bits, within);
+            has_part.then_some((pair.bits, block))
         });
-        free.min_by_key(|&(bits, _)| bits).map(|(_, block)| block)
+        fits.min_by_key(|&(bits, _)| bits).map(|(_, block)| block)
     }
 
-    /// Retype `whole`, a free block, into two free halves; the first.
-    fn split(&mut self, whole: Block) -> Result<Block, Status> {
+    /// Whether one of the parts of 2^`bits` bytes that `block` can be split into, or all of
+    /// it, is at addresses in `within`.
+    fn has_part(&self, block: Block, bits: u8, within: &Range<u64>) -> bool {
+        let start = self.paddr(block);
+        let end = (start + self.size(block)).min(within.end);
+        let size = 1u64 << bits;
+        // As large blocks are at multiples of their size, so are their parts.
+        let first = start.max(within.start).checked_next_multiple_of(size);
+        let first_end = first.and_then(|first| first.checked_add(size));
+        first_end.is_some_and(|first_end| first_end <= end)
+    }
+
+    /// Retype `whole`, a free block, into two free halves.
+    fn split(&mut self, whole: Block) -> Result<[Block; 2], Status> {
         let bits = self.pairs[whole.pair()].bits - 1;
         let pair = Pair {
             halves: [State::Free; 2],
@@ -180,7 +206,7 @@ impl Pool {
             return Err(Status::Full);
         }
         self.set_state(whole, State::Split(Key::new(pair)));
-        Ok(Block::new(pair, 0))
+        Ok([0, 1].map(|half| Block::new(pair, half)))
     }
 
     /// Put `block`, which was taken out, back: revoke its original, destroying

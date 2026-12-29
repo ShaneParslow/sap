@@ -14,11 +14,13 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use fdt::Fdt;
+use sap_devicetree::Reach;
 use sap_interfaces::machine_capnp::{
     ACCOUNT_OWNERS, DEVICE_ACCOUNTS, DEVICE_MEMORY, DEVICE_TREE, DMA_ACCOUNT, INTERRUPT_CONTROL,
     SLOT_BITS,
 };
 use sap_rt::abi::{object, rights};
+use sap_rt::account::Status;
 use sap_rt::address::mapped;
 use sap_rt::addresses::Addresses;
 use sap_rt::cnode::SlotRef;
@@ -48,6 +50,10 @@ pub enum Error {
     Missing,
     /// This program has no slots left.
     Slots,
+    /// There is no memory that the device can use.
+    OutOfReach,
+    /// The device tree says something about the device that can't be.
+    Described(sap_devicetree::Error),
     Account(account::Error),
     Kernel(sys::Error),
 }
@@ -290,15 +296,36 @@ impl DeviceMemory {
         Ok(account::revoke(self.control)?)
     }
 
-    /// `count` pages of it more, one after the other and zeroed: frames, in the slots from
-    /// `first` on, and the physical address of the first.
-    pub fn allocate(&self, count: usize, first: usize) -> Result<u64, Error> {
+    /// `count` pages of it more, one after the other and zeroed, somewhere in `reach`, the
+    /// first part of it that has room: frames, in the slots from `first` on, and the address
+    /// of the first for the device.
+    pub fn allocate(
+        &self,
+        count: usize,
+        reach: impl Iterator<Item = Reach>,
+        first: usize,
+    ) -> Result<u64, Error> {
         let memory = OwnedSlot::empty().ok_or(Error::Slots)?;
         let bits = PAGE_BITS as u32 + count.next_power_of_two().trailing_zeros();
-        let chunk = account::allocate(self.account, bits as u8, slot(memory.number()))?;
+
+        let mut allocated = Err(Error::OutOfReach);
+        for part in reach {
+            let within = part.memory..part.memory.saturating_add(part.length);
+            let to = slot(memory.number());
+            let chunk = account::allocate_within(self.account, bits as u8, within, to);
+            let has_none = matches!(chunk, Err(account::Error::Refused(Status::OutOfMemory)));
+            allocated = chunk
+                .map(|chunk| chunk.paddr - part.memory + part.device)
+                .map_err(Error::from);
+            if !has_none {
+                break;
+            }
+        }
+        let address = allocated?;
+
         // The capability to the chunk isn't needed after this: the memory manager has its
         // own, to take it back by.
         untyped::retype(memory.number(), object::FRAME_4K, 0, slot(first), count)?;
-        Ok(chunk.paddr)
+        Ok(address)
     }
 }

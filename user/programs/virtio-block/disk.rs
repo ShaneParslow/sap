@@ -114,8 +114,8 @@ impl Disk {
         // memory. This program has none yet.
         unsafe { device.release_memory()? };
 
-        let control = device.allocate(PAGE)?;
-        let buffer = device.allocate(PAGE)?;
+        let control = device.allocate(PAGE, sap_virtio::ADDRESS_BITS)?;
+        let buffer = device.allocate(PAGE, sap_virtio::ADDRESS_BITS)?;
         // SAFETY: the page is mapped for good; this and the device alone use it,
         // and the rest of it is for the header and the status.
         let queue = unsafe { Queue::new(control.mapped, control.address) };

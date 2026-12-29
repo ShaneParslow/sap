@@ -3,6 +3,8 @@
 //! describes. Messages are built on the stack: nothing here allocates, since the
 //! heap grows through an account.
 
+use core::ops::Range;
+
 use capnp::message::{Builder, SingleSegmentAllocator};
 use sap_interfaces::memory_capnp::account_control::set_limit_params;
 use sap_interfaces::memory_capnp::memory_account::{
@@ -109,7 +111,21 @@ const NONE: (SlotRef, usize) = (slot(0), 0);
 
 /// A chunk of 2^`size_bits` bytes from `account`, into `slot`.
 pub fn allocate(account: usize, size_bits: u8, slot: SlotRef) -> Result<Chunk, Error> {
-    let (params, n) = message::<allocate_params::Owned>(|mut p| p.set_size_bits(size_bits));
+    allocate_within(account, size_bits, 0..u64::MAX, slot)
+}
+
+/// `allocate`, with all of the chunk at physical addresses in `within`.
+pub fn allocate_within(
+    account: usize,
+    size_bits: u8,
+    within: Range<u64>,
+    slot: SlotRef,
+) -> Result<Chunk, Error> {
+    let (params, n) = message::<allocate_params::Owned>(|mut p| {
+        p.set_size_bits(size_bits);
+        p.set_from(within.start);
+        p.set_to(within.end);
+    });
     let (out, len) = call(
         account,
         methods::memory_account::ALLOCATE,

@@ -106,7 +106,7 @@ impl VirtioCard {
         let high = registers.configuration(4).to_le_bytes();
         let address = [low[0], low[1], low[2], low[3], high[0], high[1]];
 
-        let queues = device.allocate(PAGE)?;
+        let queues = device.allocate(PAGE, sap_virtio::ADDRESS_BITS)?;
         let queue = |at| {
             // SAFETY: the page is mapped for good, and this and the device alone use it, each
             // queue another part of it.
@@ -118,10 +118,11 @@ impl VirtioCard {
         registers.start_queue(SEND, send.queue())?;
 
         let received = buffers(
-            device.allocate(RECEIVED_PAGES * PAGE)?,
+            device.allocate(RECEIVED_PAGES * PAGE, sap_virtio::ADDRESS_BITS)?,
             RECEIVED_PAGES * PAGE,
         );
-        let sent = buffers(device.allocate(SENT_PAGES * PAGE)?, SENT_PAGES * PAGE);
+        let sent = device.allocate(SENT_PAGES * PAGE, sap_virtio::ADDRESS_BITS)?;
+        let sent = buffers(sent, SENT_PAGES * PAGE);
         let interrupt = device.interrupt()?;
         let mut card = VirtioCard {
             registers,

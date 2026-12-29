@@ -3,6 +3,7 @@
 
 use alloc::vec::Vec;
 
+use sap_devicetree::Reach;
 use sap_interfaces::device_capnp::device as methods;
 use sap_interfaces::rpc::device;
 use sap_rpc::{Exception, Give, Gives, Kind, MAX_CAPABILITIES, Request};
@@ -140,10 +141,12 @@ impl device::Server for Device<'_> {
             return Err(Exception::failed("no memory, or too much at once"));
         }
         let count = count as usize;
-        let address = self.with_memory(|memory, pages| memory.allocate(count, pages))?;
+        let bits = params.get_address_bits();
+        let reach: Vec<Reach> = self.found.reach.clone();
+        let reach = reach.into_iter().filter_map(|part| part.within(bits));
+        let address = self.with_memory(|memory, pages| memory.allocate(count, reach, pages))?;
 
-        let offset = self.found.dma_offset as u64;
-        results.set_address(address.wrapping_add(offset));
+        results.set_address(address);
         results.set_coherent(self.found.is_coherent);
         let mut frames = results.init_frames(count as u32);
         for index in 0..count {
@@ -162,12 +165,12 @@ impl device::Server for Device<'_> {
     ) -> Result<(), Exception> {
         let name = params.get_name()?.to_str();
         let name = name.map_err(|_| Exception::failed("a name that isn't text"))?;
-        if let Some(property) = self.found.node.property(name) {
-            if property.value.len() > MAX_PROPERTY {
+        if let Some(value) = self.found.node.property(name) {
+            if value.len() > MAX_PROPERTY {
                 return Err(Exception::failed("too long for an answer"));
             }
             results.set_found(true);
-            results.set_value(property.value);
+            results.set_value(value);
         }
         Ok(())
     }

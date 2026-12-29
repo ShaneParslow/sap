@@ -1,36 +1,50 @@
 //! Finding devices in the machine's device tree (`Machine::device_tree`), by the names of
 //! what they are compatible with. For a device of the board's own that is all there is to
-//! know: its registers don't say what they are.
+//! know: its registers don't say what they are. What the properties of a node mean is in
+//! `sap_devicetree`; which line of the machine's interrupt controller they come to, here.
 
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 
-use fdt::Fdt;
-use fdt::node::FdtNode;
+use sap_devicetree::{Interrupt, Node, Reach, cells};
 use sap_rt::println;
 
 use crate::driver::{self, Drivers};
 use crate::machine::{DeviceMemory, Error, Machine, PAGE, Page};
 
-/// SigmaStar's interrupt controllers, which are between devices and the GIC.
+/// RISC-V's interrupt controller, by its names. A number says which line it is.
+const PLIC: [&str; 3] = ["riscv,plic0", "sifive,plic-1.0.0", "thead,c900-plic"];
+/// Arm's: whether a line is each CPU's own or all of them share it, which of those it is, and
+/// how it signals.
+/// TODO: how it signals (level or edge), which the kernel takes to be by level.
+const GIC: [&str; 4] = [
+    "arm,cortex-a15-gic",
+    "arm,cortex-a7-gic",
+    "arm,gic-400",
+    "arm,cortex-a9-gic",
+];
+/// SigmaStar's, which are between devices and the GIC, with the same three numbers.
 const SIGMASTAR: &str = "mstar,mst-intc";
-/// The first of the GIC's lines that all CPUs share; those before are each CPU's own.
-const FIRST_SHARED: usize = 32;
+
+/// What the GIC's first number is for lines that all CPUs share, and the first of those: the
+/// ones before are each CPU's own.
+const SHARED: u32 = 0;
+const FIRST_SHARED: u32 = 32;
 
 /// A device found.
 pub struct Found {
     /// The number of its driver (`Drivers::get`).
     pub driver: usize,
     /// What the device tree says about it.
-    pub node: FdtNode<'static, 'static>,
+    pub node: Node<'static>,
     /// Its registers, in as many places as the device tree says: at least one.
     pub registers: Vec<Registers>,
     /// Its interrupt line, if it has one.
+    /// TODO: several.
     pub line: Option<usize>,
-    /// What to add to a physical address, wrapping around, for the address by which the
-    /// device reads and writes that memory.
-    pub dma_offset: usize,
-    /// Whether it and the CPUs' caches agree on what is in memory (`is_coherent`).
+    /// The memory that it can read and write by itself, and by which addresses.
+    pub reach: Vec<Reach>,
+    /// Whether it and the CPUs' caches agree on what is in memory.
     pub is_coherent: bool,
     /// The handler of its interrupt line, and the memory it has, once its driver has asked
     /// for them.
@@ -59,98 +73,67 @@ impl Registers {
 }
 
 impl Found {
+    /// The device of `node`, which has `registers`, for the driver with number `driver`; or
+    /// why it can't be driven.
+    pub fn new(
+        node: Node<'static>,
+        registers: Vec<Registers>,
+        driver: usize,
+    ) -> Result<Self, sap_devicetree::Error> {
+        // What it means if nothing says so is up to the architecture: they agree on RISC-V,
+        // and not on Arm.
+        let is_coherent = node.is_coherent().unwrap_or(cfg!(target_arch = "riscv64"));
+        Ok(Found {
+            driver,
+            registers,
+            line: node.interrupts().first().and_then(line),
+            reach: node.reach()?,
+            is_coherent,
+            node,
+            handler: None,
+            memory: None,
+        })
+    }
+
     /// The physical address of its first registers, which tells it from others.
     pub fn address(&self) -> usize {
         self.registers[0].address
     }
 }
 
-/// The nodes of the device tree `tree` that are compatible with `name`.
-pub fn nodes<'t>(tree: &'t Fdt<'t>, name: &'t str) -> impl Iterator<Item = FdtNode<'t, 't>> {
-    tree.all_nodes().filter(move |node| is_a(node, name))
-}
-
-/// Whether `node` is compatible with `name`.
-fn is_a(node: &FdtNode, name: &str) -> bool {
-    let names = node.compatible();
-    names.is_some_and(|names| names.all().any(|other| other == name))
-}
-
-/// The physical address of the first registers of `node`.
-pub fn address(node: &FdtNode) -> Option<usize> {
-    Some(node.reg()?.next()?.starting_address.addr())
-}
-
-/// The interrupt line of `node`, as the machine's interrupt controller numbers them, if it has
-/// one. The device tree has the number at the controller that the device is connected to.
-pub fn interrupt_line(tree: &Fdt, node: &FdtNode) -> Option<usize> {
-    let line = node.property("interrupts")?.value;
-    let first = words(line).next()?;
-    let (second, third) = (words(line).nth(1), words(line).nth(2));
-
-    // What is left out is as in the node around it; here, that is always the root.
-    let root = tree.find_node("/")?;
-    let controller = node.interrupt_parent().or_else(|| root.interrupt_parent());
-    let is_sigmastar = controller.is_some_and(|controller| is_a(&controller, SIGMASTAR));
-    match (first, second, third) {
-        // RISC-V's PLIC: the line.
-        (line, None, None) => Some(line),
-        // SigmaStar's own: the number among those of this controller, which arrive at the
-        // GIC as a range of its shared lines.
-        (0, Some(number), Some(_)) if is_sigmastar => {
-            let range = controller?.property("mstar,irqs-map-range")?.value;
-            let (first, last) = (words(range).next()?, words(range).nth(1)?);
-            let line = first.checked_add(number)?;
-            (line <= last).then_some(FIRST_SHARED + line)
-        }
-        // Arm's GIC: shared by all CPUs, the number among those, and how the line signals.
-        (0, Some(number), Some(_)) => Some(FIRST_SHARED + number),
-        _ => None,
-    }
-}
-
-/// The node that `node` is in: the bus that the device is on. None for the root.
-fn bus_of<'t>(tree: &'t Fdt<'t>, node: &FdtNode) -> Option<FdtNode<'t, 't>> {
-    let is_bus = |bus: &FdtNode| bus.children().any(|child| child.name == node.name);
-    tree.all_nodes().find(is_bus)
-}
-
-/// Whether the device of `node` and the CPUs' caches agree on what is in memory: it sees what
-/// a CPU wrote that is still in a cache, and a CPU what the device wrote. Its node says so, or
-/// else the nearest around it that does.
-pub fn is_coherent<'t>(tree: &'t Fdt<'t>, node: &FdtNode<'t, 't>) -> bool {
-    let mut nodes = core::iter::successors(Some(*node), |node| bus_of(tree, node));
-    let said = nodes.find_map(|node| {
-        if node.property("dma-coherent").is_some() {
-            return Some(true);
-        }
-        node.property("dma-noncoherent").map(|_| false)
-    });
-    // What it means if none does is up to the architecture: they agree on RISC-V, and not
-    // on Arm.
-    said.unwrap_or(cfg!(target_arch = "riscv64"))
-}
-
-/// What to add to a physical address, wrapping around, for the address by which the device of
-/// `node` has that memory: the bus that it is on says so, if they differ.
-pub fn dma_offset(tree: &Fdt, node: &FdtNode) -> usize {
-    let bus = bus_of(tree, node);
-    let Some(ranges) = bus.and_then(|bus| bus.property("dma-ranges")) else {
-        return 0;
+/// The line of `interrupt`, as the kernel numbers those of the machine's interrupt controller.
+/// None if it goes to another one, whose driver would have to pass it on.
+fn line(interrupt: &Interrupt) -> Option<usize> {
+    let names = interrupt.controller.compatible()?;
+    let is_one_of = |known: &[&str]| names.all().any(|name| known.contains(&name));
+    let mut numbers = interrupt.numbers();
+    let line = if is_one_of(&PLIC) {
+        numbers.next()?
+    } else if is_one_of(&GIC) {
+        let (kind, number) = (numbers.next()?, numbers.next()?);
+        (kind == SHARED).then_some(FIRST_SHARED.checked_add(number)?)?
+    } else if is_one_of(&[SIGMASTAR]) {
+        // They arrive at the GIC as a range of its shared lines.
+        let (kind, number) = (numbers.next()?, numbers.next()?);
+        let range = interrupt.controller.property("mstar,irqs-map-range")?;
+        let mut range = cells(range.value);
+        let (first, last) = (range.next()?, range.next()?);
+        let shared = first.checked_add(number)?;
+        (kind == SHARED && shared <= last).then_some(FIRST_SHARED.checked_add(shared)?)?
+    } else {
+        return None;
     };
-
-    // TODO: several ranges, and addresses of 64 bits, as on a Raspberry Pi 4.
-    let is_one = ranges.value.len() == 3 * size_of::<u32>();
-    assert!(is_one, "devices: only one range of memory for devices");
-    let mut numbers = words(ranges.value);
-    let (device, memory) = (numbers.next(), numbers.next());
-    device.unwrap_or(0).wrapping_sub(memory.unwrap_or(0))
+    usize::try_from(line).ok()
 }
 
-/// The numbers in a property's `value`.
-fn words(value: &[u8]) -> impl Iterator<Item = usize> {
-    let words = value.chunks_exact(4);
-    words.map(|word| u32::from_be_bytes([word[0], word[1], word[2], word[3]]) as usize)
+/// Where the registers of `node` are.
+pub fn addresses(node: &Node) -> Result<Vec<usize>, Error> {
+    let registers = node.registers().map_err(Error::Described)?;
+    let addresses = registers.iter().map(|part| {
+        // One that this machine has no addresses for.
+        usize::try_from(part.address).map_err(|_| Error::Missing)
+    });
+    addresses.collect()
 }
 
 /// Every device of `machine` that one of `drivers` is for by a name in the device tree, in its
@@ -162,39 +145,42 @@ pub fn devices(machine: &mut Machine, drivers: &Drivers) -> Vec<Found> {
 
     let mut pages = Pages(Vec::new());
     let mut found = Vec::new();
-    for node in tree.all_nodes() {
+    for node in sap_devicetree::nodes(tree) {
         // The device tree has the most exact name first.
-        let names = node.compatible().into_iter().flat_map(|names| names.all());
-        let Some(driver) = drivers.for_device(names.map(driver::compatible)) else {
+        let names = node.compatible().map(driver::compatible);
+        let Some(driver) = drivers.for_device(names) else {
             continue;
         };
+        if !node.is_available() {
+            continue;
+        }
 
-        let addresses = node.reg().into_iter().flatten();
-        let addresses = addresses.map(|registers| registers.starting_address.addr());
-        let registers = addresses.map(|address| {
-            let page = pages.page(machine, address / PAGE * PAGE)?;
-            Ok(Registers { address, page })
-        });
-        let registers = match registers.collect::<Result<Vec<_>, Error>>() {
-            Ok(registers) if !registers.is_empty() => registers,
-            other => {
-                println!("the device {}: {:?}", node.name, other.err());
-                continue;
-            }
-        };
-
-        found.push(Found {
-            driver,
-            node,
-            registers,
-            line: interrupt_line(tree, &node),
-            dma_offset: dma_offset(tree, &node),
-            is_coherent: is_coherent(tree, &node),
-            handler: None,
-            memory: None,
-        });
+        let name = node.node().name;
+        match device(machine, &mut pages, node, driver) {
+            Ok(device) => found.push(device),
+            Err(error) => println!("the device {name}: {error:?}"),
+        }
     }
     found
+}
+
+/// The device of `node`, which the driver with number `driver` is for, with its registers from
+/// `machine`.
+fn device(
+    machine: &mut Machine,
+    pages: &mut Pages,
+    node: Node<'static>,
+    driver: usize,
+) -> Result<Found, Error> {
+    let registers = addresses(&node)?.into_iter().map(|address| {
+        let page = pages.page(machine, address / PAGE * PAGE)?;
+        Ok(Registers { address, page })
+    });
+    let registers = registers.collect::<Result<Vec<_>, Error>>()?;
+    if registers.is_empty() {
+        return Err(Error::Missing);
+    }
+    Found::new(node, registers, driver).map_err(Error::Described)
 }
 
 /// The pages taken from the machine, by their addresses: several devices may have their
