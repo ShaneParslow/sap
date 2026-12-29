@@ -37,6 +37,10 @@ annotation defaultLimits(struct) :Limits;
 # have settings after that, which are the request's or the device tree's (`devicetree.capnp`).
 # The device is what its first export serves.
 annotation drives(struct) :List(Text);
+# How much memory such a device may use by itself (DMA): what `Device.allocate` gives, in
+# chunks of 2^n pages. It has none unless its driver declares it. It isn't the driver's own,
+# which `defaultLimits` is for.
+annotation deviceMemory(struct) :AccountTerms;
 
 # On a `UInt32` field, an import: a capability to the export of another
 # component with this interface ("system/log.capnp:Log");
@@ -151,6 +155,8 @@ struct Manifest {
   driverLists @13 :List(UInt16);
   # `Data` fields to fill from the device tree, for a program that drives devices.
   properties @14 :List(PropertyField);
+  # For a program that drives devices, the memory that a device may use by itself.
+  deviceMemory @15 :AccountTerms;
 }
 
 struct HashField {

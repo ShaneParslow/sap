@@ -22,6 +22,7 @@ use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::endpoint::Give;
 use sap_rt::slots::{self, slot};
 
+use crate::machine::MemoryTerms;
 use crate::tree::Found;
 
 /// The name of virtio devices of the kind with number `kind` (`sap_virtio::device`).
@@ -39,8 +40,9 @@ pub struct Driver<'a> {
     pub name: &'a str,
     /// The id of the interface it serves the device with.
     pub interface: u64,
-    /// The names of the devices it drives.
+    /// The names of the devices it drives, and the memory for each.
     drives: Vec<&'a str>,
+    memory: MemoryTerms,
     manifest: manifest::Reader<'a>,
 }
 
@@ -51,12 +53,17 @@ impl<'a> Driver<'a> {
         for name in manifest.get_drives()? {
             drives.push(name?.to_str()?);
         }
+        let memory = manifest.get_device_memory()?;
         let export = manifest.get_exports()?.iter().next();
         let export = export.ok_or_else(|| capnp::Error::from_kind(ErrorKind::Failed))?;
         Ok(Driver {
             name: manifest.get_name()?.to_str()?,
             interface: export.get_interface(),
             drives,
+            memory: MemoryTerms {
+                reservation: memory.get_reservation(),
+                limit: memory.get_limit(),
+            },
             manifest,
         })
     }
@@ -69,6 +76,8 @@ pub struct Match {
     pub driver: usize,
     /// By which of the names that it drives.
     pub name: String,
+    /// How much memory the driver declares for the device.
+    pub memory: MemoryTerms,
 }
 
 /// All that this program can start, in the order in which they are asked.
@@ -87,7 +96,11 @@ impl<'a> Drivers<'a> {
         names.find_map(|name| {
             let drives = |driver: &Driver| driver.drives.contains(&name.as_str());
             let driver = self.0.iter().position(drives)?;
-            Some(Match { driver, name })
+            Some(Match {
+                driver,
+                name,
+                memory: self.0[driver].memory,
+            })
         })
     }
 

@@ -15,6 +15,8 @@ struct SigmastarEthernetBootstrap $Component.program("sigmastar-ethernet")
     $Component.drives(["compatible:mstar,msc313-emac"])
     $Component.exports([(name = "device", interface = "system/ethernet.capnp:EthernetDevice")])
     $Component.takesChannels
+    # A page for its ring, 4 for frames that arrive and 2 for those to send.
+    $Component.deviceMemory((reservation = 28672, limit = 28672))
     $Component.defaultLimits((memory = (reservation = 2097152, limit = 2097152),
                               priority = Component.driverPriority))
     $Native.parameters(()) {

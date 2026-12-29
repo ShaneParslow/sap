@@ -169,7 +169,8 @@ impl Device<'_> {
         }
 
         if self.found.memory.is_none() {
-            let memory = self.machine.memory_of(self.found.address());
+            let terms = self.found.matched.memory;
+            let memory = self.machine.memory_of(self.found.address(), terms);
             self.found.memory = Some(memory.map_err(|error| refuse(self.found, error))?);
         }
         let memory = self.found.memory.as_ref();

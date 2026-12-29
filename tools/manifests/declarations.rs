@@ -9,7 +9,7 @@ use capnp::message::{Builder, HeapAllocator, ReaderOptions};
 use capnp::schema_capnp::{code_generator_request, field, node, type_, value};
 use capnp::traits::HasTypeId;
 
-use crate::component_capnp::{declared_export, import, limits, manifest};
+use crate::component_capnp::{account_terms, declared_export, import, limits, manifest};
 use crate::flat;
 use crate::native_capnp::native;
 
@@ -209,6 +209,13 @@ fn manifest(
                 let names = names.get_as::<capnp::text_list::Reader>().unwrap();
                 manifest.set_drives(names).unwrap();
             }
+            "deviceMemory" => {
+                let Ok(value::Struct(terms)) = value.which() else {
+                    panic!("{display}: its device's memory")
+                };
+                let terms = terms.get_as::<account_terms::Reader>().unwrap();
+                manifest.set_device_memory(terms).unwrap();
+            }
             "exports" => write_exports(schemas, display, *value, manifest.reborrow()),
             "takesChannels" => manifest.set_takes_channels(true),
             "finishes" => manifest.set_finishes(true),
@@ -217,7 +224,10 @@ fn manifest(
         }
     }
     write_fields(schemas, display, structure, manifest.reborrow());
-    if manifest.has_drives() {
+    let drives = manifest.has_drives();
+    let has_memory = manifest.has_device_memory();
+    assert!(drives || !has_memory, "{display}: memory for no device");
+    if drives {
         check_driver(schemas, display, structure, manifest.into_reader());
     }
     flat(&message, display)

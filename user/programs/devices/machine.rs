@@ -37,10 +37,12 @@ const MOST_WITH_MEMORY: usize = ((1 << SLOT_BITS) - DEVICE_ACCOUNTS as usize) / 
 const _: () = assert!(MOST_WITH_MEMORY * size_of::<u64>() <= PAGE);
 
 /// How much memory a device is sure to get, if there is as much set aside for all of them,
-/// and how much it may have, in bytes.
-/// TODO: take these from the manifest of its driver.
-const RESERVED: u64 = 64 << 10;
-const LIMIT: u64 = 2 << 20;
+/// and how much it may have, in bytes: what its driver declares.
+#[derive(Clone, Copy)]
+pub struct MemoryTerms {
+    pub reservation: u64,
+    pub limit: u64,
+}
 
 /// Why something of the machine's can't be had.
 #[derive(Clone, Copy, Debug)]
@@ -252,8 +254,8 @@ impl Machine {
     }
 
     /// The memory that the device has whose first registers are at `address`: that which it
-    /// had from an earlier driver, or none yet.
-    pub fn memory_of(&self, address: usize) -> Result<DeviceMemory, Error> {
+    /// had from an earlier driver, or none yet. It gets the limit in `terms`.
+    pub fn memory_of(&self, address: usize, terms: MemoryTerms) -> Result<DeviceMemory, Error> {
         let owners = mapped::<u64>(self.owners);
         for pair in 0..MOST_WITH_MEMORY {
             // SAFETY: the page is mapped for good, only this program has it, and `pair` is
@@ -268,15 +270,22 @@ impl Machine {
             *owner = address as u64;
             let account = DEVICE_ACCOUNTS as usize + 2 * pair;
             let first = place(self.cnode, account);
-            if first.identify().is_err() {
+            let is_new = first.identify().is_err();
+            if is_new {
+                let MemoryTerms { reservation, limit } = terms;
                 // What is set aside may be promised to others already.
-                account::child(self.account, RESERVED, LIMIT, first)
-                    .or_else(|_| account::child(self.account, 0, LIMIT, first))?;
+                account::child(self.account, reservation, limit, first)
+                    .or_else(|_| account::child(self.account, 0, limit, first))?;
             }
-            return Ok(DeviceMemory {
+
+            let memory = DeviceMemory {
                 account: copy_of(first, rights::ALL)?,
                 control: copy_of(place(self.cnode, account + 1), rights::ALL)?,
-            });
+            };
+            if !is_new {
+                memory.set_limit(terms.limit)?;
+            }
+            return Ok(memory);
         }
         Err(Error::Missing)
     }
@@ -291,6 +300,13 @@ pub struct DeviceMemory {
 }
 
 impl DeviceMemory {
+    /// Let the device have `limit` bytes, or what is reserved for it, if that is more. An
+    /// earlier driver may have declared something else.
+    fn set_limit(&self, limit: u64) -> Result<(), Error> {
+        let reserved = account::usage(self.account)?.reservation;
+        Ok(account::set_limit(self.control, limit.max(reserved))?)
+    }
+
     /// Take all of it back. Only once the device was reset, as it would go on writing.
     pub fn release(&self) -> Result<(), Error> {
         Ok(account::revoke(self.control)?)

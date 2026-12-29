@@ -13,6 +13,8 @@ using Native = import "/system/native.capnp";
 struct VirtioRandomBootstrap $Component.program("virtio-random")
     $Component.drives(["virtio:4"])
     $Component.exports([(name = "device", interface = "system/random.capnp:Random")])
+    # A page for its queue and the bytes.
+    $Component.deviceMemory((reservation = 4096, limit = 4096))
     $Component.defaultLimits((memory = (reservation = 2097152, limit = 2097152),
                               priority = Component.driverPriority))
     $Native.parameters(()) {
