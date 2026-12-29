@@ -1,0 +1,16 @@
+[package]
+name = "sap-devices"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+path = "lib.rs"
+test = false
+doctest = false
+bench = false
+
+[dependencies]
+sap-interfaces = { path = "../interfaces" }
+sap-process = { path = "../process" }
+sap-rpc = { path = "../rpc" }
+sap-rt = { path = "../rt" }

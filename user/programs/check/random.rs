@@ -4,9 +4,10 @@
 use alloc::vec::Vec;
 
 use capnp::message::{Builder, SingleSegmentAllocator};
-use sap_interfaces::rpc::{devices, random};
+use sap_interfaces::random_capnp::random as methods;
+use sap_interfaces::rpc::random;
 use sap_ring::as_bytes_mut;
-use sap_rpc::{Error, Kind, Object, Window};
+use sap_rpc::{Error, Kind, Object};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::slots::OwnedSlot;
 use sap_rt::{println, slots};
@@ -67,7 +68,7 @@ pub fn start_random(info: &Env, manager: &Manager) -> (usize, usize) {
 
 pub fn check_random(info: &Env) {
     let manager = Manager::start(info);
-    let device = device(&manager);
+    let device = manager.first(methods::TYPE_ID);
     if let Some(device) = &device {
         check_source(device.number());
     }
@@ -95,28 +96,4 @@ pub fn check_random(info: &Env) {
     } else {
         println!("missing device: a random device");
     }
-}
-
-/// The first random device of `manager`'s, if there is one.
-pub fn device(manager: &Manager) -> Option<OwnedSlot> {
-    let arrives = OwnedSlot::empty().expect("a slot");
-    let mut devices = devices::Client(Object {
-        capability: manager.devices,
-        window: Window {
-            space: sap_process::process_slot::CNODE,
-            first: arrives.number(),
-            count: 1,
-        },
-    });
-    let mut words = [0; 64];
-    let count = devices.random_devices(&mut words, |_, _| ());
-    let count = count.expect("how many random devices");
-    if count.get().expect("results").get_count() == 0 {
-        return None;
-    }
-    let reply = devices.random_device(&mut words, |_, _| ());
-    let reply = reply.expect("the first random device");
-    let device = reply.get().expect("results");
-    let device = device.device_slot(&reply.capabilities());
-    Some(device.and_then(OwnedSlot::take).expect("a device"))
 }

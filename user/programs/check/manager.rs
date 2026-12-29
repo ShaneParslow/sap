@@ -5,11 +5,15 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use capnp::message::{Builder, Reader, ReaderOptions, SegmentArray, SingleSegmentAllocator};
+use sap_interfaces::block_capnp::block_device;
 use sap_interfaces::component_capnp::{DRIVER_PRIORITY, SERVICE_PRIORITY, manifest};
-use sap_interfaces::rpc::{block_device, devices, ethernet_device, random, watchdog};
-use sap_interfaces::{serial_capnp, watchdog_capnp};
+use sap_interfaces::ethernet_capnp::ethernet_device;
+use sap_interfaces::random_capnp::random;
+use sap_interfaces::rpc;
+use sap_interfaces::serial_capnp::serial_port;
+use sap_interfaces::watchdog_capnp::watchdog;
 use sap_ring::as_bytes_mut;
-use sap_rpc::{Error, Object, Window};
+use sap_rpc::Object;
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
 use sap_rt::slots::{self, OwnedSlot};
 use sap_rt::{account, println};
@@ -37,8 +41,8 @@ impl Drivers {
     fn has(self, manifest: manifest::Reader) -> bool {
         let export = manifest.get_exports().expect("a driver's exports").get(0);
         match export.get_interface() {
-            watchdog_capnp::watchdog::TYPE_ID => true,
-            serial_capnp::serial_port::TYPE_ID => false,
+            watchdog::TYPE_ID => true,
+            serial_port::TYPE_ID => false,
             _ => self == Drivers::Most,
         }
     }
@@ -105,8 +109,7 @@ impl Manager {
         let started = start(info, &component, &[info.machine]);
         let (handle, devices) = started.expect("start the device manager");
         let manager = Manager { handle, devices };
-        if manager.watchdogs() > 0 {
-            let watchdog = manager.watchdog(0).expect("the first watchdog");
+        if let Some(watchdog) = manager.first(watchdog::TYPE_ID) {
             keep(&watchdog, PATIENCE);
         }
         manager
@@ -122,124 +125,38 @@ impl Manager {
         result
     }
 
-    /// How many disks there are.
-    pub fn count(&self) -> u32 {
-        let mut words = [0; 64];
-        let count = devices::Client(Object::new(self.devices)).block_devices(&mut words, |_, _| ());
-        let count = count.expect("how many disks");
-        count.get().expect("results").get_count()
+    /// The numbers of the devices that serve `interface`.
+    pub fn list(&self, interface: u64) -> Vec<u32> {
+        let devices = sap_devices::list(self.devices, interface);
+        devices.expect("list the devices of a kind")
     }
 
-    /// How many Ethernet devices there are.
-    pub fn ethernet_devices(&self) -> u32 {
-        let mut words = [0; 64];
-        let mut devices = devices::Client(Object::new(self.devices));
-        let count = devices.ethernet_devices(&mut words, |_, _| ());
-        let count = count.expect("how many Ethernet devices");
-        count.get().expect("results").get_count()
-    }
-
-    /// The disk with number `number`.
-    pub fn disk(&self, number: u32) -> Result<OwnedSlot, Error> {
-        let arrives = OwnedSlot::empty().expect("a slot");
-        let window = Window {
-            space: sap_process::process_slot::CNODE,
-            first: arrives.number(),
-            count: 1,
-        };
-        let object = Object {
-            capability: self.devices,
-            window,
-        };
-        let mut words = [0; 64];
-        let reply = devices::Client(object)
-            .block_device(&mut words, |mut params, _| params.set_number(number))?;
-        let device = reply.get()?.device_slot(&reply.capabilities());
-        let device = device.and_then(OwnedSlot::take);
-        Ok(device.expect("a disk"))
-    }
-
-    /// How many watchdogs there are.
-    pub fn watchdogs(&self) -> u32 {
-        let mut words = [0; 64];
-        let count = devices::Client(Object::new(self.devices)).watchdogs(&mut words, |_, _| ());
-        let count = count.expect("how many watchdogs");
-        count.get().expect("results").get_count()
-    }
-
-    /// The watchdog with number `number`.
-    pub fn watchdog(&self, number: u32) -> Result<OwnedSlot, Error> {
-        let arrives = OwnedSlot::empty().expect("a slot");
-        let window = Window {
-            space: sap_process::process_slot::CNODE,
-            first: arrives.number(),
-            count: 1,
-        };
-        let object = Object {
-            capability: self.devices,
-            window,
-        };
-        let mut words = [0; 64];
-        let reply = devices::Client(object)
-            .watchdog(&mut words, |mut params, _| params.set_number(number))?;
-        let device = reply.get()?.device_slot(&reply.capabilities());
-        let device = device.and_then(OwnedSlot::take);
-        Ok(device.expect("a watchdog"))
+    /// The first device that serves `interface`, if there is any.
+    pub fn first(&self, interface: u64) -> Option<OwnedSlot> {
+        let device = sap_devices::first(self.devices, interface);
+        device.expect("open the first device of a kind")
     }
 
     /// Wait until each driver whose device uses memory by itself has all of it: until it
     /// answers a call.
     fn wait_for_memory(&self) {
-        let arrives = OwnedSlot::empty().expect("a slot");
-        let mut devices = devices::Client(Object {
-            capability: self.devices,
-            window: Window {
-                space: sap_process::process_slot::CNODE,
-                first: arrives.number(),
-                count: 1,
-            },
-        });
         let mut words = [0; MAX_MESSAGE_LENGTH];
+        let open = |number| sap_devices::open(self.devices, number).expect("a listed device");
 
-        for number in 0..self.count() {
-            let disk = self.disk(number).expect("a disk");
-            let about = block_device::Client(Object::new(disk.number()))
-                .info(&mut words, |_, _| ())
-                .map(drop);
+        for disk in self.list(block_device::TYPE_ID).into_iter().map(open) {
+            let mut disk = rpc::block_device::Client(Object::new(disk.number()));
+            let about = disk.info(&mut words, |_, _| ()).map(drop);
             about.expect("about the disk");
         }
-        for number in 0..self.ethernet_devices() {
-            let device = {
-                let reply = devices
-                    .ethernet_device(&mut words, |mut params, _| params.set_number(number))
-                    .expect("an Ethernet device");
-                let results = reply.get().expect("results");
-                let device = results.device_slot(&reply.capabilities());
-                device.and_then(OwnedSlot::take).expect("its capability")
-            };
-            let about = ethernet_device::Client(Object::new(device.number()))
-                .info(&mut words, |_, _| ())
-                .map(drop);
+        for device in self.list(ethernet_device::TYPE_ID).into_iter().map(open) {
+            let mut device = rpc::ethernet_device::Client(Object::new(device.number()));
+            let about = device.info(&mut words, |_, _| ()).map(drop);
             about.expect("about the Ethernet device");
         }
-        let count = {
-            let count = devices.random_devices(&mut words, |_, _| ());
-            let count = count.expect("how many random devices");
-            count.get().expect("results").get_count()
-        };
-        for number in 0..count {
-            let device = {
-                let reply = devices
-                    .random_device(&mut words, |mut params, _| params.set_number(number))
-                    .expect("a random device");
-                let results = reply.get().expect("results");
-                let device = results.device_slot(&reply.capabilities());
-                device.and_then(OwnedSlot::take).expect("its capability")
-            };
-            let bytes = random::Client(Object::new(device.number()))
-                .bytes(&mut words, |mut params, _| params.set_count(8))
-                .map(drop);
-            bytes.expect("random bytes");
+        for device in self.list(random::TYPE_ID).into_iter().map(open) {
+            let mut device = rpc::random::Client(Object::new(device.number()));
+            let bytes = device.bytes(&mut words, |mut params, _| params.set_count(8));
+            bytes.map(drop).expect("random bytes");
         }
     }
 
@@ -255,7 +172,7 @@ impl Manager {
 /// Have `watchdog` wait for `seconds` from now.
 fn keep(watchdog: &OwnedSlot, seconds: u32) {
     let mut words = [0; 64];
-    let mut watchdog = watchdog::Client(Object::new(watchdog.number()));
+    let mut watchdog = rpc::watchdog::Client(Object::new(watchdog.number()));
     let kept = watchdog.keep(&mut words, |mut params, _| params.set_seconds(seconds));
     kept.map(drop).expect("have the watchdog wait");
 }

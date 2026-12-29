@@ -8,6 +8,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use capnp::message::{Builder, SingleSegmentAllocator};
+use sap_interfaces::block_capnp::block_device;
 use sap_interfaces::rpc::storage_account;
 use sap_ring::as_bytes_mut;
 use sap_rpc::{Error, Kind, Window};
@@ -116,7 +117,7 @@ impl Store {
 pub fn check_saved(info: &Env) {
     let slots_before = slots::in_use();
     let manager = Manager::start(info);
-    if manager.count() == 0 {
+    if manager.list(block_device::TYPE_ID).is_empty() {
         manager.stop();
         println!("missing device: a disk, to check a store on");
         return;

@@ -8,6 +8,8 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use sap_interfaces::block_capnp::block_device::TYPE_ID;
+use sap_interfaces::devices_capnp;
 use sap_interfaces::rpc::block_device;
 use sap_rpc::{Caller, Error, Kind, Object, Window};
 use sap_rt::channels::MAX_ANSWER;
@@ -26,6 +28,8 @@ const BLOCK: usize = 512;
 /// a tick of the kernel's timer, and many times what one takes. A driver that is
 /// woken at the next tick, not by its interrupt, takes longer.
 const LONGEST: u64 = 50_000;
+/// An interface that no device has: the device manager's own.
+const NO_DEVICES: u64 = devices_capnp::devices::TYPE_ID;
 /// What `on_channel` leaves on the disk.
 const CHANNEL_SEED: u64 = 100;
 
@@ -64,16 +68,17 @@ fn refused<T>(what: &str, result: Result<T, Error>) {
 
 pub fn check_disk(info: &Env) {
     let manager = Manager::start(info);
-    let count = manager.count();
-    refused("a disk there isn't", manager.disk(count));
-    if count == 0 {
+    let missing = sap_devices::open(manager.devices, u32::MAX);
+    refused("a device there isn't", missing);
+    assert_eq!(manager.list(NO_DEVICES), [], "of a kind there isn't");
+    if manager.list(TYPE_ID).is_empty() {
         manager.stop();
         println!("missing device: a disk");
         return;
     }
 
     let mut words = vec![0; WORDS];
-    let disk = manager.disk(0).expect("the first disk");
+    let disk = manager.first(TYPE_ID).expect("the first disk");
     let object = || Object::new(disk.number());
     let (size, max) = {
         let about = block_device::Client(object()).info(&mut words, |_, _| ());
@@ -99,7 +104,7 @@ pub fn check_disk(info: &Env) {
     let mut used = [0; 3];
     for (round, used) in used.iter_mut().enumerate() {
         let manager = Manager::start(info);
-        let disk = manager.disk(0).expect("the disk");
+        let disk = manager.first(TYPE_ID).expect("the disk");
         stopped_while_writing(disk.number(), first, round as u64, max);
         manager.stop();
         let gone = read(Object::new(disk.number()), &mut words, first, 1);
@@ -110,7 +115,7 @@ pub fn check_disk(info: &Env) {
     assert_eq!(used[1], used[2], "a manager leaves nothing behind");
 
     let manager = Manager::start(info);
-    let disk = manager.disk(0).expect("the disk");
+    let disk = manager.first(TYPE_ID).expect("the disk");
     let object = || Object::new(disk.number());
     // Each block has what one of the writes put there, and nothing else.
     let written: Vec<_> = (0..used.len() as u64)
@@ -209,7 +214,7 @@ fn stopped_while_writing(disk: usize, first: u64, seed: u64, max: u32) {
 pub fn fill(manager: &Manager, byte: u8) {
     const BLOCKS: u64 = (1 << 20) / BLOCK as u64;
 
-    let disk = manager.disk(0).expect("the disk");
+    let disk = manager.first(TYPE_ID).expect("the disk");
     let data = [byte; 8 * BLOCK];
     with_channel(disk.number(), Window::NONE, |connection, on_disk, words| {
         for first in (0..BLOCKS).step_by(8) {
@@ -221,7 +226,7 @@ pub fn fill(manager: &Manager, byte: u8) {
 
 /// Whether what `fill` writes to is all `byte`.
 pub fn is_filled(manager: &Manager, byte: u8) -> bool {
-    let disk = manager.disk(0).expect("the disk");
+    let disk = manager.first(TYPE_ID).expect("the disk");
     with_channel(disk.number(), Window::NONE, |connection, on_disk, words| {
         (0..256).all(|block| {
             let found = read(connection.object(on_disk), words, block * 8, 8);

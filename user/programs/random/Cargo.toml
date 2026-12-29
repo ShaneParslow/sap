@@ -11,6 +11,7 @@ bench = false
 
 [dependencies]
 capnp = { version = "0.27.2", default-features = false }
+sap-devices = { path = "../../lib/devices" }
 sap-interfaces = { path = "../../lib/interfaces" }
 sap-process = { path = "../../lib/process" }
 sap-random = { path = "../../lib/random" }

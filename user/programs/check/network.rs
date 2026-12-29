@@ -9,6 +9,7 @@ use alloc::vec::Vec;
 
 use capnp::message::{Builder, SingleSegmentAllocator};
 use sap_interfaces::echo::pattern;
+use sap_interfaces::random_capnp::random::TYPE_ID as RANDOM_DEVICE;
 use sap_interfaces::rpc::network::Client as Network;
 use sap_interfaces::rpc::tcp_connection::Client as TcpConnection;
 use sap_interfaces::rpc::tcp_listener::Client as TcpListener;
@@ -22,7 +23,7 @@ use crate::components::network_capnp::network_bootstrap;
 use crate::ethernet::{self, Connected};
 use crate::manager::Manager;
 use crate::processes::{Component, Ended, To, start, stop, wait};
-use crate::random::{self, start_random};
+use crate::random::start_random;
 use crate::store::is_refused;
 
 /// The machine's address in QEMU's network, and the one where port 7 sends back what it gets.
@@ -52,7 +53,7 @@ pub fn check_network(info: &Env, connected: Connected) {
     let manager = Manager::start(info);
     // With a card and no random bytes, `network` doesn't run: whoever could guess the
     // numbers that its connections start from could take part in them.
-    if has_device && random::device(&manager).is_none() {
+    if has_device && manager.list(RANDOM_DEVICE).is_empty() {
         manager.stop();
         println!("missing device: a random device, which the network needs");
         return;

@@ -12,6 +12,7 @@ bench = false
 [dependencies]
 blake3 = { version = "1.8.7", default-features = false }
 capnp = { version = "0.27.2", default-features = false }
+sap-devices = { path = "../../lib/devices" }
 sap-interfaces = { path = "../../lib/interfaces" }
 sap-process = { path = "../../lib/process" }
 sap-ring = { path = "../../lib/ring" }

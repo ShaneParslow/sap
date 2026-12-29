@@ -7,7 +7,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use sap_interfaces::rpc::{block_device, devices};
+use sap_interfaces::rpc::block_device;
 use sap_ring::{as_bytes, as_bytes_mut};
 use sap_rpc::{Connection, Error, Give, Import, Object, Window};
 use sap_rt::channels::{MAX_ANSWER, ToServer};
@@ -30,33 +30,10 @@ pub struct Device {
     count: u64,
 }
 
-/// How many disks the device manager at `devices` has.
-pub fn count(devices: usize) -> Result<u32, Error> {
-    let mut words = [0; 64];
-    let reply = devices::Client(Object::new(devices)).block_devices(&mut words, |_, _| ())?;
-    Ok(reply.get()?.get_count())
-}
-
 impl Device {
-    /// The disk `number` of the device manager at `devices`; none if it isn't one
-    /// that a volume can be on.
-    pub fn new(devices: usize, number: u32) -> Result<Option<Self>, Error> {
-        let arrives = OwnedSlot::empty().ok_or(Error::Malformed)?;
-        let object = Object {
-            capability: devices,
-            window: Window {
-                space: sap_process::process_slot::CNODE,
-                first: arrives.number(),
-                count: 1,
-            },
-        };
+    /// The disk at `capability`, a `BlockDevice`; none if it isn't one that a volume can be on.
+    pub fn new(capability: OwnedSlot) -> Result<Option<Self>, Error> {
         let mut words = [0; 64];
-        let reply = devices::Client(object)
-            .block_device(&mut words, |mut params, _| params.set_number(number))?;
-        let device = reply.get()?.device_slot(&reply.capabilities());
-        let capability = device.and_then(OwnedSlot::take).ok_or(Error::Malformed)?;
-        drop(reply);
-
         let object = Object::new(capability.number());
         let about = block_device::Client(object).info(&mut words, |_, _| ())?;
         let about = about.get()?;

@@ -42,9 +42,10 @@ use alloc::vec::Vec;
 
 use capnp::message::{Reader, ReaderOptions, SegmentArray};
 use components::network_capnp::network_bootstrap;
+use sap_interfaces::ethernet_capnp::ethernet_device::TYPE_ID as ETHERNET_DEVICE;
 use sap_interfaces::methods as ordinals;
 use sap_interfaces::network_capnp::{network, tcp_connection};
-use sap_interfaces::rpc::{devices, ethernet_device, random};
+use sap_interfaces::rpc::{ethernet_device, random};
 use sap_interfaces::rpc::{
     network as network_calls, tcp_connection as connection_calls, tcp_listener as listener_calls,
 };
@@ -89,7 +90,9 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let mut channels = Acceptor::new(sap_rpc::MAX_OBJECTS);
     let timer = channels.timer().expect("network: a timer");
 
-    let device = device(import(bootstrap.get_devices())).expect("network: ask for the device");
+    let devices = import(bootstrap.get_devices());
+    let device = sap_devices::first(devices, ETHERNET_DEVICE);
+    let device = device.expect("network: ask for the device");
     let place = slots::alloc_range(Room::slots(1)).expect("network: slots");
     let room = Room::new(place, 1).expect("network: room for a channel");
     let mut buffer = vec![0; MAX_ANSWER + 32];
@@ -144,29 +147,6 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let mut answer = vec![0; MAX_ANSWER];
     let error = listener.run_with(&mut channels, &mut answer, &mut service);
     panic!("network: receive: {error:?}");
-}
-
-/// The first Ethernet device of the device manager at `devices`, if there is any.
-fn device(devices: usize) -> Result<Option<OwnedSlot>, Error> {
-    let mut words = [0; 64];
-    let count = devices::Client(Called::new(devices)).ethernet_devices(&mut words, |_, _| ())?;
-    if count.get()?.get_count() == 0 {
-        return Ok(None);
-    }
-
-    let arrives = OwnedSlot::empty().expect("network: a slot");
-    let mut devices = devices::Client(Called {
-        capability: devices,
-        window: Window {
-            space: process_slot::CNODE,
-            first: arrives.number(),
-            count: 1,
-        },
-    });
-    let reply = devices.ethernet_device(&mut words, |_, _| ())?;
-    let device = reply.get()?.device_slot(&reply.capabilities());
-    let device = device.and_then(OwnedSlot::take).ok_or(Error::Malformed)?;
-    Ok(Some(device))
 }
 
 /// The address of `device`, and the length of its longest frame.

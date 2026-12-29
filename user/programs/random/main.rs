@@ -24,7 +24,7 @@ mod components {
 use capnp::message::{Reader, ReaderOptions, SegmentArray};
 use components::random_capnp::random_bootstrap;
 use sap_interfaces::random_capnp::random as methods;
-use sap_interfaces::rpc::{devices, random};
+use sap_interfaces::rpc::random;
 use sap_process::process_slot;
 use sap_random::Generator;
 use sap_rpc::{
@@ -54,7 +54,9 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
     let import = |index| startup::import(startup, index).expect("random: no such import");
     print::set_log(import(bootstrap.get_log()));
 
-    let source = source(import(bootstrap.get_devices())).expect("random: ask for the device");
+    let devices = import(bootstrap.get_devices());
+    let source = sap_devices::first(devices, methods::TYPE_ID);
+    let source = source.expect("random: ask for the device");
     if source.is_none() {
         println!("this machine has no random device");
     }
@@ -77,29 +79,6 @@ fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
         random::serve(&mut service, request, answer)
     });
     panic!("random: receive: {error:?}");
-}
-
-/// The first random device of the device manager at `devices`, if there is any.
-fn source(devices: usize) -> Result<Option<OwnedSlot>, Error> {
-    let mut words = [0; MAX_MESSAGE_LENGTH];
-    let count = devices::Client(Object::new(devices)).random_devices(&mut words, |_, _| ())?;
-    if count.get()?.get_count() == 0 {
-        return Ok(None);
-    }
-
-    let arrives = OwnedSlot::empty().expect("random: a slot");
-    let mut devices = devices::Client(Object {
-        capability: devices,
-        window: Window {
-            space: process_slot::CNODE,
-            first: arrives.number(),
-            count: 1,
-        },
-    });
-    let reply = devices.random_device(&mut words, |_, _| ())?;
-    let device = reply.get()?.device_slot(&reply.capabilities());
-    let device = device.and_then(OwnedSlot::take).ok_or(Error::Malformed)?;
-    Ok(Some(device))
 }
 
 /// 32 bytes from the device `source`.

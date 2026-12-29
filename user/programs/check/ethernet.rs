@@ -1,6 +1,6 @@
 //! The drivers of Ethernet devices (`user/programs/virtio-ethernet` and others), on the
-//! machine's first one: frames both ways, calls that must fail, a client that goes while it waits for
-//! frames, and a driver that ends.
+//! machine's first one: frames both ways, calls that must fail, a client that goes while it
+//! waits for frames, and a driver that ends.
 //!
 //! What answers is another machine on the network, which is asked for its Ethernet address
 //! (ARP): the router in the network that QEMU makes up, or the computer that a board has its
@@ -8,10 +8,9 @@
 
 use alloc::vec;
 
-use sap_interfaces::rpc::devices;
+use sap_interfaces::ethernet_capnp::ethernet_device;
 use sap_interfaces::rpc::ethernet_device::Client;
-use sap_process::process_slot;
-use sap_rpc::{Caller, Error, Kind, Object, Start, Window};
+use sap_rpc::{Caller, Error, Kind, Object, Start};
 use sap_rt::slots::OwnedSlot;
 use sap_rt::{println, sys};
 
@@ -67,7 +66,7 @@ pub enum Connected {
 /// Returns what the device that was checked is connected to.
 pub fn check_ethernet(info: &Env) -> Connected {
     let manager = Manager::start(info);
-    let Some(device) = device(&manager) else {
+    let Some(device) = manager.first(ethernet_device::TYPE_ID) else {
         manager.stop();
         println!("missing device: an Ethernet device");
         return Connected::NoDevice;
@@ -179,28 +178,6 @@ fn network(
             return network;
         }
     }
-}
-
-/// The first Ethernet device of `manager`'s, if there is one.
-fn device(manager: &Manager) -> Option<OwnedSlot> {
-    if manager.ethernet_devices() == 0 {
-        return None;
-    }
-    let arrives = OwnedSlot::empty().expect("a slot");
-    let mut devices = devices::Client(Object {
-        capability: manager.devices,
-        window: Window {
-            space: process_slot::CNODE,
-            first: arrives.number(),
-            count: 1,
-        },
-    });
-    let mut words = [0; 64];
-    let reply = devices.ethernet_device(&mut words, |_, _| ());
-    let reply = reply.expect("the first Ethernet device");
-    let device = reply.get().expect("results");
-    let device = device.device_slot(&reply.capabilities());
-    Some(device.and_then(OwnedSlot::take).expect("a device"))
 }
 
 /// The device's own address.

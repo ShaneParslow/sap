@@ -50,7 +50,6 @@ use capnp::message::{Reader, ReaderOptions, SegmentArray};
 use components::devices_capnp::devices_bootstrap;
 use sap_interfaces::devices_capnp::devices as methods;
 use sap_interfaces::rpc::{self, devices};
-use sap_interfaces::{block_capnp, ethernet_capnp, random_capnp, serial_capnp, watchdog_capnp};
 use sap_process::process_slot;
 use sap_rpc::{Exception, Give, Gives, Listener, NoChannels, Request, Window};
 use sap_rt::abi::message::MAX_MESSAGE_LENGTH;
@@ -64,6 +63,11 @@ use crate::driver::Drivers;
 use crate::machine::Machine;
 use crate::settings::Settings;
 use crate::tree::Found;
+
+/// How many devices of one kind fit an answer by the kernel, two to a word, with room for
+/// what else is in it.
+/// TODO: list more in parts, for a machine that has so many.
+const MOST_LISTED: usize = MAX_MESSAGE_LENGTH;
 
 #[unsafe(no_mangle)]
 fn sap_main(startup_record: usize, _: usize, _: usize) -> ! {
@@ -131,21 +135,21 @@ fn find(machine: usize, drivers: &Drivers) -> Devices {
     Devices::new(machine, found)
 }
 
-/// What the drivers serve: the capabilities to it, by the numbers of the devices.
-#[derive(Default)]
-struct Service {
-    disks: Vec<usize>,
-    ethernet_devices: Vec<usize>,
-    serial_ports: Vec<usize>,
-    random_devices: Vec<usize>,
-    watchdogs: Vec<usize>,
+/// A device that is given out: what its driver serves.
+struct Served {
+    /// The id of the interface that it has.
+    interface: u64,
+    capability: usize,
 }
 
+/// All of them, by their numbers.
+struct Service(Vec<Served>);
+
 impl Service {
-    /// Start for each of `devices` the one of `drivers` that is for it, with the
-    /// supervisor at `supervisor`. A driver calls its device, by a capability to `endpoint`,
-    /// and waits until this program listens there. A device whose driver can't be started is
-    /// reported and left out.
+    /// Start for each of `devices` the one of `drivers` that is for it, with its `settings`
+    /// and the supervisor at `supervisor`. A driver calls its device, by a capability to
+    /// `endpoint`, and waits until this program listens there. A device whose driver can't be
+    /// started is reported and left out.
     fn start(
         devices: &Devices,
         endpoint: usize,
@@ -153,175 +157,70 @@ impl Service {
         drivers: &Drivers,
         settings: &Settings,
     ) -> Self {
-        let mut service = Service::default();
+        let mut served = Vec::new();
         for (number, device) in devices.found().iter().enumerate() {
             let driver = drivers.get(device.matched.driver);
-            let Some(served) = service.served(driver.interface) else {
-                println!("{} serves what nobody can ask this for", driver.name);
-                continue;
-            };
-
             let capability = devices.capability(endpoint, number);
             let capability = capability.expect("devices: a capability for a driver");
+
             // Among the devices that have the same driver.
             let earlier = &devices.found()[..number];
             let has_same = |other: &&Found| other.matched.driver == device.matched.driver;
             let instance = earlier.iter().filter(has_same).count();
+
             let started = settings.of(device).and_then(|settings| {
                 let bootstrap = driver.bootstrap(device, &settings)?;
                 driver.start(supervisor, &bootstrap, capability, instance)
             });
+            let path = device.node.path();
             match started {
-                Ok(device) => served.push(device),
-                Err(error) => {
-                    println!("{} for {:#x}: {error:?}", driver.name, device.address());
+                Ok(capability) => {
+                    println!("{}{instance} drives {path}", driver.name);
+                    served.push(Served {
+                        interface: driver.interface,
+                        capability,
+                    });
                 }
+                Err(error) => println!("{} for {path}: {error:?}", driver.name),
             }
         }
-        println!(
-            "{} disks, {} Ethernet devices, {} serial ports, {} random devices, {} watchdogs",
-            service.disks.len(),
-            service.ethernet_devices.len(),
-            service.serial_ports.len(),
-            service.random_devices.len(),
-            service.watchdogs.len()
-        );
-        service
-    }
-
-    /// The devices that are served with the interface `interface`, if this gives such out.
-    fn served(&mut self, interface: u64) -> Option<&mut Vec<usize>> {
-        Some(match interface {
-            block_capnp::block_device::TYPE_ID => &mut self.disks,
-            ethernet_capnp::ethernet_device::TYPE_ID => &mut self.ethernet_devices,
-            serial_capnp::serial_port::TYPE_ID => &mut self.serial_ports,
-            random_capnp::random::TYPE_ID => &mut self.random_devices,
-            watchdog_capnp::watchdog::TYPE_ID => &mut self.watchdogs,
-            _ => return None,
-        })
+        Service(served)
     }
 }
 
 impl devices::Server for Service {
-    fn block_devices(
+    fn list(
         &mut self,
         _: &Request,
-        _: methods::block_devices_params::Reader,
-        mut results: methods::block_devices_results::Builder,
+        params: methods::list_params::Reader,
+        results: methods::list_results::Builder,
         _: &mut Gives,
     ) -> Result<(), Exception> {
-        results.set_count(self.disks.len() as u32);
+        let interface = params.get_interface();
+        let numbered = self.0.iter().enumerate();
+        let numbers = numbered.filter(|(_, served)| served.interface == interface);
+        let numbers: Vec<usize> = numbers.map(|(number, _)| number).collect();
+        if numbers.len() > MOST_LISTED {
+            return Err(Exception::failed("more devices than fit an answer"));
+        }
+
+        let mut list = results.init_devices(numbers.len() as u32);
+        for (index, number) in numbers.into_iter().enumerate() {
+            list.set(index as u32, number as u32);
+        }
         Ok(())
     }
 
-    fn block_device(
+    fn open(
         &mut self,
         _: &Request,
-        params: methods::block_device_params::Reader,
-        mut results: methods::block_device_results::Builder,
+        params: methods::open_params::Reader,
+        mut results: methods::open_results::Builder,
         gives: &mut Gives,
     ) -> Result<(), Exception> {
-        let disk = numbered(&self.disks, params.get_number())?;
-        results.give_device(gives, disk);
+        let device = self.0.get(params.get_device() as usize);
+        let device = device.ok_or_else(|| Exception::failed("no such device"))?;
+        results.give_device(gives, Give::copy(device.capability));
         Ok(())
     }
-
-    fn serial_ports(
-        &mut self,
-        _: &Request,
-        _: methods::serial_ports_params::Reader,
-        mut results: methods::serial_ports_results::Builder,
-        _: &mut Gives,
-    ) -> Result<(), Exception> {
-        results.set_count(self.serial_ports.len() as u32);
-        Ok(())
-    }
-
-    fn serial_port(
-        &mut self,
-        _: &Request,
-        params: methods::serial_port_params::Reader,
-        mut results: methods::serial_port_results::Builder,
-        gives: &mut Gives,
-    ) -> Result<(), Exception> {
-        let port = numbered(&self.serial_ports, params.get_number())?;
-        results.give_port(gives, port);
-        Ok(())
-    }
-
-    fn random_devices(
-        &mut self,
-        _: &Request,
-        _: methods::random_devices_params::Reader,
-        mut results: methods::random_devices_results::Builder,
-        _: &mut Gives,
-    ) -> Result<(), Exception> {
-        results.set_count(self.random_devices.len() as u32);
-        Ok(())
-    }
-
-    fn random_device(
-        &mut self,
-        _: &Request,
-        params: methods::random_device_params::Reader,
-        mut results: methods::random_device_results::Builder,
-        gives: &mut Gives,
-    ) -> Result<(), Exception> {
-        let device = numbered(&self.random_devices, params.get_number())?;
-        results.give_device(gives, device);
-        Ok(())
-    }
-
-    fn ethernet_devices(
-        &mut self,
-        _: &Request,
-        _: methods::ethernet_devices_params::Reader,
-        mut results: methods::ethernet_devices_results::Builder,
-        _: &mut Gives,
-    ) -> Result<(), Exception> {
-        results.set_count(self.ethernet_devices.len() as u32);
-        Ok(())
-    }
-
-    fn ethernet_device(
-        &mut self,
-        _: &Request,
-        params: methods::ethernet_device_params::Reader,
-        mut results: methods::ethernet_device_results::Builder,
-        gives: &mut Gives,
-    ) -> Result<(), Exception> {
-        let device = numbered(&self.ethernet_devices, params.get_number())?;
-        results.give_device(gives, device);
-        Ok(())
-    }
-
-    fn watchdogs(
-        &mut self,
-        _: &Request,
-        _: methods::watchdogs_params::Reader,
-        mut results: methods::watchdogs_results::Builder,
-        _: &mut Gives,
-    ) -> Result<(), Exception> {
-        results.set_count(self.watchdogs.len() as u32);
-        Ok(())
-    }
-
-    fn watchdog(
-        &mut self,
-        _: &Request,
-        params: methods::watchdog_params::Reader,
-        mut results: methods::watchdog_results::Builder,
-        gives: &mut Gives,
-    ) -> Result<(), Exception> {
-        let device = numbered(&self.watchdogs, params.get_number())?;
-        results.give_device(gives, device);
-        Ok(())
-    }
-}
-
-/// The device `number` of `devices`, to give.
-fn numbered(devices: &[usize], number: u32) -> Result<Give, Exception> {
-    let device = devices.get(number as usize);
-    let device = device.ok_or_else(|| Exception::failed("no such device"))?;
-    Ok(Give::copy(*device))
 }

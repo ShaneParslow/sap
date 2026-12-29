@@ -2,18 +2,15 @@
 //! as long as it is asked to, all of check shows, which takes longer than it does by itself.
 //! That it then resets the machine can't be checked from here.
 
-use sap_rpc::Kind;
+use sap_interfaces::watchdog_capnp::watchdog;
 use sap_rt::println;
 
 use crate::Env;
 use crate::manager::Manager;
-use crate::store::is_refused;
 
 pub fn check_watchdog(info: &Env) {
     let manager = Manager::start(info);
-    let count = manager.watchdogs();
-    let none = manager.watchdog(count);
-    assert!(is_refused(none, Kind::Failed), "one more than there are");
+    let count = manager.list(watchdog::TYPE_ID).len();
     manager.stop();
 
     match count {

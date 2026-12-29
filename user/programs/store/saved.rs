@@ -5,11 +5,12 @@
 //! the volume's own words: from which number new objects get theirs, and which
 //! account is the top one.
 
+use sap_interfaces::block_capnp::block_device;
 use sap_rt::timer::Alarm;
 use sap_rt::{println, sys};
 use sap_volume::{EXTRA_WORDS, Error, Volume, is_blank};
 
-use crate::disk::{self, Channel, Device};
+use crate::disk::{Channel, Device};
 use crate::graph::Graph;
 use crate::records;
 
@@ -72,10 +73,11 @@ impl Saved {
         timer_hz: u64,
     ) -> Result<(Self, Graph), NoStore> {
         let mut channel = Channel::new();
-        let count = disk::count(devices).map_err(NoStore::Devices)?;
+        let disks = sap_devices::list(devices, block_device::TYPE_ID).map_err(NoStore::Devices)?;
         let mut blank = None;
-        for number in 0..count {
-            let device = Device::new(devices, number).map_err(NoStore::Devices)?;
+        for number in disks {
+            let device = sap_devices::open(devices, number).and_then(Device::new);
+            let device = device.map_err(NoStore::Devices)?;
             let Some(device) = device else {
                 continue;
             };

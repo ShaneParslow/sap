@@ -8,35 +8,16 @@
 # TODO: say what a device is (its place, its disk's identity), so that a request
 # can name one; tell of devices that come and go.
 
-using BlockDevice = import "block.capnp".BlockDevice;
-using EthernetDevice = import "ethernet.capnp".EthernetDevice;
-using Random = import "random.capnp".Random;
-using SerialPort = import "serial.capnp".SerialPort;
-using Watchdog = import "watchdog.capnp".Watchdog;
-
 interface Devices {
-  # How many block devices there are.
-  blockDevices @0 () -> (count :UInt32);
+  # The devices that serve the interface with this id, the one that their driver exports:
+  # `BlockDevice` (`block.capnp`), `EthernetDevice` (`ethernet.capnp`), `Random`
+  # (`random.capnp`), `SerialPort` (`serial.capnp`), `Watchdog` (`watchdog.capnp`), or any
+  # other. Each is a number, which doesn't change until the machine does.
+  #
+  # Programs that want random bytes or the network ask those who share such a device: the
+  # programs `random` and `network`.
+  list @0 (interface :UInt64) -> (devices :List(UInt32));
 
-  # The block device with this number, from 0. Which one has which number
-  # doesn't change until the machine does.
-  blockDevice @1 (number :UInt32) -> (device :BlockDevice);
-
-  # The same for serial ports.
-  serialPorts @2 () -> (count :UInt32);
-  serialPort @3 (number :UInt32) -> (port :SerialPort);
-
-  # The same for sources of random bytes. Programs that want some ask the program `random`
-  # (`random.capnp`).
-  randomDevices @4 () -> (count :UInt32);
-  randomDevice @5 (number :UInt32) -> (device :Random);
-
-  # The same for Ethernet devices. Programs that talk to others over the network ask the
-  # program `network` (`network.capnp`).
-  ethernetDevices @6 () -> (count :UInt32);
-  ethernetDevice @7 (number :UInt32) -> (device :EthernetDevice);
-
-  # The same for watchdogs.
-  watchdogs @8 () -> (count :UInt32);
-  watchdog @9 (number :UInt32) -> (device :Watchdog);
+  # The device with this number, which serves the interface that it was listed for.
+  open @1 (device :UInt32) -> (device :Capability);
 }
