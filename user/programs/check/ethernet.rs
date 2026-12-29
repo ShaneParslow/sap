@@ -54,13 +54,23 @@ const REPLY: u8 = 2;
 const LONGEST: usize = 1514;
 const KEPT: usize = 8;
 
-/// Returns the network that the machine is on, if there is one that answers.
-pub fn check_ethernet(info: &Env) -> Option<Network> {
+/// What the machine's first Ethernet device is connected to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Connected {
+    /// There is no such device.
+    NoDevice,
+    /// None of `NETWORKS`: nobody answers, though there may be a cable.
+    ToNobody,
+    To(Network),
+}
+
+/// Returns what the device that was checked is connected to.
+pub fn check_ethernet(info: &Env) -> Connected {
     let manager = Manager::start(info);
     let Some(device) = device(&manager) else {
         manager.stop();
         println!("missing device: an Ethernet device");
-        return None;
+        return Connected::NoDevice;
     };
     let device = device.number();
 
@@ -74,7 +84,7 @@ pub fn check_ethernet(info: &Env) -> Option<Network> {
         place.end();
         manager.stop();
         println!("missing device: another machine on the network");
-        return None;
+        return Connected::ToNobody;
     };
     connection.set_deadline(None);
     let mut client = Client(connection.object(&object));
@@ -139,7 +149,7 @@ pub fn check_ethernet(info: &Env) -> Option<Network> {
         "Ethernet frames go out and arrive, {} for one each way",
         microseconds(each)
     );
-    Some(network)
+    Connected::To(network)
 }
 
 /// Which of `NETWORKS` the device with address `own` is on, asking on each. None

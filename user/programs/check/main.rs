@@ -344,8 +344,8 @@ fn check_services(mut env: Env) {
     check_disk(&env);
     check_memory_of_devices(&env);
     check_random(&env);
-    let network = check_ethernet(&env);
-    check_network(&env, network);
+    let connected = check_ethernet(&env);
+    check_network(&env, connected);
     check_saved(&env);
 
     Manager::with(&env, || {

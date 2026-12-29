@@ -19,7 +19,7 @@ use sap_rt::{println, slots, sys};
 use crate::Env;
 use crate::channels::{Place, microseconds, time};
 use crate::components::network_capnp::network_bootstrap;
-use crate::ethernet;
+use crate::ethernet::{self, Connected};
 use crate::manager::Manager;
 use crate::processes::{Component, Ended, To, start, stop, wait};
 use crate::random::{self, start_random};
@@ -37,15 +37,19 @@ const NOBODY: u16 = 1;
 const PIECE: usize = 6000;
 const PIECES: usize = 50;
 
-/// The machine is on `on`, if it is on any.
-pub fn check_network(info: &Env, on: Option<ethernet::Network>) {
-    if on.is_some_and(|on| on != ethernet::QEMU) {
-        // Nobody there sends back what it gets.
-        println!("missing device: QEMU's network, to check the program `network` on");
-        return;
-    }
+/// The machine's Ethernet device is `connected` to something, if there is one.
+pub fn check_network(info: &Env, connected: Connected) {
+    let has_device = match connected {
+        Connected::NoDevice => false,
+        Connected::To(ethernet::QEMU) => true,
+        // Nobody there sends back what it gets, or gives the machine an address, which
+        // `network` would wait for.
+        Connected::To(_) | Connected::ToNobody => {
+            println!("missing device: QEMU's network, to check the program `network` on");
+            return;
+        }
+    };
     let manager = Manager::start(info);
-    let has_device = on.is_some();
     // With a card and no random bytes, `network` doesn't run: whoever could guess the
     // numbers that its connections start from could take part in them.
     if has_device && random::device(&manager).is_none() {
